@@ -24,6 +24,8 @@
 #include <dlfcn.h>
 #elif XE_PLATFORM_WIN32
 #include "xenia/base/platform_win.h"
+#elif XE_PLATFORM_MAC
+#include <dlfcn.h>
 #endif
 
 DEFINE_bool(
@@ -74,6 +76,22 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
 #define XE_VULKAN_LOAD_LOADER_FUNCTION(name)                 \
   functions_loaded &= (ifn.name = PFN_##name(GetProcAddress( \
                            vulkan_instance->loader_, #name))) != nullptr;
+#elif XE_PLATFORM_MAC
+  // On macOS, try MoltenVK (via libvulkan.1.dylib or vulkan-1.dylib)
+  const char* const loader_library_name = "libvulkan.1.dylib";
+  vulkan_instance->loader_ = dlopen(loader_library_name, RTLD_NOW | RTLD_LOCAL);
+  if (!vulkan_instance->loader_) {
+    // Fallback to alternate name
+    vulkan_instance->loader_ = dlopen("vulkan-1.dylib", RTLD_NOW | RTLD_LOCAL);
+  }
+  if (!vulkan_instance->loader_) {
+    XELOGE("Failed to load {}", loader_library_name);
+    return nullptr;
+  }
+#define XE_VULKAN_LOAD_LOADER_FUNCTION(name)                             \
+  functions_loaded &=                                                    \
+      (ifn.name = PFN_##name(dlsym(vulkan_instance->loader_, #name))) != \
+      nullptr;
 #else
 #error No Vulkan loader library loading provided for the target platform.
 #endif
@@ -153,12 +171,18 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
         &vulkan_instance->extensions_.ext_KHR_android_surface);
 #endif
 #ifdef VK_USE_PLATFORM_WIN32_KHR
-    // #10.
-    requested_extensions.emplace(
-        "VK_KHR_win32_surface",
-        &vulkan_instance->extensions_.ext_KHR_win32_surface);
+// #10.
+requested_extensions.emplace(
+"VK_KHR_win32_surface",
+&vulkan_instance->extensions_.ext_KHR_win32_surface);
 #endif
-  }
+#ifdef VK_USE_PLATFORM_MACOS_MVK
+// #124.
+requested_extensions.emplace(
+"VK_MVK_macos_surface",
+&vulkan_instance->extensions_.ext_MVK_macos_surface);
+#endif
+}
 
   std::vector<const char*> enabled_extensions;
 
@@ -437,9 +461,14 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
   }
 #endif
 #ifdef VK_USE_PLATFORM_WIN32_KHR
-  if (vulkan_instance->extensions_.ext_KHR_win32_surface) {
+if (vulkan_instance->extensions_.ext_KHR_win32_surface) {
 #include "xenia/ui/vulkan/functions/instance_khr_win32_surface.inc"
-  }
+}
+#endif
+#ifdef VK_USE_PLATFORM_MACOS_MVK
+if (vulkan_instance->extensions_.ext_MVK_macos_surface) {
+#include "xenia/ui/vulkan/functions/instance_mvk_macos_surface.inc"
+}
 #endif
   if (vulkan_instance->extensions_.ext_KHR_surface) {
 #include "xenia/ui/vulkan/functions/instance_khr_surface.inc"

@@ -73,6 +73,10 @@ class VulkanInstance {
 #ifdef VK_USE_PLATFORM_WIN32_KHR
 #include "xenia/ui/vulkan/functions/instance_khr_win32_surface.inc"
 #endif
+    // VK_MVK_macos_surface (#124)
+#ifdef VK_USE_PLATFORM_MACOS_MVK
+#include "xenia/ui/vulkan/functions/instance_mvk_macos_surface.inc"
+#endif
     // VK_KHR_get_physical_device_properties2 (#60, promoted to 1.1)
 #include "xenia/ui/vulkan/functions/instance_1_1_khr_get_physical_device_properties2.inc"
     // VK_EXT_debug_utils (#129)
@@ -96,7 +100,10 @@ class VulkanInstance {
     bool ext_KHR_android_surface = false;  // #9
 #endif
 #ifdef VK_USE_PLATFORM_WIN32_KHR
-    bool ext_KHR_win32_surface = false;  // #10
+bool ext_KHR_win32_surface = false;  // #10
+#endif
+#ifdef VK_USE_PLATFORM_MACOS_MVK
+bool ext_MVK_macos_surface = false;  // #124
 #endif
     bool ext_1_1_KHR_get_physical_device_properties2 = false;  // #60
     bool ext_EXT_debug_utils = false;                          // #129
@@ -116,9 +123,11 @@ class VulkanInstance {
   std::unique_ptr<RenderDocAPI> renderdoc_api_;
 
 #if XE_PLATFORM_LINUX
-  void* loader_ = nullptr;
+void* loader_ = nullptr;
 #elif XE_PLATFORM_WIN32
-  HMODULE loader_ = nullptr;
+HMODULE loader_ = nullptr;
+#elif XE_PLATFORM_MAC
+void* loader_ = nullptr;
 #endif
 
   Functions functions_;

@@ -43,9 +43,10 @@ static void _movbe_sequential_6_BE_to_interleaved_6_LE(
     unsigned ch_sample_count) {
   for (unsigned sample = 0; sample < ch_sample_count; sample++) {
     for (unsigned channel = 0; channel < 6; channel++) {
+      unsigned int value = *reinterpret_cast<const unsigned int*>(
+          &input[channel * ch_sample_count + sample]);
       *reinterpret_cast<unsigned int*>(&output[sample * 6 + channel]) =
-          _load_be_u32(reinterpret_cast<const unsigned int*>(
-              &input[channel * ch_sample_count + sample]));
+          xe::byte_swap(value);
     }
   }
 }

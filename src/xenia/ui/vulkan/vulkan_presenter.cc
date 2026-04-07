@@ -214,9 +214,14 @@ Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
   }
 #endif
 #if XE_PLATFORM_WIN32
-  if (instance_extensions.ext_KHR_win32_surface) {
-    type_flags |= Surface::kTypeFlag_Win32Hwnd;
-  }
+if (instance_extensions.ext_KHR_win32_surface) {
+type_flags |= Surface::kTypeFlag_Win32Hwnd;
+}
+#endif
+#if XE_PLATFORM_MACOS
+if (instance_extensions.ext_MVK_macos_surface) {
+type_flags |= Surface::kTypeFlag_MacNSView;
+}
 #endif
   return type_flags;
 }

@@ -58,7 +58,16 @@ function(xe_platform_sources target base_path)
     list(REMOVE_ITEM _sources ${_excluded})
   endif()
 
-  # Add back platform-specific files
+  # Platform-specific files to exclude on macOS when macOS versions exist
+set(_mac_excluded_posix
+  threading_posix
+  exception_handler_posix
+  debugging_posix
+  memory_posix
+  main_init_posix
+)
+
+# Add back platform-specific files
   if(WIN32)
     file(${glob_mode} _plat_sources      "${base_path}/*_win.h"
       "${base_path}/*_win.cc"
@@ -75,6 +84,26 @@ function(xe_platform_sources target base_path)
       "${base_path}/*_gtk.h"
       "${base_path}/*_gtk.cc"
     )
+  elseif(APPLE)
+    file(${glob_mode} _plat_sources      "${base_path}/*_mac.h"
+      "${base_path}/*_mac.cc"
+      "${base_path}/*_mac.mm"
+    )
+    # For macOS, also add posix files EXCEPT those with macOS versions
+    file(${glob_mode} _posix_sources     "${base_path}/*_posix.h"
+      "${base_path}/*_posix.cc"
+    )
+    # Filter out posix files that have macOS counterparts
+    set(_filtered_posix)
+    foreach(src ${_posix_sources})
+      get_filename_component(_name_we ${src} NAME_WE)
+      # Check if this posix file has a macOS counterpart
+      string(REPLACE "_posix" "_mac" _mac_name_we ${_name_we})
+      if(NOT EXISTS "${base_path}/${_mac_name_we}.h" AND NOT EXISTS "${base_path}/${_mac_name_we}.cc" AND NOT EXISTS "${base_path}/${_mac_name_we}.mm")
+        list(APPEND _filtered_posix ${src})
+      endif()
+    endforeach()
+    list(APPEND _plat_sources ${_filtered_posix})
   endif()
 
   list(APPEND _sources ${_plat_sources})

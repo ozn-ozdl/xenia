@@ -703,7 +703,7 @@ def get_build_dir(target_arch=None):
 
     Uses a separate directory when cross-compiling to avoid cache conflicts.
     """
-    is_native_arm64 = platform.machine() in ("ARM64", "aarch64")
+    is_native_arm64 = platform.machine().lower() in ("arm64", "aarch64")
     if target_arch == "arm64" and not is_native_arm64:
         return "build-arm64"
     if target_arch == "x64" and is_native_arm64:
@@ -729,7 +729,7 @@ def run_cmake_configure(build_type="Release", cc=None, build_tests=False,
     # we can locate the MSVC cross-compiler automatically.  On Linux it would
     # silently produce a native build in a differently-named directory.
     if target_arch is not None and sys.platform != "win32":
-        is_native_arm64 = platform.machine() in ("ARM64", "aarch64")
+        is_native_arm64 = platform.machine().lower() in ("arm64", "aarch64")
         native_arch = "arm64" if is_native_arm64 else "x64"
         if target_arch != native_arch:
             print_error(
@@ -754,49 +754,57 @@ def run_cmake_configure(build_type="Release", cc=None, build_tests=False,
             f"-DCMAKE_C_COMPILER={c_compiler}",
             f"-DCMAKE_CXX_COMPILER={cxx_compiler}",
         ]
-    elif platform.machine() in ("ARM64", "aarch64") or target_arch == "arm64":
-        # Determine the effective target and the appropriate compiler/environment.
-        is_native_arm64 = platform.machine() in ("ARM64", "aarch64")
-        if target_arch == "x64" and is_native_arm64:
-            # Cross-compiling from ARM64 to x64
-            target = "x64"
-            vcvars_arg = "arm64_amd64"
-            processor = "AMD64"
-            cl_glob = r"C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\HostARM64\x64\cl.exe"
-        else:
-            # Targeting ARM64 (native or cross-compile from x64)
-            target = "arm64"
-            vcvars_arg = "x64_arm64"
-            processor = "ARM64"
-            cl_glob = r"C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe"
+        # On macOS ARM64, set the architecture explicitly
+        if sys.platform == "darwin":
+            is_native_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+            if is_native_arm64:
+                args += [
+                    "-DCMAKE_SYSTEM_PROCESSOR=arm64",
+                    "-DCMAKE_OSX_ARCHITECTURES=arm64",
+                ]
+        elif platform.machine().lower() in ("arm64", "aarch64") or target_arch == "arm64":
+            # Determine the effective target and the appropriate compiler/environment.
+            is_native_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+            if target_arch == "x64" and is_native_arm64:
+                # Cross-compiling from ARM64 to x64
+                target = "x64"
+                vcvars_arg = "arm64_amd64"
+                processor = "AMD64"
+                cl_glob = r"C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\HostARM64\x64\cl.exe"
+            else:
+                # Targeting ARM64 (native or cross-compile from x64)
+                target = "arm64"
+                vcvars_arg = "x64_arm64"
+                processor = "ARM64"
+                cl_glob = r"C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe"
 
-        cl_paths = sorted(glob(cl_glob))
-        if cl_paths:
-            cl_exe = cl_paths[-1]
-            # Derive the VS install root from the compiler path:
-            # .../VC/Tools/MSVC/<ver>/bin/Host<x>/target<y>/cl.exe -> .../VC
-            vc_root = cl_exe
-            for _ in range(7):  # walk up 7 levels to VC/
-                vc_root = os.path.dirname(vc_root)
-            vcvarsall = os.path.join(vc_root, "Auxiliary", "Build", "vcvarsall.bat")
-            if os.path.exists(vcvarsall):
-                print(f"  Setting up {target.upper()} build environment via: {vcvarsall}")
-                cmd = f'"{vcvarsall}" {vcvars_arg} >nul 2>&1 && set'
-                result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-                if result.returncode == 0:
-                    for line in result.stdout.splitlines():
-                        if "=" in line:
-                            key, _, value = line.partition("=")
-                            os.environ[key] = value
-            args += [
-                "-DCMAKE_SYSTEM_NAME=Windows",
-                f"-DCMAKE_SYSTEM_PROCESSOR={processor}",
-                f"-DCMAKE_C_COMPILER={cl_exe.replace(os.sep, '/')}",
-                f"-DCMAKE_CXX_COMPILER={cl_exe.replace(os.sep, '/')}",
-            ]
-        else:
-            print(f"  WARNING: {target.upper()} cross-compiler not found. Install "
-                  f"'MSVC {target.upper()} build tools' in Visual Studio.")
+            cl_paths = sorted(glob(cl_glob))
+            if cl_paths:
+                cl_exe = cl_paths[-1]
+                # Derive the VS install root from the compiler path:
+                # .../VC/Tools/MSVC/<ver>/bin/Host<x>/target<y>/cl.exe -> .../VC
+                vc_root = cl_exe
+                for _ in range(7):  # walk up 7 levels to VC/
+                    vc_root = os.path.dirname(vc_root)
+                vcvarsall = os.path.join(vc_root, "Auxiliary", "Build", "vcvarsall.bat")
+                if os.path.exists(vcvarsall):
+                    print(f"  Setting up {target.upper()} build environment via: {vcvarsall}")
+                    cmd = f'"{vcvarsall}" {vcvars_arg} >nul 2>&1 && set'
+                    result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+                    if result.returncode == 0:
+                        for line in result.stdout.splitlines():
+                            if "=" in line:
+                                key, _, value = line.partition("=")
+                                os.environ[key] = value
+                args += [
+                    "-DCMAKE_SYSTEM_NAME=Windows",
+                    f"-DCMAKE_SYSTEM_PROCESSOR={processor}",
+                    f"-DCMAKE_C_COMPILER={cl_exe.replace(os.sep, '/')}",
+                    f"-DCMAKE_CXX_COMPILER={cl_exe.replace(os.sep, '/')}",
+                ]
+            else:
+                print(f"  WARNING: {target.upper()} cross-compiler not found. Install "
+                      f"'MSVC {target.upper()} build tools' in Visual Studio.")
     if build_tests:
         args += ["-DXENIA_BUILD_TESTS=ON"]
     if extra_args:
@@ -2044,7 +2052,7 @@ class DevenvCommand(Command):
         print("\n- launching devenv...")
         if sys.platform == "win32":
             # Generate a VS .sln for IDE use (normal builds still use Ninja)
-            is_native_arm64 = platform.machine() in ("ARM64", "aarch64")
+            is_native_arm64 = platform.machine().lower() in ("arm64", "aarch64")
             # Determine the effective target architecture
             if target_arch == "arm64":
                 vs_arch = "ARM64"

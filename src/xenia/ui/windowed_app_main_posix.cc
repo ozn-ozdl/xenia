@@ -20,7 +20,7 @@ int main(int argc_pre_gtk, char** argv_pre_gtk) {
   // Before touching anything GTK+, make sure that when running on Wayland,
   // we'll still get an X11 (Xwayland) window
   // also allow users to override this
-  if (!secure_getenv("GDK_BACKEND")) {
+  if (!getenv("GDK_BACKEND")) {
     setenv("GDK_BACKEND", "x11", 1);
   }
 

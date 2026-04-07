@@ -1,18 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-if(APPLE)
-  project(xenia LANGUAGES C CXX OBJCXX)
-  set(CMAKE_OBJCXX_STANDARD 20)
-  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
-else()
-  project(xenia LANGUAGES C CXX)
-endif()
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_C_STANDARD 17)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-
-# Detect target architecture.
+# Detect target architecture BEFORE project() is called.
+# This must be done early because project() may reset CMAKE_SYSTEM_PROCESSOR.
 # - VS generator: CMAKE_GENERATOR_PLATFORM (from -A flag) takes priority.
 # - Ninja/Makefiles: CMAKE_SYSTEM_PROCESSOR (set via -DCMAKE_SYSTEM_NAME
 #   + -DCMAKE_SYSTEM_PROCESSOR for cross-compile, or auto-detected natively).
@@ -31,6 +20,20 @@ else()
   set(XE_TARGET_AARCH64 FALSE)
   set(XE_TARGET_X86_64 TRUE)
 endif()
+
+if(APPLE)
+  project(xenia LANGUAGES C CXX OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 20)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+else()
+  project(xenia LANGUAGES C CXX)
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
 message(STATUS "Target architecture: XE_TARGET_AARCH64=${XE_TARGET_AARCH64} XE_TARGET_X86_64=${XE_TARGET_X86_64} (CMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR})")
 
 # Options
@@ -240,6 +243,12 @@ else()
       dl
       pthread
     )
+    # GTK3 via pkg-config on macOS
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
+    include_directories(${GTK3_INCLUDE_DIRS})
+    link_directories(${GTK3_LIBRARY_DIRS})
+    add_compile_options(${GTK3_CFLAGS_OTHER})
   elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # GTK3 via pkg-config
     find_package(PkgConfig REQUIRED)
@@ -279,26 +288,28 @@ else()
 
   # Release
   add_compile_definitions(
-    $<$<CONFIG:Release>:NDEBUG>
-    $<$<CONFIG:Release>:_NO_DEBUG_HEAP=1>
-  )
-  add_compile_options($<$<CONFIG:Release>:-O3>)
-  # Link-time optimization (use lld and llvm-ar/ranlib to avoid system
-  # linker/archiver LTO plugin version mismatch with clang's bitcode)
-  add_compile_options($<$<CONFIG:Release>:-flto=thin>)
-  add_link_options($<$<CONFIG:Release>:-flto=thin>)
-  add_link_options($<$<CONFIG:Release>:-fuse-ld=lld>)
-  find_program(LLVM_AR NAMES llvm-ar)
-  find_program(LLVM_RANLIB NAMES llvm-ranlib)
-  if(LLVM_AR)
-    set(CMAKE_AR "${LLVM_AR}" CACHE FILEPATH "" FORCE)
-  endif()
-  if(LLVM_RANLIB)
-    set(CMAKE_RANLIB "${LLVM_RANLIB}" CACHE FILEPATH "" FORCE)
-  endif()
-  # No symbols in release on non-Windows
-  string(REPLACE "-g" "" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
-  string(REPLACE "-g" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+$<$<CONFIG:Release>:NDEBUG>
+$<$<CONFIG:Release>:_NO_DEBUG_HEAP=1>
+)
+add_compile_options($<$<CONFIG:Release>:-O3>)
+# Link-time optimization
+add_compile_options($<$<CONFIG:Release>:-flto=thin>)
+add_link_options($<$<CONFIG:Release>:-flto=thin>)
+# Use lld on Linux, Apple ld64 on macOS
+if(NOT APPLE)
+add_link_options($<$<CONFIG:Release>:-fuse-ld=lld>)
+find_program(LLVM_AR NAMES llvm-ar)
+find_program(LLVM_RANLIB NAMES llvm-ranlib)
+if(LLVM_AR)
+set(CMAKE_AR "${LLVM_AR}" CACHE FILEPATH "" FORCE)
+endif()
+if(LLVM_RANLIB)
+set(CMAKE_RANLIB "${LLVM_RANLIB}" CACHE FILEPATH "" FORCE)
+endif()
+endif()
+# No symbols in release on non-Windows
+string(REPLACE "-g" "" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
+string(REPLACE "-g" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
 endif()
 
 # ==============================================================================
