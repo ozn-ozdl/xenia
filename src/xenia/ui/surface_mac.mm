@@ -9,50 +9,82 @@
 
 #include "xenia/ui/surface_mac.h"
 
+#include <cmath>
+
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 
 namespace xe {
 namespace ui {
 
-bool MacNSViewSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const {
+static void ConfigureMetalLayerForView(CAMetalLayer* metal_layer,
+                                       NSView* view) {
+  if (!metal_layer || !view) {
+    return;
+  }
+
+  NSRect bounds = [view bounds];
+  CGFloat backing_scale = [[view window] backingScaleFactor];
+  if (backing_scale <= 0.0) {
+    backing_scale = [[NSScreen mainScreen] backingScaleFactor];
+  }
+  if (backing_scale <= 0.0) {
+    backing_scale = 1.0;
+  }
+
+  metal_layer.frame = bounds;
+  metal_layer.contentsScale = backing_scale;
+  metal_layer.drawableSize =
+      CGSizeMake(bounds.size.width * backing_scale,
+                 bounds.size.height * backing_scale);
+  metal_layer.framebufferOnly = YES;
+  metal_layer.opaque = YES;
+}
+
+bool MacNSViewSurface::GetSizeImpl(uint32_t& width_out,
+                                   uint32_t& height_out) const {
   if (!view_) {
     width_out = 0;
     height_out = 0;
     return false;
   }
 
-  NSRect bounds = [view_ bounds];
-  // Use logical coordinates to match Window size reporting
-  // (backing coordinates would be for Retina physical pixels)
+  NSRect backing_bounds = [view_ convertRectToBacking:[view_ bounds]];
+  if (backing_bounds.size.width <= 0.0 || backing_bounds.size.height <= 0.0) {
+    width_out = 0;
+    height_out = 0;
+    return false;
+  }
 
-  width_out = static_cast<uint32_t>(bounds.size.width);
-  height_out = static_cast<uint32_t>(bounds.size.height);
+  width_out = static_cast<uint32_t>(std::ceil(backing_bounds.size.width));
+  height_out = static_cast<uint32_t>(std::ceil(backing_bounds.size.height));
+
+  CALayer* layer = [view_ layer];
+  if ([layer isKindOfClass:[CAMetalLayer class]]) {
+    ConfigureMetalLayerForView(static_cast<CAMetalLayer*>(layer), view_);
+  }
 
   return true;
 }
 
-CAMetalLayer* MacNSViewSurface::GetOrCreateMetalLayer() {
+CAMetalLayer* MacNSViewSurface::GetOrCreateMetalLayer() const {
   if (!view_) {
     return nullptr;
   }
 
-  // Check if the view already has a CAMetalLayer
   CALayer* layer = [view_ layer];
   if ([layer isKindOfClass:[CAMetalLayer class]]) {
-    return static_cast<CAMetalLayer*>(layer);
+    CAMetalLayer* metal_layer = static_cast<CAMetalLayer*>(layer);
+    ConfigureMetalLayerForView(metal_layer, view_);
+    return metal_layer;
   }
 
-  // Create and set a new CAMetalLayer
-  CAMetalLayer* metalLayer = [CAMetalLayer layer];
+  CAMetalLayer* metal_layer = [CAMetalLayer layer];
   [view_ setWantsLayer:YES];
-  [view_ setLayer:metalLayer];
+  [view_ setLayer:metal_layer];
+  ConfigureMetalLayerForView(metal_layer, view_);
 
-  // Configure the metal layer
-  metalLayer.framebufferOnly = YES;
-  metalLayer.opaque = YES;
-
-  return metalLayer;
+  return metal_layer;
 }
 
 }  // namespace ui

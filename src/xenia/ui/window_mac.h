@@ -55,6 +55,9 @@ class MacWindow : public Window {
   // Public wrapper for delegate close requests - handle close without recursion
   void RequestCloseFromDelegate();
 
+  // Public wrapper for triggering a UI paint from the Objective-C drawRect:.
+  void DoOnPaint() { OnPaint(false); }
+
   // Handle mouse and keyboard events (public for XeniaContentView)
   void HandleMouseEvent(void* event);
   void HandleKeyEvent(void* event, bool is_down);
@@ -82,6 +85,7 @@ class MacWindow : public Window {
   NSView* content_view_ = nullptr;
   XeniaWindowDelegate* delegate_ = nullptr;
   bool is_closing_ = false;
+  bool paint_pending_ = false;
   NSTimer* refresh_timer_ = nullptr;
 
   friend class XeniaWindowDelegate;

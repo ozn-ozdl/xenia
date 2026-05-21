@@ -77,15 +77,13 @@ class VulkanPipelineCache {
     Pipeline(const Pipeline& other)
         : pipeline(other.pipeline.load(std::memory_order_acquire)),
           pipeline_layout(other.pipeline_layout),
-          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)) {
-    }
+          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)) {}
 
     // Move constructor
     Pipeline(Pipeline&& other) noexcept
         : pipeline(other.pipeline.load(std::memory_order_acquire)),
           pipeline_layout(other.pipeline_layout),
-          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)) {
-    }
+          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)) {}
 
     // Deleted copy assignment to prevent accidental copying
     Pipeline& operator=(const Pipeline&) = delete;
@@ -110,6 +108,7 @@ class VulkanPipelineCache {
       const std::filesystem::path& cache_root, uint32_t title_id, bool blocking,
       std::function<void()> completion_callback = nullptr);
   void ShutdownShaderStorage();
+  uint32_t shader_storage_title_id() const { return shader_storage_title_id_; }
 
   void EndSubmission();
   bool IsCreatingPipelines();

@@ -13,5 +13,11 @@
 
 DECLARE_bool(headless);
 DECLARE_bool(log_high_frequency_kernel_calls);
+#if XE_PLATFORM_APPLE
+DECLARE_bool(disable_guest_stack_guard_pages);
+#endif
+DECLARE_int64(stack_size_multiplier_hack);
+DECLARE_int64(main_xthread_stack_size_multiplier_hack);
+DECLARE_int64(main_xthread_min_stack_size);
 
 #endif  // XENIA_KERNEL_KERNEL_FLAGS_H_

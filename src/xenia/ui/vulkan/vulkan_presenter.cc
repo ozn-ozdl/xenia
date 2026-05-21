@@ -24,6 +24,9 @@
 #if XE_PLATFORM_GNU_LINUX
 #include "xenia/ui/surface_gnulinux.h"
 #endif
+#if XE_PLATFORM_MAC
+#include "xenia/ui/surface_mac.h"
+#endif
 #if XE_PLATFORM_WIN32
 #include "xenia/ui/surface_win.h"
 #endif
@@ -218,8 +221,9 @@ if (instance_extensions.ext_KHR_win32_surface) {
 type_flags |= Surface::kTypeFlag_Win32Hwnd;
 }
 #endif
-#if XE_PLATFORM_MACOS
-if (instance_extensions.ext_MVK_macos_surface) {
+#if XE_PLATFORM_MAC
+if (instance_extensions.ext_EXT_metal_surface ||
+    instance_extensions.ext_MVK_macos_surface) {
 type_flags |= Surface::kTypeFlag_MacNSView;
 }
 #endif
@@ -621,6 +625,46 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         vulkan_surface_create_result =
             ifn.vkCreateWin32SurfaceKHR(instance, &surface_create_info, nullptr,
                                         &paint_context_.vulkan_surface);
+      } break;
+#endif
+#if XE_PLATFORM_MAC
+      case Surface::kTypeIndex_MacNSView: {
+        auto& mac_ns_view_surface =
+            static_cast<const MacNSViewSurface&>(new_surface);
+        if (!mac_ns_view_surface.view()) {
+          XELOGE(
+              "VulkanPresenter: Tried to create a MoltenVK surface without an "
+              "NSView");
+          return SurfacePaintConnectResult::kFailureSurfaceUnusable;
+        }
+        if (!mac_ns_view_surface.GetOrCreateMetalLayer()) {
+          XELOGE(
+              "VulkanPresenter: Failed to create a CAMetalLayer for the "
+              "MoltenVK surface");
+          return SurfacePaintConnectResult::kFailureSurfaceUnusable;
+        }
+        if (vulkan_instance->extensions().ext_EXT_metal_surface) {
+          VkMetalSurfaceCreateInfoEXT surface_create_info;
+          surface_create_info.sType =
+              VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
+          surface_create_info.pNext = nullptr;
+          surface_create_info.flags = 0;
+          surface_create_info.pLayer =
+              mac_ns_view_surface.GetOrCreateMetalLayer();
+          vulkan_surface_create_result = ifn.vkCreateMetalSurfaceEXT(
+              instance, &surface_create_info, nullptr,
+              &paint_context_.vulkan_surface);
+        } else {
+          VkMacOSSurfaceCreateInfoMVK surface_create_info;
+          surface_create_info.sType =
+              VK_STRUCTURE_TYPE_MACOS_SURFACE_CREATE_INFO_MVK;
+          surface_create_info.pNext = nullptr;
+          surface_create_info.flags = 0;
+          surface_create_info.pView = mac_ns_view_surface.view();
+          vulkan_surface_create_result = ifn.vkCreateMacOSSurfaceMVK(
+              instance, &surface_create_info, nullptr,
+              &paint_context_.vulkan_surface);
+        }
       } break;
 #endif
       default:
@@ -2520,6 +2564,11 @@ VkPipeline VulkanPresenter::CreateGuestOutputPaintPipeline(
   input_assembly_state.sType =
       VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
   input_assembly_state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+#if XE_PLATFORM_MAC
+  input_assembly_state.primitiveRestartEnable = VK_TRUE;
+#else
+  input_assembly_state.primitiveRestartEnable = VK_FALSE;
+#endif
 
   VkPipelineViewportStateCreateInfo viewport_state = {};
   viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;

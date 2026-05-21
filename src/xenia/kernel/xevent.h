@@ -43,6 +43,8 @@ class XEvent : public XObject {
   static object_ref<XEvent> Restore(KernelState* kernel_state,
                                     ByteStream* stream);
 
+  void WaitCallback() override;
+
  protected:
   xe::threading::WaitHandle* GetWaitHandle() override { return event_.get(); }
 

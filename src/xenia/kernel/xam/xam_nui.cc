@@ -19,6 +19,8 @@
 #include "xenia/ui/windowed_app_context.h"
 #include "xenia/xbox.h"
 
+#include <cstring>
+
 DEFINE_bool(allow_nui_initialization, false,
             "Enable NUI initialization\n"
             " Only set true when testing kinect games. Certain games may\n"
@@ -52,6 +54,27 @@ struct X_NUI_DEVICE_STATUS {
   xe::be<uint32_t> unk5;
 };
 static_assert(sizeof(X_NUI_DEVICE_STATUS) == 24, "Size matters");
+
+dword_result_t XamXStudioRequest_entry(dword_t request_type,
+                                       lpdword_t response_ptr) {
+  // XStudio backs NUI / speech Kinect queries. Returning failure matches the
+  // no-Kinect path used by the macOS sibling branches and avoids letting
+  // helper modules continue as if XStudio were available.
+  if (response_ptr) {
+    const uint32_t response_address = response_ptr.guest_address();
+    auto heap = kernel_memory()->LookupHeap(response_address);
+    const uint32_t response_end = response_address + sizeof(uint32_t) - 1;
+    if (heap && heap->QueryRangeAccess(response_address, response_end) ==
+                    xe::memory::PageAccess::kReadWrite) {
+      *response_ptr = 0;
+    } else {
+      XELOGW("XamXStudioRequest received an unwritable response pointer {:08X}",
+             response_address);
+    }
+  }
+  return X_E_FAIL;
+}
+DECLARE_XAM_EXPORT1(XamXStudioRequest, kNone, kStub);
 
 // Get
 dword_result_t XamNuiGetDeviceStatus_entry(
@@ -180,6 +203,25 @@ dword_result_t XamNuiCameraSetFlags_entry(qword_t unk1, dword_t unk2) {
   return result;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraSetFlags, kNone, kStub);
+
+dword_result_t XamNuiCameraTiltSetCallback_entry(function_t callback,
+                                                 lpvoid_t callback_context) {
+  // No Kinect tilt controller is exposed. Accept registration so titles and
+  // NUI helper modules can continue down the no-device path.
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraTiltSetCallback, kNone, kStub);
+
+dword_result_t XamNuiGetDeviceSerialNumber_entry(const ppc_context_t& ctx) {
+  // No Kinect sensor is connected, so no serial number is available.
+  uint32_t buffer_ptr = static_cast<uint32_t>(ctx->r[3]);
+  uint32_t buffer_length = static_cast<uint32_t>(ctx->r[4]);
+  if (buffer_ptr && buffer_length) {
+    std::memset(ctx.TranslateVirtual<void*>(buffer_ptr), 0, buffer_length);
+  }
+  return X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetDeviceSerialNumber, kNone, kStub);
 
 dword_result_t XamIsNuiUIActive_entry() {
   return kernel_state()->xam_state()->xam_nui_dialogs_shown_ > 0;

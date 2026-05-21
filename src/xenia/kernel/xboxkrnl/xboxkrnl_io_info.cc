@@ -92,14 +92,9 @@ dword_result_t NtQueryInformationFile_entry(
       break;
     }
     case XFileSectorInformation: {
-      // SW that uses this seems to use the output as a way of uniquely
-      // identifying a file for sorting/lookup so we can just give it an
-      // arbitrary 4 byte integer most of the time
-      XELOGW("Stub XFileSectorInformation!");
       auto info = info_ptr.as<uint32_t*>();
-      size_t fname_hash = xe::memory::hash_combine(82589933LL, file->path());
-      *info = static_cast<uint32_t>(fname_hash ^ (fname_hash >> 32));
-      out_length = sizeof(uint32_t);
+      *info = 0;
+      out_length = sizeof(*info);
       break;
     }
     case XFileXctdCompressionInformation: {

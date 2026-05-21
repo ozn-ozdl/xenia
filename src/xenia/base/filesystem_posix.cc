@@ -23,7 +23,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
-#if XE_PLATFORM_MAC
+#if XE_PLATFORM_APPLE
 #include <limits.h>
 #include <mach-o/dyld.h>
 #endif
@@ -47,7 +47,7 @@ std::filesystem::path to_path(const std::u16string_view source) {
 namespace filesystem {
 
 std::filesystem::path GetExecutablePath() {
-#if XE_PLATFORM_MAC
+#if XE_PLATFORM_APPLE
   char path[PATH_MAX];
   uint32_t size = sizeof(path);
   if (_NSGetExecutablePath(path, &size) == 0) {
@@ -57,6 +57,19 @@ std::filesystem::path GetExecutablePath() {
     }
     return std::string(path);
   }
+  char* path2 = reinterpret_cast<char*>(malloc(size));
+  if (_NSGetExecutablePath(path2, &size) == 0) {
+    char real_path[PATH_MAX];
+    if (realpath(path2, real_path)) {
+      std::string result(real_path);
+      free(path2);
+      return result;
+    }
+    std::string result(path2);
+    free(path2);
+    return result;
+  }
+  free(path2);
   return std::string();
 #else
   char buff[FILENAME_MAX] = "";
@@ -70,6 +83,9 @@ std::filesystem::path GetExecutablePath() {
 }
 
 std::filesystem::path GetExecutableFolder() {
+  if (const char* appimage_path = std::getenv("APPIMAGE")) {
+    return std::filesystem::path(appimage_path).parent_path();
+  }
   return GetExecutablePath().parent_path();
 }
 
@@ -101,10 +117,20 @@ FILE* OpenFile(const std::filesystem::path& path, const std::string_view mode) {
 }
 
 bool Seek(FILE* file, int64_t offset, int origin) {
+#if XE_PLATFORM_APPLE
   return fseeko(file, offset, origin) == 0;
+#else
+  return fseeko64(file, off64_t(offset), origin) == 0;
+#endif
 }
 
-int64_t Tell(FILE* file) { return int64_t(ftello(file)); }
+int64_t Tell(FILE* file) {
+#if XE_PLATFORM_APPLE
+  return int64_t(ftello(file));
+#else
+  return int64_t(ftello64(file));
+#endif
+}
 
 bool TruncateStdioFile(FILE* file, uint64_t length) {
   if (fflush(file)) {
@@ -114,7 +140,11 @@ bool TruncateStdioFile(FILE* file, uint64_t length) {
   if (position < 0) {
     return false;
   }
+#if XE_PLATFORM_APPLE
   if (ftruncate(fileno(file), length)) {
+#else
+  if (ftruncate64(fileno(file), off64_t(length))) {
+#endif
     return false;
   }
   if (uint64_t(position) > length) {

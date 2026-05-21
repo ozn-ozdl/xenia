@@ -12,6 +12,10 @@
 #include <cstddef>
 #include <cstring>
 
+#if XE_PLATFORM_MAC
+#include <pthread.h>
+#endif
+
 #include "xenia/base/clock.h"
 #include "xenia/base/exception_handler.h"
 #include "xenia/base/logging.h"
@@ -553,6 +557,21 @@ static void BuildGuestTrampoline(uint8_t* buf, void* proc, void* userdata1,
   code[16] = 0xD61F0120;  // br x9
 }
 
+class ScopedJitWriteProtectionDisable {
+ public:
+  ScopedJitWriteProtectionDisable() {
+#if XE_PLATFORM_MAC && defined(__aarch64__)
+    pthread_jit_write_protect_np(false);
+#endif
+  }
+
+  ~ScopedJitWriteProtectionDisable() {
+#if XE_PLATFORM_MAC && defined(__aarch64__)
+    pthread_jit_write_protect_np(true);
+#endif
+  }
+};
+
 A64Backend::A64Backend() {
   code_cache_ = A64CodeCache::Create();
 
@@ -564,7 +583,7 @@ A64Backend::A64Backend() {
         reinterpret_cast<void*>(static_cast<uintptr_t>(base_address)),
         kGuestTrampolineSize * MAX_GUEST_TRAMPOLINES,
         xe::memory::AllocationType::kReserveCommit,
-        xe::memory::PageAccess::kExecuteReadWrite);
+        xe::memory::PageAccess::kReadWrite);
     if (!buf) {
       base_address += 65536;
     } else {
@@ -793,9 +812,19 @@ uint32_t A64Backend::CreateGuestTrampoline(GuestTrampolineProc proc,
   uint8_t* write_pos =
       &guest_trampoline_memory_[kGuestTrampolineSize * new_index];
 
-  BuildGuestTrampoline(write_pos, reinterpret_cast<void*>(proc), userdata1,
-                       userdata2,
-                       reinterpret_cast<void*>(guest_to_host_thunk_));
+  {
+    ScopedJitWriteProtectionDisable jit_write_scope;
+    const size_t page_size = xe::memory::page_size();
+    auto protect_address = reinterpret_cast<void*>(
+        reinterpret_cast<uintptr_t>(write_pos) & ~(uintptr_t(page_size) - 1));
+    xe::memory::Protect(protect_address, page_size,
+                        xe::memory::PageAccess::kReadWrite);
+    BuildGuestTrampoline(write_pos, reinterpret_cast<void*>(proc), userdata1,
+                         userdata2,
+                         reinterpret_cast<void*>(guest_to_host_thunk_));
+    xe::memory::Protect(protect_address, page_size,
+                        xe::memory::PageAccess::kExecuteReadOnly);
+  }
 
   // Flush instruction cache for the new trampoline code.
 #if XE_PLATFORM_WIN32

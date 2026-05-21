@@ -77,6 +77,10 @@ class VulkanInstance {
 #ifdef VK_USE_PLATFORM_MACOS_MVK
 #include "xenia/ui/vulkan/functions/instance_mvk_macos_surface.inc"
 #endif
+    // VK_EXT_metal_surface (#218)
+#ifdef VK_USE_PLATFORM_METAL_EXT
+#include "xenia/ui/vulkan/functions/instance_ext_metal_surface.inc"
+#endif
     // VK_KHR_get_physical_device_properties2 (#60, promoted to 1.1)
 #include "xenia/ui/vulkan/functions/instance_1_1_khr_get_physical_device_properties2.inc"
     // VK_EXT_debug_utils (#129)
@@ -104,6 +108,9 @@ bool ext_KHR_win32_surface = false;  // #10
 #endif
 #ifdef VK_USE_PLATFORM_MACOS_MVK
 bool ext_MVK_macos_surface = false;  // #124
+#endif
+#ifdef VK_USE_PLATFORM_METAL_EXT
+bool ext_EXT_metal_surface = false;  // #218
 #endif
     bool ext_1_1_KHR_get_physical_device_properties2 = false;  // #60
     bool ext_EXT_debug_utils = false;                          // #129

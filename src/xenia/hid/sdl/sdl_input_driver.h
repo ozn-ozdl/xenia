@@ -18,6 +18,7 @@
 #include "SDL.h"
 #include "third_party/rapidcsv/src/rapidcsv.h"
 #include "xenia/hid/input_driver.h"
+#include "xenia/ui/window_listener.h"
 
 #define HID_SDL_USER_COUNT 4
 #define HID_SDL_THUMB_THRES 0x4E00
@@ -47,6 +48,27 @@ class SDLInputDriver final : public InputDriver {
   virtual InputType GetInputType() const override;
 
  private:
+  class SDLWindowInputListener final : public ui::WindowInputListener {
+   public:
+    explicit SDLWindowInputListener(SDLInputDriver& driver) : driver_(driver) {}
+
+    void OnKeyDown(ui::KeyEvent& e) override;
+    void OnKeyUp(ui::KeyEvent& e) override;
+
+   private:
+    SDLInputDriver& driver_;
+  };
+
+  class SDLWindowListener final : public ui::WindowListener {
+   public:
+    explicit SDLWindowListener(SDLInputDriver& driver) : driver_(driver) {}
+
+    void OnLostFocus(ui::UISetupEvent& e) override;
+
+   private:
+    SDLInputDriver& driver_;
+  };
+
   struct ControllerState {
     SDL_GameController* sdl;
     X_INPUT_CAPABILITIES caps;
@@ -73,8 +95,14 @@ class SDLInputDriver final : public InputDriver {
   void OnControllerDeviceRemoved(const SDL_Event& event);
   void OnControllerDeviceAxisMotion(const SDL_Event& event);
   void OnControllerDeviceButtonChanged(const SDL_Event& event);
+  void OnKey(ui::KeyEvent& e, bool is_down);
+  void ClearKeyboardState();
 
   inline uint64_t AnalogToKeyfield(const X_INPUT_GAMEPAD& gamepad) const;
+  bool IsKeyboardEnabledForUser(uint32_t user_index) const;
+  X_INPUT_GAMEPAD GetKeyboardGamepadState(uint32_t user_index) const;
+  bool ComposeGamepadState(uint32_t user_index, X_INPUT_GAMEPAD* out_gamepad);
+  void UpdateVirtualCapabilities(X_INPUT_CAPABILITIES* out_caps) const;
   std::optional<size_t> GetControllerIndexFromInstanceID(
       SDL_JoystickID instance_id);
   ControllerState* GetControllerState(uint32_t user_index);
@@ -82,12 +110,17 @@ class SDLInputDriver final : public InputDriver {
   void UpdateXCapabilities(ControllerState& state);
   void QueueControllerUpdate();
 
+  SDLWindowInputListener window_input_listener_;
+  SDLWindowListener window_listener_;
   bool sdl_events_initialized_;
   bool sdl_gamecontroller_initialized_;
   int sdl_events_unflushed_;
   std::atomic<bool> sdl_pumpevents_queued_;
   std::array<ControllerState, HID_SDL_USER_COUNT> controllers_;
   std::array<KeystrokeState, HID_SDL_USER_COUNT> keystroke_states_;
+  std::array<X_INPUT_STATE, HID_SDL_USER_COUNT> virtual_states_;
+  mutable std::mutex keyboard_state_mutex_;
+  std::array<bool, 256> key_states_;
 };
 
 }  // namespace sdl

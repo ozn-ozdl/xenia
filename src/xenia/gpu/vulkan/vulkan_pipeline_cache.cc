@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <set>
 
 #include "third_party/fmt/include/fmt/format.h"
@@ -393,6 +394,19 @@ VulkanPipelineCache::GetCurrentVertexShaderModification(
   return modification;
 }
 
+static bool IsForzaGame(uint32_t title_id) {
+  switch (title_id) {
+    case 0x4D5309C9: // Forza Horizon
+    case 0x4D530AA4: // Forza Horizon 2
+    case 0x4D5307D5: // Forza Motorsport 2
+    case 0x4D53084C: // Forza Motorsport 3
+    case 0x4D530910: // Forza Motorsport 4
+      return true;
+    default:
+      return false;
+  }
+}
+
 SpirvShaderTranslator::Modification
 VulkanPipelineCache::GetCurrentPixelShaderModification(
     const Shader& shader, uint32_t interpolator_mask,
@@ -407,12 +421,34 @@ VulkanPipelineCache::GetCurrentPixelShaderModification(
               regs.Get<reg::SQ_PROGRAM_CNTL>().ps_num_reg)));
 
   modification.pixel.interpolator_mask = interpolator_mask;
+  xenos::MsaaSamples msaa_samples =
+      regs.Get<reg::RB_SURFACE_INFO>().msaa_samples;
+  if (cvars::vulkan_debug_force_1x_msaa ||
+      cvars::vulkan_debug_force_1x_msaa_shader_state) {
+    msaa_samples = xenos::MsaaSamples::k1X;
+  }
   modification.pixel.interpolators_centroid =
       interpolator_mask &
       ~xenos::GetInterpolatorSamplingPattern(
-          regs.Get<reg::RB_SURFACE_INFO>().msaa_samples,
-          regs.Get<reg::SQ_CONTEXT_MISC>().sc_sample_cntl,
+          msaa_samples, regs.Get<reg::SQ_CONTEXT_MISC>().sc_sample_cntl,
           regs.Get<reg::SQ_INTERPOLATOR_CNTL>().sampling_pattern);
+  switch (cvars::vulkan_debug_interpolator_sampling_override) {
+    case 0:
+      modification.pixel.interpolators_centroid = interpolator_mask;
+      break;
+    case 1:
+      modification.pixel.interpolators_centroid = 0;
+      break;
+    default:
+#if XE_PLATFORM_MAC
+      if (IsForzaGame(shader_storage_title_id_)) {
+        modification.pixel.interpolators_centroid = 0;
+      }
+#endif
+      break;
+  }
+  modification.pixel.interpolators_centroid &=
+      ~cvars::vulkan_debug_interpolator_center_mask;
 
   if (param_gen_pos < xenos::kMaxInterpolators) {
     modification.pixel.param_gen_enable = 1;
@@ -1166,7 +1202,9 @@ bool VulkanPipelineCache::GetCurrentStateDescription(
         // Only use geometry shader if not using the fallback AsTriangleStrip
         // vertex shader type (which is used when geometry shaders aren't
         // supported).
-        if (primitive_processing_result.host_vertex_shader_type !=
+        if (primitive_processing_result.host_primitive_type ==
+                xenos::PrimitiveType::kRectangleList &&
+            primitive_processing_result.host_vertex_shader_type !=
             Shader::HostVertexShaderType::kRectangleListAsTriangleStrip) {
           geometry_shader = PipelineGeometryShader::kRectangleList;
         }
@@ -2607,6 +2645,23 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   vertex_input_state.sType =
       VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
 
+  bool primitive_restart_enable = description.primitive_restart;
+#if XE_PLATFORM_MAC
+  // MoltenVK/Metal can't disable primitive restart for strip-like topologies.
+  // Enabling it is equivalent as long as the index buffer doesn't contain the
+  // fixed restart value as a real vertex index, and the primitive processor
+  // already has host-side handling for Metal-oriented restart normalization.
+  switch (description.primitive_topology) {
+    case PipelinePrimitiveTopology::kLineStrip:
+    case PipelinePrimitiveTopology::kTriangleStrip:
+    case PipelinePrimitiveTopology::kTriangleFan:
+      primitive_restart_enable = true;
+      break;
+    default:
+      break;
+  }
+#endif
+
   VkPipelineInputAssemblyStateCreateInfo input_assembly_state;
   input_assembly_state.sType =
       VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -2615,15 +2670,15 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
   switch (description.primitive_topology) {
     case PipelinePrimitiveTopology::kPointList:
       input_assembly_state.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-      assert_false(description.primitive_restart);
-      if (description.primitive_restart) {
+      assert_false(primitive_restart_enable);
+      if (primitive_restart_enable) {
         return false;
       }
       break;
     case PipelinePrimitiveTopology::kLineList:
       input_assembly_state.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
-      assert_false(description.primitive_restart);
-      if (description.primitive_restart) {
+      assert_false(primitive_restart_enable);
+      if (primitive_restart_enable) {
         return false;
       }
       break;
@@ -2632,8 +2687,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       break;
     case PipelinePrimitiveTopology::kTriangleList:
       input_assembly_state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-      assert_false(description.primitive_restart);
-      if (description.primitive_restart) {
+      assert_false(primitive_restart_enable);
+      if (primitive_restart_enable) {
         return false;
       }
       break;
@@ -2646,15 +2701,15 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
     case PipelinePrimitiveTopology::kLineListWithAdjacency:
       input_assembly_state.topology =
           VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY;
-      assert_false(description.primitive_restart);
-      if (description.primitive_restart) {
+      assert_false(primitive_restart_enable);
+      if (primitive_restart_enable) {
         return false;
       }
       break;
     case PipelinePrimitiveTopology::kPatchList:
       input_assembly_state.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
-      assert_false(description.primitive_restart);
-      if (description.primitive_restart) {
+      assert_false(primitive_restart_enable);
+      if (primitive_restart_enable) {
         return false;
       }
       break;
@@ -2663,7 +2718,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
       return false;
   }
   input_assembly_state.primitiveRestartEnable =
-      description.primitive_restart ? VK_TRUE : VK_FALSE;
+      primitive_restart_enable ? VK_TRUE : VK_FALSE;
 
   VkPipelineViewportStateCreateInfo viewport_state;
   viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;

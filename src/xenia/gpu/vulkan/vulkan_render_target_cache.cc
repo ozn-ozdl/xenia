@@ -1397,6 +1397,9 @@ bool VulkanRenderTargetCache::Update(
   }
 
   auto rb_surface_info = register_file().Get<reg::RB_SURFACE_INFO>();
+  if (cvars::vulkan_debug_force_1x_msaa) {
+    rb_surface_info.msaa_samples = xenos::MsaaSamples::k1X;
+  }
 
   RenderPassKey render_pass_key;
   // Needed even with the fragment shader interlock render backend for passing

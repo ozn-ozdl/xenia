@@ -40,6 +40,24 @@ DECLARE_bool(async_shader_compilation);
 
 DECLARE_bool(gpu_3d_to_2d_texture);
 
+DECLARE_bool(vulkan_debug_draw_log);
+
+DECLARE_int32(vulkan_debug_line_draw_filter);
+
+DECLARE_bool(vulkan_debug_disable_depth_bias);
+
+DECLARE_int32(vulkan_debug_host_vertex_shader_draw_filter);
+
+DECLARE_int32(vulkan_debug_guest_primitive_draw_filter);
+
+DECLARE_int32(vulkan_debug_interpolator_sampling_override);
+
+DECLARE_uint32(vulkan_debug_interpolator_center_mask);
+
+DECLARE_bool(vulkan_debug_force_1x_msaa);
+
+DECLARE_bool(vulkan_debug_force_1x_msaa_shader_state);
+
 #define XE_GPU_FINE_GRAINED_DRAW_SCOPES 1
 
 #endif  // XENIA_GPU_GPU_FLAGS_H_

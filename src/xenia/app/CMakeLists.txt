@@ -126,7 +126,6 @@ iconv
 "-framework QuartzCore"
 "-framework Metal"
 "-framework MetalKit"
-vulkan
 )
 endif()
 

@@ -274,8 +274,10 @@ int InstrEmit_bcctrx(PPCHIRBuilder& f, const InstrData& i) {
     }
   }
 
+  Value* ctr = f.LoadCTR();
+  ctr = f.And(ctr, f.LoadConstantUint64(~uint64_t(3)));
   bool expect_true = !not_cond_ok;
-  return InstrEmit_branch(f, "bcctrx", i.address, f.LoadCTR(), i.XL.LK, cond_ok,
+  return InstrEmit_branch(f, "bcctrx", i.address, ctr, i.XL.LK, cond_ok,
                           expect_true);
 }
 

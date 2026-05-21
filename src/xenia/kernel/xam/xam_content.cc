@@ -39,6 +39,27 @@ namespace xe {
 namespace kernel {
 namespace xam {
 
+dword_result_t XamXlfsInitializeUploadQueue_entry(const ppc_context_t& ctx) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamXlfsInitializeUploadQueue, kNone, kStub);
+
+dword_result_t XamXlfsUninitializeUploadQueue_entry(const ppc_context_t& ctx) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamXlfsUninitializeUploadQueue, kNone, kStub);
+
+dword_result_t XamXlfsMountUploadQueueInstance_entry(const ppc_context_t& ctx) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamXlfsMountUploadQueueInstance, kNone, kStub);
+
+dword_result_t XamXlfsUnmountUploadQueueInstance_entry(
+    const ppc_context_t& ctx) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamXlfsUnmountUploadQueueInstance, kNone, kStub);
+
 dword_result_t XamContentGetLicenseMask_entry(lpdword_t mask_ptr,
                                               lpvoid_t overlapped_ptr) {
   if (!mask_ptr) {

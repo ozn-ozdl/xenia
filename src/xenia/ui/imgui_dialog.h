@@ -35,6 +35,7 @@ class ImGuiDialog {
   void Draw();
 
   bool IsClosing() const { return has_close_pending_; }
+  ImGuiDrawer* GetDrawer() const { return imgui_drawer_; }
 
  protected:
   ImGuiDialog(ImGuiDrawer* imgui_drawer);

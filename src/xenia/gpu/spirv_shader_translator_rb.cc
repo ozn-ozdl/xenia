@@ -1528,8 +1528,8 @@ void SpirvShaderTranslator::FSI_LoadSampleMask(spv::Id msaa_samples) {
   spv::Id input_sample_mask_value = builder_->createUnaryOp(
       spv::OpBitcast, type_uint_,
       builder_->createLoad(
-          builder_->createAccessChain(spv::StorageClassInput,
-                                      input_sample_mask_, id_vector_temp_),
+          CreateAccessChainPointer(spv::StorageClassInput, type_int_,
+                                   input_sample_mask_, id_vector_temp_),
           spv::NoPrecision));
 
   spv::Block& block_msaa_head = *builder_->getBuildPoint();
@@ -3895,8 +3895,9 @@ void SpirvShaderTranslator::FSI_AlphaToMask() {
   // gl_SampleMask is an array, so we need to access element [0].
   id_vector_temp_.clear();
   id_vector_temp_.push_back(builder_->makeIntConstant(0));
-  spv::Id sample_mask_element = builder_->createAccessChain(
-      spv::StorageClassOutput, output_fragment_sample_mask_, id_vector_temp_);
+  spv::Id sample_mask_element = CreateAccessChainPointer(
+      spv::StorageClassOutput, type_int_, output_fragment_sample_mask_,
+      id_vector_temp_);
   spv::Id full_coverage = builder_->makeIntConstant(-1);  // All bits set
   builder_->createStore(full_coverage, sample_mask_element);
 
@@ -4095,8 +4096,9 @@ void SpirvShaderTranslator::FSI_AlphaToMask() {
     // Write to gl_SampleMask[0].
     id_vector_temp_.clear();
     id_vector_temp_.push_back(builder_->makeIntConstant(0));
-    spv::Id sample_mask_element = builder_->createAccessChain(
-        spv::StorageClassOutput, output_fragment_sample_mask_, id_vector_temp_);
+    spv::Id sample_mask_element = CreateAccessChainPointer(
+        spv::StorageClassOutput, type_int_, output_fragment_sample_mask_,
+        id_vector_temp_);
     spv::Id coverage_int =
         builder_->createUnaryOp(spv::OpBitcast, type_int_, coverage_final);
     builder_->createStore(coverage_int, sample_mask_element);

@@ -15,6 +15,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/profiling.h"
+#include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/ucode.h"
 #include "xenia/gpu/xenos.h"
@@ -260,9 +261,12 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
   }
   // Top-left rule - .5 exclusive without MSAA, 1. exclusive with MSAA.
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  xenos::MsaaSamples msaa_samples = rb_surface_info.msaa_samples;
+  if (cvars::vulkan_debug_force_1x_msaa) {
+    msaa_samples = xenos::MsaaSamples::k1X;
+  }
   return (uint32_t(std::max(int32_t(0), max_y_24p8)) +
-          ((rb_surface_info.msaa_samples == xenos::MsaaSamples::k1X) ? 127
-                                                                     : 255)) >>
+          ((msaa_samples == xenos::MsaaSamples::k1X) ? 127 : 255)) >>
          8;
 }
 

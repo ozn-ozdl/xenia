@@ -28,6 +28,44 @@ void KeEnableFpuExceptions_entry(
   kthread->fpu_exceptions_on = static_cast<uint32_t>(ctx->r[3]) != 0;
 }
 DECLARE_XBOXKRNL_EXPORT1(KeEnableFpuExceptions, kNone, kStub);
+
+dword_result_t EtxProducerRegister_entry(const ppc_context_t& ctx) {
+  // Event Tracing for Xbox is diagnostic-only for retail titles. Returning a
+  // stable dummy handle lets modules that register providers continue without
+  // requiring a host ETX implementation.
+  uint32_t registration_handle_ptr = static_cast<uint32_t>(ctx->r[4]);
+  if (registration_handle_ptr) {
+    xe::store_and_swap<uint32_t>(
+        ctx.TranslateVirtual<uint32_t*>(registration_handle_ptr), 1);
+  }
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(EtxProducerRegister, kNone, kStub);
+
+dword_result_t EtxProducerUnregister_entry(const ppc_context_t& ctx) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(EtxProducerUnregister, kNone, kStub);
+
+dword_result_t EtxProducerLog_entry(const ppc_context_t& ctx) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT2(EtxProducerLog, kNone, kStub, kHighFrequency);
+
+dword_result_t EtxProducerLogV_entry(const ppc_context_t& ctx) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT2(EtxProducerLogV, kNone, kStub, kHighFrequency);
+
+dword_result_t EtxProducerLogXwpp_entry(const ppc_context_t& ctx) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT2(EtxProducerLogXwpp, kNone, kStub, kHighFrequency);
+
+dword_result_t EtxProducerLogXwppV_entry(const ppc_context_t& ctx) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT2(EtxProducerLogXwppV, kNone, kStub, kHighFrequency);
 #if 0
 struct __declspec(align(8)) fpucontext_ptr_t {
   char unknown_data[158];

@@ -179,6 +179,16 @@ class XObject {
   const std::string& name() const { return name_; }
   uint32_t guest_object() const { return guest_object_ptr_; }
 
+  // Write the signal_state field directly into the guest's X_DISPATCH_HEADER.
+  // Some games poll the header directly instead of calling kernel APIs.
+  void WriteGuestSignalState(uint32_t signal_state) {
+    if (guest_object_ptr_) {
+      auto header = memory()->TranslateVirtual<X_DISPATCH_HEADER*>(
+          guest_object_ptr_);
+      header->signal_state = signal_state;
+    }
+  }
+
   // Has this object been created for use by the host?
   // Host objects are persisted through reloads/etc.
   bool is_host_object() const { return host_object_; }
@@ -226,6 +236,9 @@ class XObject {
                                        void* native_ptr, int32_t as_type = -1,
                                        bool already_locked = false);
 
+  uint32_t priority_increment() const { return priority_increment_; }
+  void set_priority_increment(uint32_t inc) { priority_increment_ = inc; }
+
  protected:
   bool SaveObject(ByteStream* stream);
   bool RestoreObject(ByteStream* stream);
@@ -252,6 +265,8 @@ class XObject {
   static uint32_t TimeoutTicksToMs(int64_t timeout_ticks);
 
   KernelState* kernel_state_;
+
+  uint32_t priority_increment_ = 0;
 
   // Host objects are persisted through resets/etc.
   bool host_object_ = false;

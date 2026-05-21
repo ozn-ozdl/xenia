@@ -42,12 +42,12 @@ class XamDialog : public xe::ui::ImGuiDialog {
 
 class MessageBoxDialog : public XamDialog {
  public:
-  MessageBoxDialog(xe::ui::ImGuiDrawer* imgui_drawer, std::string& title,
-                   std::string& description, std::vector<std::string> buttons,
+  MessageBoxDialog(xe::ui::ImGuiDrawer* imgui_drawer, std::string title,
+                   std::string description, std::vector<std::string> buttons,
                    uint32_t default_button)
       : XamDialog(imgui_drawer),
-        title_(title),
-        description_(description),
+        title_(std::move(title)),
+        description_(std::move(description)),
         buttons_(std::move(buttons)),
         default_button_(default_button),
         chosen_button_(default_button) {
@@ -72,13 +72,13 @@ class MessageBoxDialog : public XamDialog {
 
 class KeyboardInputDialog : public XamDialog {
  public:
-  KeyboardInputDialog(xe::ui::ImGuiDrawer* imgui_drawer, std::string& title,
-                      std::string& description, std::string& default_text,
+  KeyboardInputDialog(xe::ui::ImGuiDrawer* imgui_drawer, std::string title,
+                      std::string description, std::string default_text,
                       size_t max_length)
       : XamDialog(imgui_drawer),
-        title_(title),
-        description_(description),
-        default_text_(default_text),
+        title_(std::move(title)),
+        description_(std::move(description)),
+        default_text_(std::move(default_text)),
         max_length_(max_length),
         text_buffer_() {
     if (!title_.size()) {

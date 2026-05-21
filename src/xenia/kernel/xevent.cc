@@ -23,6 +23,7 @@ XEvent::~XEvent() = default;
 void XEvent::Initialize(bool manual_reset, bool initial_state) {
   assert_false(event_);
 
+  manual_reset_ = manual_reset;
   this->CreateNative<X_KEVENT>();
 
   if (manual_reset) {
@@ -31,6 +32,7 @@ void XEvent::Initialize(bool manual_reset, bool initial_state) {
     event_ = xe::threading::Event::CreateAutoResetEvent(initial_state);
   }
   assert_not_null(event_);
+  WriteGuestSignalState(initial_state ? 1 : 0);
 }
 
 void XEvent::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
@@ -55,20 +57,28 @@ void XEvent::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
     event_ = xe::threading::Event::CreateAutoResetEvent(initial_state);
   }
   assert_not_null(event_);
+  WriteGuestSignalState(initial_state ? 1 : 0);
 }
 
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
+  set_priority_increment(priority_increment);
   event_->Set();
+  WriteGuestSignalState(1);
   return 1;
 }
 
 int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
+  set_priority_increment(priority_increment);
   event_->Pulse();
+  // Auto-reset events: after pulse, state goes back to 0.
+  // Manual-reset events: state stays at 1 until explicitly reset.
+  WriteGuestSignalState(manual_reset_ ? 1 : 0);
   return 1;
 }
 
 int32_t XEvent::Reset() {
   event_->Reset();
+  WriteGuestSignalState(0);
   return 1;
 }
 void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
@@ -77,7 +87,17 @@ void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
   *out_type = type;
   *out_state = state;
 }
-void XEvent::Clear() { event_->Reset(); }
+
+void XEvent::Clear() {
+  event_->Reset();
+  WriteGuestSignalState(0);
+}
+
+void XEvent::WaitCallback() {
+  if (!manual_reset_) {
+    WriteGuestSignalState(0);
+  }
+}
 
 bool XEvent::Save(ByteStream* stream) {
   XELOGD("XEvent {:08X} ({})", handle(), manual_reset_ ? "manual" : "auto");

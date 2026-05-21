@@ -231,17 +231,34 @@ class XmaContext {
     is_enabled_.store(is_enabled, std::memory_order_release);
   }
 
+  uint64_t PrepareWorkDoneWait() {
+    return work_completion_generation_.load(std::memory_order_acquire);
+  }
+  bool IsWorkDone(uint64_t generation) const {
+    return work_completion_generation_.load(std::memory_order_acquire) !=
+           generation;
+  }
   // Signals that the worker has finished processing this context after a kick.
   void SignalWorkDone() {
+    work_completion_generation_.fetch_add(1, std::memory_order_release);
     if (work_completion_event_) {
       work_completion_event_->Set();
     }
   }
   // Blocks until the worker has finished processing this context.
-  void WaitForWorkDone() {
+  bool WaitForWorkDone(uint64_t generation,
+                       std::chrono::milliseconds timeout =
+                           std::chrono::milliseconds::max()) {
     if (work_completion_event_) {
-      xe::threading::Wait(work_completion_event_.get(), false);
+      while (!IsWorkDone(generation)) {
+        auto result = xe::threading::Wait(work_completion_event_.get(), false,
+                                          timeout);
+        if (result != xe::threading::WaitResult::kSuccess) {
+          return IsWorkDone(generation);
+        }
+      }
     }
+    return true;
   }
 
  protected:
@@ -257,6 +274,7 @@ class XmaContext {
   xe_mutex lock_;
   std::atomic<bool> is_allocated_ = false;
   std::atomic<bool> is_enabled_ = false;
+  std::atomic<uint64_t> work_completion_generation_ = 0;
   std::unique_ptr<xe::threading::Event> work_completion_event_;
 
   // ffmpeg structures

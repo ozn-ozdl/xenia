@@ -20,6 +20,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <ctime>
@@ -158,6 +159,7 @@ class PosixConditionBase {
     }
     if (executed) {
       post_execution();
+      lock.unlock();
       return WaitResult::kSuccess;
     }
     return WaitResult::kTimeout;
@@ -166,50 +168,85 @@ class PosixConditionBase {
   static std::pair<WaitResult, size_t> WaitMultiple(
       std::vector<PosixConditionBase*>&& handles, bool wait_all,
       std::chrono::milliseconds timeout) {
-    assert_true(!handles.empty());
-
-    // Construct a condition for all or any depending on wait_all
-    std::function<bool()> predicate;
-    {
-      using iter_t = std::vector<PosixConditionBase*>::const_iterator;
-      const auto predicate_inner = [](auto h) { return h->signaled(); };
-      const auto operation =
-          wait_all ? std::all_of<iter_t, decltype(predicate_inner)>
-                   : std::any_of<iter_t, decltype(predicate_inner)>;
-      predicate = [&handles, operation, predicate_inner] {
-        return operation(handles.cbegin(), handles.cend(), predicate_inner);
-      };
+    if (handles.size() == 1) {
+      return std::make_pair(handles[0]->Wait(timeout), 0);
     }
 
-    // TODO(bwrsandman, Triang3l) This is controversial, see issue #1677
-    // This will probably cause a deadlock on the next thread doing any waiting
-    // if the thread is suspended between locking and waiting
-    std::unique_lock lock(mutex_);
-
-    bool wait_success = true;
-    // If the timeout is infinite, wait without timeout.
-    // The predicate will be checked before beginning the wait
-    if (timeout == std::chrono::milliseconds::max()) {
-      cond_.wait(lock, predicate);
-    } else {
-      // Wait with timeout.
-      wait_success = cond_.wait_for(lock, timeout, predicate);
-    }
-    if (wait_success) {
-      auto first_signaled = std::numeric_limits<size_t>::max();
-      for (auto i = 0u; i < handles.size(); ++i) {
+    auto check_signaled = [&]() -> std::pair<bool, size_t> {
+      size_t first = SIZE_MAX;
+      for (size_t i = 0; i < handles.size(); ++i) {
         if (handles[i]->signaled()) {
-          if (first_signaled > i) {
-            first_signaled = i;
+          first = std::min(first, i);
+          if (!wait_all) {
+            return {true, first};
           }
-          handles[i]->post_execution();
-          if (!wait_all) break;
+        } else if (wait_all) {
+          return {false, 0};
         }
       }
-      assert_true(std::numeric_limits<size_t>::max() != first_signaled);
-      return std::make_pair(WaitResult::kSuccess, first_signaled);
+      return {wait_all && first != SIZE_MAX, first};
+    };
+
+    auto deadline = timeout == std::chrono::milliseconds::max()
+                        ? std::chrono::steady_clock::time_point::max()
+                        : std::chrono::steady_clock::now() + timeout;
+
+    std::unique_lock lock(wait_multiple_mutex_);
+    while (true) {
+      auto [met, idx] = check_signaled();
+      if (met) {
+        lock.unlock();
+        if (wait_all) {
+          for (auto* handle : handles) {
+            std::lock_guard handle_lock(handle->mutex_);
+            handle->post_execution();
+          }
+        } else {
+          std::lock_guard handle_lock(handles[idx]->mutex_);
+          handles[idx]->post_execution();
+        }
+        return std::make_pair(WaitResult::kSuccess, idx);
+      }
+
+      if (timeout != std::chrono::milliseconds::max()) {
+        if (!wait_multiple_cond_.wait_until(
+                lock, deadline, [&] { return check_signaled().first; })) {
+          lock.unlock();
+          return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+        }
+      } else {
+        wait_multiple_cond_.wait(lock);
+      }
     }
-    return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+  }
+
+  static WaitResult SignalAndWait(PosixConditionBase& signal_condition,
+                                  PosixConditionBase& wait_condition,
+                                  std::chrono::milliseconds timeout) {
+    {
+      auto lock = std::unique_lock(signal_condition.mutex_);
+      if (!signal_condition.SignalLocked()) {
+        return WaitResult::kFailed;
+      }
+    }
+
+    bool executed;
+    auto predicate = [&wait_condition] { return wait_condition.signaled(); };
+    auto lock = std::unique_lock(wait_condition.mutex_);
+    if (predicate()) {
+      executed = true;
+    } else if (timeout == std::chrono::milliseconds::max()) {
+      wait_condition.cond_.wait(lock, predicate);
+      executed = true;
+    } else {
+      executed = wait_condition.cond_.wait_for(lock, timeout, predicate);
+    }
+    if (executed) {
+      wait_condition.post_execution();
+      lock.unlock();
+      return WaitResult::kSuccess;
+    }
+    return WaitResult::kTimeout;
   }
 
   [[nodiscard]] virtual void* native_handle() const {
@@ -217,14 +254,17 @@ class PosixConditionBase {
   }
 
  protected:
+  [[nodiscard]] virtual bool SignalLocked() = 0;
   [[nodiscard]] inline virtual bool signaled() const = 0;
   inline virtual void post_execution() = 0;
-  static std::condition_variable cond_;
-  static std::mutex mutex_;
+  mutable std::condition_variable cond_;
+  mutable std::mutex mutex_;
+  static std::condition_variable wait_multiple_cond_;
+  static std::mutex wait_multiple_mutex_;
 };
 
-std::condition_variable PosixConditionBase::cond_;
-std::mutex PosixConditionBase::mutex_;
+std::condition_variable PosixConditionBase::wait_multiple_cond_;
+std::mutex PosixConditionBase::wait_multiple_mutex_;
 
 // There really is no native POSIX handle for a single wait/signal construct
 // pthreads is at a lower level with more handles for such a mechanism.
@@ -242,24 +282,34 @@ class PosixCondition<Event> : public PosixConditionBase {
 
   bool Signal() override {
     auto lock = std::unique_lock(mutex_);
-    signal_ = true;
+    return SignalLocked();
+  }
+
+  bool SignalLocked() override {
+    signal_.store(true, std::memory_order_release);
     cond_.notify_all();
+    {
+      std::lock_guard lock(wait_multiple_mutex_);
+      wait_multiple_cond_.notify_all();
+    }
     return true;
   }
 
   void Reset() {
     auto lock = std::unique_lock(mutex_);
-    signal_ = false;
+    signal_.store(false, std::memory_order_relaxed);
   }
 
  private:
-  [[nodiscard]] bool signaled() const override { return signal_; }
+  [[nodiscard]] bool signaled() const override {
+    return signal_.load(std::memory_order_acquire);
+  }
   void post_execution() override {
     if (!manual_reset_) {
-      signal_ = false;
+      signal_.store(false, std::memory_order_release);
     }
   }
-  bool signal_;
+  std::atomic<bool> signal_;
   const bool manual_reset_;
 };
 
@@ -269,26 +319,45 @@ class PosixCondition<Semaphore> final : public PosixConditionBase {
   PosixCondition(uint32_t initial_count, uint32_t maximum_count)
       : count_(initial_count), maximum_count_(maximum_count) {}
 
-  bool Signal() override { return Release(1, nullptr); }
+  bool Signal() override {
+    auto lock = std::unique_lock(mutex_);
+    return SignalLocked();
+  }
+
+  bool SignalLocked() override { return ReleaseLocked(1); }
+
+  bool ReleaseLocked(uint32_t release_count) {
+    count_.fetch_add(release_count, std::memory_order_release);
+    cond_.notify_all();
+    {
+      std::lock_guard lock(wait_multiple_mutex_);
+      wait_multiple_cond_.notify_all();
+    }
+    return true;
+  }
 
   bool Release(uint32_t release_count, int* out_previous_count) {
-    if (maximum_count_ - count_ >= release_count) {
-      auto lock = std::unique_lock(mutex_);
-      if (out_previous_count) *out_previous_count = count_;
-      count_ += release_count;
-      cond_.notify_all();
-      return true;
+    auto lock = std::unique_lock(mutex_);
+    if (maximum_count_ - count_.load(std::memory_order_relaxed) >=
+        release_count) {
+      if (out_previous_count) {
+        *out_previous_count =
+            static_cast<int>(count_.load(std::memory_order_relaxed));
+      }
+      return ReleaseLocked(release_count);
     }
     return false;
   }
 
  private:
-  [[nodiscard]] bool signaled() const override { return count_ > 0; }
+  [[nodiscard]] bool signaled() const override {
+    return count_.load(std::memory_order_acquire) > 0;
+  }
   void post_execution() override {
-    count_--;
+    count_.fetch_sub(1, std::memory_order_release);
     cond_.notify_all();
   }
-  uint32_t count_;
+  std::atomic<uint32_t> count_;
   const uint32_t maximum_count_;
 };
 
@@ -297,22 +366,35 @@ class PosixCondition<Mutant> final : public PosixConditionBase {
  public:
   explicit PosixCondition(bool initial_owner) : count_(0) {
     if (initial_owner) {
-      count_ = 1;
+      count_.store(1, std::memory_order_release);
       owner_ = std::this_thread::get_id();
     }
   }
 
-  bool Signal() override { return Release(); }
+  bool Signal() override {
+    auto lock = std::unique_lock(mutex_);
+    return SignalLocked();
+  }
+
+  bool SignalLocked() override { return ReleaseLocked(); }
+
+  bool ReleaseLocked() {
+    uint32_t prev = count_.fetch_sub(1, std::memory_order_release);
+    if (prev == 1) {
+      cond_.notify_all();
+      {
+        std::lock_guard lock(wait_multiple_mutex_);
+        wait_multiple_cond_.notify_all();
+      }
+    }
+    return true;
+  }
 
   bool Release() {
-    if (owner_ == std::this_thread::get_id() && count_ > 0) {
-      auto lock = std::unique_lock(mutex_);
-      --count_;
-      // Free to be acquired by another thread
-      if (count_ == 0) {
-        cond_.notify_all();
-      }
-      return true;
+    auto lock = std::unique_lock(mutex_);
+    if (owner_ == std::this_thread::get_id() &&
+        count_.load(std::memory_order_acquire) > 0) {
+      return ReleaseLocked();
     }
     return false;
   }
@@ -323,13 +405,14 @@ class PosixCondition<Mutant> final : public PosixConditionBase {
 
  private:
   [[nodiscard]] bool signaled() const override {
-    return count_ == 0 || owner_ == std::this_thread::get_id();
+    uint32_t c = count_.load(std::memory_order_acquire);
+    return c == 0 || owner_ == std::this_thread::get_id();
   }
   void post_execution() override {
-    count_++;
+    count_.fetch_add(1, std::memory_order_release);
     owner_ = std::this_thread::get_id();
   }
-  uint32_t count_;
+  std::atomic<uint32_t> count_;
   std::thread::id owner_;
 };
 
@@ -342,9 +425,17 @@ class PosixCondition<Timer> final : public PosixConditionBase {
   ~PosixCondition() override { Cancel(); }
 
   bool Signal() override {
-    std::lock_guard lock(mutex_);
-    signal_ = true;
+    auto lock = std::unique_lock(mutex_);
+    return SignalLocked();
+  }
+
+  bool SignalLocked() override {
+    signal_.store(true, std::memory_order_release);
     cond_.notify_all();
+    {
+      std::lock_guard lock(wait_multiple_mutex_);
+      wait_multiple_cond_.notify_all();
+    }
     return true;
   }
 
@@ -355,7 +446,7 @@ class PosixCondition<Timer> final : public PosixConditionBase {
     std::lock_guard lock(mutex_);
 
     callback_ = std::move(opt_callback);
-    signal_ = false;
+    signal_.store(false, std::memory_order_release);
     wait_item_ = QueueTimerOnce(&CompletionRoutine, this, due_time);
   }
 
@@ -367,7 +458,7 @@ class PosixCondition<Timer> final : public PosixConditionBase {
     std::lock_guard lock(mutex_);
 
     callback_ = std::move(opt_callback);
-    signal_ = false;
+    signal_.store(false, std::memory_order_release);
     wait_item_ =
         QueueTimerRecurring(&CompletionRoutine, this, due_time, period);
   }
@@ -399,15 +490,17 @@ class PosixCondition<Timer> final : public PosixConditionBase {
     }
   }
 
-  [[nodiscard]] bool signaled() const override { return signal_; }
+  [[nodiscard]] bool signaled() const override {
+    return signal_.load(std::memory_order_acquire);
+  }
   void post_execution() override {
     if (!manual_reset_) {
-      signal_ = false;
+      signal_.store(false, std::memory_order_release);
     }
   }
   std::weak_ptr<TimerQueueWaitItem> wait_item_;
   std::function<void()> callback_;
-  volatile bool signal_;
+  std::atomic<bool> signal_;
   const bool manual_reset_;
 };
 
@@ -488,6 +581,8 @@ class PosixCondition<Thread> final : public PosixConditionBase {
   }
 
   bool Signal() override { return true; }
+
+  bool SignalLocked() override { return true; }
 
   std::string name() const {
     WaitStarted();
@@ -626,6 +721,10 @@ class PosixCondition<Thread> final : public PosixConditionBase {
       exit_code_ = exit_code;
       signaled_ = true;
       cond_.notify_all();
+      {
+        std::lock_guard mult_lock(wait_multiple_mutex_);
+        wait_multiple_cond_.notify_all();
+      }
     }
     if (is_current_thread) {
       pthread_exit(reinterpret_cast<void*>(exit_code));
@@ -746,9 +845,9 @@ WaitResult SignalAndWait(WaitHandle* wait_handle_to_signal,
     return WaitResult::kFailed;
   }
   if (is_alertable) alertable_state_ = true;
-  if (posix_wait_handle_to_signal->condition().Signal()) {
-    result = posix_wait_handle_to_wait_on->condition().Wait(timeout);
-  }
+  result = PosixConditionBase::SignalAndWait(
+      posix_wait_handle_to_signal->condition(),
+      posix_wait_handle_to_wait_on->condition(), timeout);
   if (is_alertable) alertable_state_ = false;
   return result;
 }
@@ -987,10 +1086,14 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     thread->handle_.state_ = State::kFinished;
   }
 
-  std::unique_lock lock(mutex_);
+  std::unique_lock lock(thread->handle_.mutex_);
   thread->handle_.exit_code_ = 0;
   thread->handle_.signaled_ = true;
-  cond_.notify_all();
+  thread->handle_.cond_.notify_all();
+  {
+    std::lock_guard mult_lock(PosixConditionBase::wait_multiple_mutex_);
+    PosixConditionBase::wait_multiple_cond_.notify_all();
+  }
 
   current_thread_ = nullptr;
   return nullptr;

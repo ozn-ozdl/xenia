@@ -124,6 +124,7 @@ class MMIOHandler {
     static constexpr uint8_t kArm64ValueRegV0 = 32;
 
     size_t length;
+    size_t value_size;
     // Inidicates this is a load (or conversely a store).
     bool is_load;
     // Indicates the memory must be swapped.

@@ -103,11 +103,13 @@ namespace gpu {
 PrimitiveProcessor::~PrimitiveProcessor() { ShutdownCommon(); }
 
 bool PrimitiveProcessor::InitializeCommon(
-    bool full_32bit_vertex_indices_supported, bool triangle_fans_supported,
+    bool full_32bit_vertex_indices_supported,
+    bool primitive_reset_always_enabled, bool triangle_fans_supported,
     bool line_loops_supported, bool quad_lists_supported,
     bool point_sprites_supported_without_vs_expansion,
     bool rectangle_lists_supported_without_vs_expansion) {
   full_32bit_vertex_indices_used_ = full_32bit_vertex_indices_supported;
+  primitive_reset_always_enabled_ = primitive_reset_always_enabled;
   convert_triangle_fans_to_lists_ =
       !triangle_fans_supported || cvars::force_convert_triangle_fans_to_lists;
   convert_line_loops_to_strips_ =
@@ -954,6 +956,47 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
             }
             cache_transaction.SetNewResult(cacheable);
           }
+        }
+      } else if (primitive_reset_always_enabled_ &&
+                 guest_index_format == xenos::IndexFormat::kInt16) {
+        switch (host_primitive_type) {
+          case xenos::PrimitiveType::kLineStrip:
+          case xenos::PrimitiveType::kTriangleStrip:
+          case xenos::PrimitiveType::kTriangleFan: {
+            trace_writer_.WriteMemoryRead(guest_index_base,
+                                          guest_index_buffer_needed_bytes);
+            CacheTransaction cache_transaction(
+                *this, CacheKey(guest_index_base, guest_draw_vertex_count,
+                                guest_index_format, guest_index_endian,
+                                guest_primitive_reset_enabled));
+            if (cache_transaction.GetFoundResult()) {
+              cacheable = *cache_transaction.GetFoundResult();
+            } else {
+              auto guest_indices =
+                  memory_.TranslatePhysical<const uint16_t*>(guest_index_base);
+              if (IsResetUsed(guest_indices, guest_draw_vertex_count,
+                              UINT16_MAX)) {
+                cacheable.index_buffer_type =
+                    ProcessedIndexBufferType::kHostConverted;
+                cacheable.host_index_format = xenos::IndexFormat::kInt32;
+                auto host_indices = reinterpret_cast<uint32_t*>(
+                    RequestHostConvertedIndexBufferForCurrentFrame(
+                        xenos::IndexFormat::kInt32, guest_draw_vertex_count,
+                        true, guest_index_base,
+                        cacheable.host_index_buffer_handle));
+                if (!host_indices) {
+                  return false;
+                }
+                for (uint32_t i = 0; i < guest_draw_vertex_count; ++i) {
+                  host_indices[i] = guest_indices[i];
+                }
+              }
+              cache_transaction.SetNewResult(cacheable);
+            }
+            break;
+          }
+          default:
+            break;
         }
       }
     }

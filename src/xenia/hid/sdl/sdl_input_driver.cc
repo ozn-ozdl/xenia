@@ -9,6 +9,10 @@
 
 #include "xenia/hid/sdl/sdl_input_driver.h"
 
+#include <algorithm>
+#include <climits>
+#include <cstring>
+
 #if XE_PLATFORM_WIN32
 #include "xenia/base/platform_win.h"
 #endif  // XE_PLATFORM_WIN32
@@ -26,21 +30,48 @@
 DEFINE_path(mappings_file, "gamecontrollerdb.txt",
             "Filename of a database with custom game controller mappings.",
             "SDL");
+DEFINE_bool(keyboard, true,
+            "Enable a simple keyboard-backed virtual controller for testing.",
+            "HID.SDL");
+DEFINE_int32(keyboard_user_index, 0,
+             "Controller slot [0, 3] that receives SDL keyboard input.",
+             "HID.SDL");
 
 namespace xe {
 namespace hid {
 namespace sdl {
 
+namespace {
+
+constexpr int16_t kKeyboardThumbMin = SHRT_MIN;
+constexpr int16_t kKeyboardThumbMax = SHRT_MAX;
+
+int16_t CombineThumbAxis(int16_t base, int16_t overlay) {
+  return static_cast<int16_t>(std::clamp<int32_t>(
+      int32_t(base) + int32_t(overlay), int32_t(SHRT_MIN), int32_t(SHRT_MAX)));
+}
+
+}  // namespace
+
 SDLInputDriver::SDLInputDriver(xe::ui::Window* window, size_t window_z_order)
     : InputDriver(window, window_z_order),
+      window_input_listener_(*this),
+      window_listener_(*this),
       sdl_events_initialized_(false),
       sdl_gamecontroller_initialized_(false),
       sdl_events_unflushed_(0),
       sdl_pumpevents_queued_(false),
       controllers_(),
-      keystroke_states_() {}
+      keystroke_states_(),
+      virtual_states_(),
+      key_states_() {
+  window->AddInputListener(&window_input_listener_, window_z_order);
+  window->AddListener(&window_listener_);
+}
 
 SDLInputDriver::~SDLInputDriver() {
+  window()->RemoveInputListener(&window_input_listener_);
+  window()->RemoveListener(&window_listener_);
   // Make sure the CallInUIThread is executed before destroying the references.
   if (sdl_pumpevents_queued_) {
     window()->app_context().CallInUIThreadSynchronous([this]() {
@@ -199,15 +230,18 @@ X_RESULT SDLInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
   QueueControllerUpdate();
 
   auto controller = GetControllerState(user_index);
-  if (!controller) {
+  if (!controller && !IsKeyboardEnabledForUser(user_index)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
-  // Unfortunately drivers can't present all information immediately (e.g.
-  // battery information) so this needs to be refreshed every time.
-  UpdateXCapabilities(*controller);
-
-  std::memcpy(out_caps, &controller->caps, sizeof(*out_caps));
+  if (controller) {
+    // Unfortunately drivers can't present all information immediately (e.g.
+    // battery information) so this needs to be refreshed every time.
+    UpdateXCapabilities(*controller);
+    std::memcpy(out_caps, &controller->caps, sizeof(*out_caps));
+  } else {
+    UpdateVirtualCapabilities(out_caps);
+  }
 
   return X_ERROR_SUCCESS;
 }
@@ -221,16 +255,17 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index,
 
   QueueControllerUpdate();
 
-  auto controller = GetControllerState(user_index);
-  if (!controller) {
+  X_INPUT_GAMEPAD gamepad = {};
+  if (!ComposeGamepadState(user_index, &gamepad)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
-  if (controller->state_changed) {
-    controller->state.packet_number++;
-    controller->state_changed = false;
+  auto& virtual_state = virtual_states_.at(user_index);
+  if (std::memcmp(&virtual_state.gamepad, &gamepad, sizeof(gamepad)) != 0) {
+    virtual_state.packet_number++;
+    virtual_state.gamepad = gamepad;
   }
-  std::memcpy(out_state, &controller->state, sizeof(*out_state));
+  std::memcpy(out_state, &virtual_state, sizeof(*out_state));
   return X_ERROR_SUCCESS;
 }
 
@@ -244,8 +279,11 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index,
   QueueControllerUpdate();
 
   auto controller = GetControllerState(user_index);
-  if (!controller) {
+  if (!controller && !IsKeyboardEnabledForUser(user_index)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  if (!controller) {
+    return X_ERROR_SUCCESS;
   }
 
 #if SDL_VERSION_ATLEAST(2, 0, 9)
@@ -322,8 +360,8 @@ X_RESULT SDLInputDriver::GetKeystroke(uint32_t users, uint32_t flags,
 
   for (uint32_t user_index = (user_any ? 0 : users);
        user_index < (user_any ? HID_SDL_USER_COUNT : users + 1); user_index++) {
-    auto controller = GetControllerState(user_index);
-    if (!controller) {
+    X_INPUT_GAMEPAD gamepad = {};
+    if (!ComposeGamepadState(user_index, &gamepad)) {
       if (user_any) {
         continue;
       } else {
@@ -334,8 +372,7 @@ X_RESULT SDLInputDriver::GetKeystroke(uint32_t users, uint32_t flags,
     // If input is not active (e.g. due to a dialog overlay), force buttons to
     // "unpressed". The algorithm will automatically send UP events when
     // `is_active()` goes low and DOWN events when it goes high again.
-    const uint64_t curr_butts = controller->state.gamepad.buttons |
-                                AnalogToKeyfield(controller->state.gamepad);
+    const uint64_t curr_butts = gamepad.buttons | AnalogToKeyfield(gamepad);
     KeystrokeState& last = keystroke_states_.at(user_index);
 
     // Handle repeating
@@ -409,6 +446,19 @@ X_RESULT SDLInputDriver::GetKeystroke(uint32_t users, uint32_t flags,
 
 InputType SDLInputDriver::GetInputType() const { return InputType::Controller; }
 
+void SDLInputDriver::SDLWindowInputListener::OnKeyDown(ui::KeyEvent& e) {
+  driver_.OnKey(e, true);
+}
+
+void SDLInputDriver::SDLWindowInputListener::OnKeyUp(ui::KeyEvent& e) {
+  driver_.OnKey(e, false);
+}
+
+void SDLInputDriver::SDLWindowListener::OnLostFocus(ui::UISetupEvent& e) {
+  (void)e;
+  driver_.ClearKeyboardState();
+}
+
 void SDLInputDriver::HandleEvent(const SDL_Event& event) {
   // This callback will likely run on the thread that posts the event, which
   // may be a dedicated thread SDL has created for the joystick subsystem.
@@ -440,6 +490,23 @@ void SDLInputDriver::HandleEvent(const SDL_Event& event) {
       break;
   }
   return;
+}
+
+void SDLInputDriver::OnKey(ui::KeyEvent& e, bool is_down) {
+  if (!cvars::keyboard) {
+    return;
+  }
+  auto virtual_key = static_cast<uint16_t>(e.virtual_key());
+  if (virtual_key >= key_states_.size()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(keyboard_state_mutex_);
+  key_states_[virtual_key] = is_down;
+}
+
+void SDLInputDriver::ClearKeyboardState() {
+  std::lock_guard<std::mutex> lock(keyboard_state_mutex_);
+  key_states_.fill(false);
 }
 
 void SDLInputDriver::OnControllerDeviceAdded(const SDL_Event& event) {
@@ -778,6 +845,111 @@ inline uint64_t SDLInputDriver::AnalogToKeyfield(
     thumb_y = gamepad.thumb_ry;
   }
   return f;
+}
+
+bool SDLInputDriver::IsKeyboardEnabledForUser(uint32_t user_index) const {
+  return cvars::keyboard && cvars::keyboard_user_index >= 0 &&
+         cvars::keyboard_user_index < HID_SDL_USER_COUNT &&
+         uint32_t(cvars::keyboard_user_index) == user_index;
+}
+
+X_INPUT_GAMEPAD SDLInputDriver::GetKeyboardGamepadState(
+    uint32_t user_index) const {
+  X_INPUT_GAMEPAD gamepad = {};
+  if (!IsKeyboardEnabledForUser(user_index) || !window()->HasFocus()) {
+    return gamepad;
+  }
+
+  std::lock_guard<std::mutex> lock(keyboard_state_mutex_);
+  auto is_down = [this](ui::VirtualKey key) {
+    auto value = static_cast<uint16_t>(key);
+    return value < key_states_.size() && key_states_[value];
+  };
+  uint16_t buttons = 0;
+
+  if (is_down(ui::VirtualKey::kUp)) buttons |= X_INPUT_GAMEPAD_DPAD_UP;
+  if (is_down(ui::VirtualKey::kDown)) buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
+  if (is_down(ui::VirtualKey::kLeft)) buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
+  if (is_down(ui::VirtualKey::kRight)) buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
+
+  if (is_down(ui::VirtualKey::kReturn)) buttons |= X_INPUT_GAMEPAD_START;
+  if (is_down(ui::VirtualKey::kBack)) buttons |= X_INPUT_GAMEPAD_BACK;
+  if (is_down(ui::VirtualKey::kF)) buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
+  if (is_down(ui::VirtualKey::kH)) buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
+  if (is_down(ui::VirtualKey::kU)) buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
+  if (is_down(ui::VirtualKey::kO)) buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
+
+  if (is_down(ui::VirtualKey::kV)) buttons |= X_INPUT_GAMEPAD_A;
+  if (is_down(ui::VirtualKey::kC)) buttons |= X_INPUT_GAMEPAD_B;
+  if (is_down(ui::VirtualKey::kX)) buttons |= X_INPUT_GAMEPAD_X;
+  if (is_down(ui::VirtualKey::kB)) buttons |= X_INPUT_GAMEPAD_Y;
+
+  if (is_down(ui::VirtualKey::kQ)) gamepad.left_trigger = 0xFF;
+  if (is_down(ui::VirtualKey::kE)) gamepad.right_trigger = 0xFF;
+
+  if (is_down(ui::VirtualKey::kA)) gamepad.thumb_lx = kKeyboardThumbMin;
+  if (is_down(ui::VirtualKey::kD)) gamepad.thumb_lx = kKeyboardThumbMax;
+  if (is_down(ui::VirtualKey::kS)) gamepad.thumb_ly = kKeyboardThumbMin;
+  if (is_down(ui::VirtualKey::kW)) gamepad.thumb_ly = kKeyboardThumbMax;
+  gamepad.buttons = buttons;
+
+  return gamepad;
+}
+
+bool SDLInputDriver::ComposeGamepadState(uint32_t user_index,
+                                         X_INPUT_GAMEPAD* out_gamepad) {
+  if (!out_gamepad) {
+    return false;
+  }
+
+  X_INPUT_GAMEPAD gamepad = {};
+  bool connected = false;
+
+  if (auto controller = GetControllerState(user_index)) {
+    gamepad = controller->state.gamepad;
+    connected = true;
+  }
+
+  if (IsKeyboardEnabledForUser(user_index)) {
+    auto keyboard_gamepad = GetKeyboardGamepadState(user_index);
+    gamepad.buttons = uint16_t(gamepad.buttons) | uint16_t(keyboard_gamepad.buttons);
+    gamepad.left_trigger =
+        std::max(gamepad.left_trigger, keyboard_gamepad.left_trigger);
+    gamepad.right_trigger =
+        std::max(gamepad.right_trigger, keyboard_gamepad.right_trigger);
+    gamepad.thumb_lx =
+        CombineThumbAxis(gamepad.thumb_lx, keyboard_gamepad.thumb_lx);
+    gamepad.thumb_ly =
+        CombineThumbAxis(gamepad.thumb_ly, keyboard_gamepad.thumb_ly);
+    gamepad.thumb_rx =
+        CombineThumbAxis(gamepad.thumb_rx, keyboard_gamepad.thumb_rx);
+    gamepad.thumb_ry =
+        CombineThumbAxis(gamepad.thumb_ry, keyboard_gamepad.thumb_ry);
+    connected = true;
+  }
+
+  if (!connected) {
+    return false;
+  }
+
+  *out_gamepad = gamepad;
+  return true;
+}
+
+void SDLInputDriver::UpdateVirtualCapabilities(
+    X_INPUT_CAPABILITIES* out_caps) const {
+  assert_not_null(out_caps);
+  std::memset(out_caps, 0, sizeof(*out_caps));
+  out_caps->type = XINPUT_DEVTYPE_GAMEPAD;
+  out_caps->sub_type = XINPUT_DEVSUBTYPE_GAMEPAD;
+  out_caps->gamepad.buttons =
+      0xF3FF | (cvars::guide_button ? X_INPUT_GAMEPAD_GUIDE : 0x0);
+  out_caps->gamepad.left_trigger = 0xFF;
+  out_caps->gamepad.right_trigger = 0xFF;
+  out_caps->gamepad.thumb_lx = static_cast<int16_t>(0xFFFFu);
+  out_caps->gamepad.thumb_ly = static_cast<int16_t>(0xFFFFu);
+  out_caps->gamepad.thumb_rx = static_cast<int16_t>(0xFFFFu);
+  out_caps->gamepad.thumb_ry = static_cast<int16_t>(0xFFFFu);
 }
 
 }  // namespace sdl

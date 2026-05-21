@@ -12,6 +12,7 @@
 #include <mach/mach.h>
 #include <signal.h>
 #include <cstdint>
+#include <sys/sysctl.h>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/host_thread_context.h"
@@ -24,6 +25,8 @@ namespace xe {
 bool signal_handlers_installed_ = false;
 struct sigaction original_sigill_handler_;
 struct sigaction original_sigsegv_handler_;
+struct sigaction original_sigbus_handler_;
+struct sigaction original_sigtrap_handler_;
 
 constexpr size_t kMaxHandlerCount = 8;
 
@@ -85,6 +88,10 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
     case SIGILL:
       ex.InitializeIllegalInstruction(&thread_context);
       break;
+    case SIGTRAP:
+      ex.InitializeIllegalInstruction(&thread_context);
+      break;
+    case SIGBUS:
     case SIGSEGV: {
       Exception::AccessViolationOperation access_violation_operation =
           Exception::AccessViolationOperation::kUnknown;
@@ -93,6 +100,18 @@ static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
           (uc->uc_mcontext->__es.__err & 0x02)
               ? Exception::AccessViolationOperation::kWrite
               : Exception::AccessViolationOperation::kRead;
+#elif XE_ARCH_ARM64
+      // macOS does not expose ESR_EL1 in the signal context,
+      // so decode the faulting instruction to determine read vs write.
+      if (signal_info->si_addr) {
+        uint32_t insn = *reinterpret_cast<const uint32_t*>(thread_context.pc);
+        // Bit 22 is 1 for loads, 0 for stores (most ARM64 LDR/STR variants)
+        // Also check for SIMD/FP loads (bit 22 = 1) vs stores (bit 22 = 0)
+        bool is_load = (insn & (1u << 22)) != 0;
+        access_violation_operation = is_load
+            ? Exception::AccessViolationOperation::kRead
+            : Exception::AccessViolationOperation::kWrite;
+      }
 #endif
       ex.InitializeAccessViolation(
           &thread_context, reinterpret_cast<uint64_t>(signal_info->si_addr),
@@ -172,6 +191,12 @@ void ExceptionHandler::Install(Handler fn, void* data) {
     if (sigaction(SIGSEGV, &signal_handler, &original_sigsegv_handler_) != 0) {
       assert_always("Failed to install new SIGSEGV handler");
     }
+    if (sigaction(SIGBUS, &signal_handler, &original_sigbus_handler_) != 0) {
+      assert_always("Failed to install new SIGBUS handler");
+    }
+    if (sigaction(SIGTRAP, &signal_handler, &original_sigtrap_handler_) != 0) {
+      assert_always("Failed to install new SIGTRAP handler");
+    }
     signal_handlers_installed_ = true;
   }
 
@@ -211,6 +236,12 @@ void ExceptionHandler::Uninstall(Handler fn, void* data) {
       }
       if (sigaction(SIGSEGV, &original_sigsegv_handler_, NULL) != 0) {
         assert_always("Failed to restore original SIGSEGV handler");
+      }
+      if (sigaction(SIGBUS, &original_sigbus_handler_, NULL) != 0) {
+        assert_always("Failed to restore original SIGBUS handler");
+      }
+      if (sigaction(SIGTRAP, &original_sigtrap_handler_, NULL) != 0) {
+        assert_always("Failed to restore original SIGTRAP handler");
       }
       signal_handlers_installed_ = false;
     }

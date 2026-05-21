@@ -49,7 +49,6 @@ AudioSystem::AudioSystem(cpu::Processor* processor)
     : memory_(processor->memory()),
       processor_(processor),
       worker_running_(false) {
-  std::memset(clients_, 0, sizeof(clients_));
   queued_frames_ = std::min(
       static_cast<uint32_t>(kMaximumQueuedFrames),
       std::max(cvars::apu_max_queued_frames, static_cast<uint32_t>(4)));
@@ -129,10 +128,17 @@ void AudioSystem::WorkerThreadMain() {
     if (result.first == xe::threading::WaitResult::kSuccess) {
       auto index = result.second;
 
-      auto global_lock = global_critical_region_.Acquire();
-      uint32_t client_callback = clients_[index].callback;
-      uint32_t client_callback_arg = clients_[index].wrapped_callback_arg;
-      global_lock.unlock();
+      std::lock_guard<std::mutex> cb_lk(clients_[index].callback_mutex);
+
+      uint32_t client_callback = 0;
+      uint32_t client_callback_arg = 0;
+      {
+        auto global_lock = global_critical_region_.Acquire();
+        if (clients_[index].in_use) {
+          client_callback = clients_[index].callback;
+          client_callback_arg = clients_[index].wrapped_callback_arg;
+        }
+      }
 
       if (client_callback) {
         SCOPE_profile_cpu_i("apu", "xe::apu::AudioSystem->client_callback");
@@ -225,7 +231,11 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg,
   uint32_t ptr = memory()->SystemHeapAlloc(0x4);
   xe::store_and_swap<uint32_t>(memory()->TranslateVirtual(ptr), callback_arg);
 
-  clients_[index] = {driver, callback, callback_arg, ptr, true};
+  clients_[index].driver = driver;
+  clients_[index].callback = callback;
+  clients_[index].callback_arg = callback_arg;
+  clients_[index].wrapped_callback_arg = ptr;
+  clients_[index].in_use = true;
   XELOGI("AudioSystem::RegisterClient: client {} registered successfully",
          index);
 
@@ -239,28 +249,67 @@ X_STATUS AudioSystem::RegisterClient(uint32_t callback, uint32_t callback_arg,
 void AudioSystem::SubmitFrame(size_t index, float* samples) {
   SCOPE_profile_cpu_f("apu");
 
-  auto global_lock = global_critical_region_.Acquire();
   assert_true(index < kMaximumClientCount);
-  if (index >= kMaximumClientCount || !clients_[index].in_use ||
-      !clients_[index].driver) {
-    XELOGW(
-        "SubmitFrame called for invalid/unregistered client index {} "
-        "(in_use={}, driver={:p})",
-        index, index < kMaximumClientCount ? clients_[index].in_use : false,
-        index < kMaximumClientCount ? (void*)clients_[index].driver : nullptr);
+  if (index >= kMaximumClientCount) {
+    XELOGW("SubmitFrame called for invalid client index {}", index);
     return;
   }
-  (clients_[index].driver)->SubmitFrame(samples);
+
+  AudioDriver* driver = nullptr;
+  bool in_use = false;
+  {
+    std::lock_guard<std::mutex> driver_lock(clients_[index].driver_mutex);
+    {
+      auto global_lock = global_critical_region_.Acquire();
+      in_use = clients_[index].in_use;
+      driver = clients_[index].driver;
+    }
+
+    if (!in_use || !driver) {
+      XELOGW(
+          "SubmitFrame called for invalid/unregistered client index {} "
+          "(in_use={}, driver={:p})",
+          index, in_use, (void*)driver);
+      client_semaphores_[index]->Release(1, nullptr);
+      return;
+    }
+
+    driver->SubmitFrame(samples);
+  }
 }
 
 void AudioSystem::UnregisterClient(size_t index) {
   SCOPE_profile_cpu_f("apu");
 
-  auto global_lock = global_critical_region_.Acquire();
   assert_true(index < kMaximumClientCount);
-  DestroyDriver(clients_[index].driver);
-  memory()->SystemHeapFree(clients_[index].wrapped_callback_arg);
-  clients_[index] = {0};
+  if (index >= kMaximumClientCount) {
+    return;
+  }
+
+  AudioDriver* driver_to_destroy = nullptr;
+  uint32_t callback_arg_to_free = 0;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    driver_to_destroy = clients_[index].driver;
+    callback_arg_to_free = clients_[index].wrapped_callback_arg;
+    clients_[index].driver = nullptr;
+    clients_[index].callback = 0;
+    clients_[index].callback_arg = 0;
+    clients_[index].wrapped_callback_arg = 0;
+    clients_[index].in_use = false;
+  }
+
+  {
+    std::lock_guard<std::mutex> cb_lk(clients_[index].callback_mutex);
+  }
+
+  {
+    std::lock_guard<std::mutex> driver_lock(clients_[index].driver_mutex);
+    DestroyDriver(driver_to_destroy);
+  }
+  if (callback_arg_to_free) {
+    memory()->SystemHeapFree(callback_arg_to_free);
+  }
 
   // Drain the semaphore of its count.
   auto client_semaphore = client_semaphores_[index].get();

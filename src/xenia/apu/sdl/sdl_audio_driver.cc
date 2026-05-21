@@ -160,11 +160,13 @@ void SDLAudioDriver::SDLCallback(void* userdata, Uint8* stream, int len) {
                          driver->sdl_device_channels_);
 
   std::unique_lock<std::mutex> guard(driver->frames_mutex_);
+  bool consumed_frame = false;
   if (driver->frames_queued_.empty()) {
     std::memset(stream, 0, len);
   } else {
     auto buffer = driver->frames_queued_.front();
     driver->frames_queued_.pop();
+    consumed_frame = true;
     if (cvars::mute) {
       std::memset(stream, 0, len);
     } else if (driver->need_format_conversion_) {
@@ -195,10 +197,10 @@ void SDLAudioDriver::SDLCallback(void* userdata, Uint8* stream, int len) {
       }
     }
     driver->frames_unused_.push(buffer);
-
-    auto ret = driver->semaphore_->Release(1, nullptr);
-    assert_true(ret);
   }
+
+  auto ret = driver->semaphore_->Release(1, nullptr);
+  assert_true(ret || !consumed_frame);
 };
 }  // namespace sdl
 }  // namespace apu

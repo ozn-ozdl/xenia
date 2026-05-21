@@ -138,6 +138,31 @@ export PATH="$VULKAN_SDK/bin:$PATH"
 
 Add the `export` lines to your shell profile to persist them across sessions.
 
+### macOS ARM64
+
+Apple Silicon support uses the Vulkan backend through MoltenVK, so rendering is
+Metal-backed but not a native Metal backend.
+
+Install the build dependencies with Homebrew:
+
+```sh
+brew install cmake ninja pkg-config gtk+3 sdl2 molten-vk vulkan-loader
+```
+
+Configure and build:
+
+```sh
+cmake -S . -B build-macos-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-macos-arm64 --target xenia-app
+./build-macos-arm64/bin/macOS/xenia_canary --gpu=vulkan
+```
+
+If the Vulkan loader is not found at runtime, expose the Homebrew library path:
+
+```sh
+export DYLD_LIBRARY_PATH=/opt/homebrew/lib:$DYLD_LIBRARY_PATH
+```
+
 ## Running
 
 To make life easier you can set the program startup arguments in your IDE to something like `--log_file=stdout /path/to/Default.xex` to log to console rather than a file and start up the emulator right away.

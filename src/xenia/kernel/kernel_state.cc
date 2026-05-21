@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include <algorithm>
 #include <ranges>
 
 #include "xenia/kernel/kernel_state.h"
@@ -15,6 +16,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/hid/input_system.h"
+#include "xenia/kernel/kernel_flags.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
@@ -299,8 +301,14 @@ object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
 
   // Create a thread to run in.
   // We start suspended so we can run the debugger prep.
+  uint32_t launch_stack_size = module->stack_size();
+#if XE_PLATFORM_APPLE
+  launch_stack_size = std::max(
+      uint32_t(launch_stack_size * cvars::main_xthread_stack_size_multiplier_hack),
+      uint32_t(cvars::main_xthread_min_stack_size));
+#endif
   auto thread = object_ref<XThread>(
-      new XThread(kernel_state(), module->stack_size(), 0,
+      new XThread(kernel_state(), launch_stack_size, 0,
                   module->entry_point(), 0, X_CREATE_SUSPENDED, true, true));
 
   // We know this is the 'main thread'.

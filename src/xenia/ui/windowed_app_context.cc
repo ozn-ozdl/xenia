@@ -10,6 +10,7 @@
 #include "xenia/ui/windowed_app_context.h"
 
 #include "xenia/base/assert.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/threading.h"
 
 namespace xe {
@@ -96,14 +97,19 @@ bool WindowedAppContext::CallInUIThreadSynchronous(
     function();
     return true;
   }
+
   xe::threading::Fence fence;
   if (!CallInUIThreadDeferred([&function, &fence]() {
+
         function();
         fence.Signal();
       })) {
+
     return false;
   }
+
   fence.Wait();
+
   return true;
 }
 

@@ -19,7 +19,7 @@
 #include <csignal>
 #include <mutex>
 #endif
-#if XE_PLATFORM_WIN32
+#if XE_PLATFORM_WIN32 || XE_PLATFORM_MAC
 #include <csetjmp>
 #endif
 #include "xenia/base/threading.h"
@@ -346,7 +346,7 @@ struct X_KTHREAD {
 };
 static_assert_size(X_KTHREAD, 0xAB0);
 
-#if !XE_PLATFORM_WIN32
+#if !XE_PLATFORM_WIN32 && !XE_PLATFORM_MAC
 // Exception thrown by XThread::Reenter() to unwind through JIT frames.
 // C++ exception unwinding uses DWARF .eh_frame info registered for JIT code,
 // ensuring destructors and RAII guards in host C++ frames are properly called.
@@ -403,6 +403,8 @@ class XThread : public XObject, public cpu::Thread {
   uint32_t last_error();
   void set_last_error(uint32_t error_code);
   void set_name(const std::string_view name);
+  void SetStackBounds(uint32_t stack_alloc_base, uint32_t stack_base,
+                      uint32_t stack_limit, uint32_t stack_pointer);
 
   X_STATUS Create();
   X_STATUS Exit(int exit_code);
@@ -503,7 +505,7 @@ class XThread : public XObject, public cpu::Thread {
   // On Linux, C++ exceptions are used instead of setjmp/longjmp so that
   // destructors and RAII guards in host C++ frames are properly unwound.
   // JIT code has DWARF .eh_frame unwind info registered via __register_frame.
-#if XE_PLATFORM_WIN32
+#if XE_PLATFORM_WIN32 || XE_PLATFORM_MAC
   std::jmp_buf reentry_jmp_buf_;
   uint32_t reentry_address_ = 0;
 #endif

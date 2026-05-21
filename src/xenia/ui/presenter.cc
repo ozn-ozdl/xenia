@@ -240,9 +240,6 @@ void Presenter::PaintFromUIThread(bool force_paint) {
   // reconnect).
   bool draw_ui = !ui_drawers_.empty();
   bool do_paint = force_paint || draw_ui;
-  // Reset ui_thread_paint_requested_ unconditionally also, regardless of
-  // whether the UI needs to be drawn - the flag may be set to try reconnecting,
-  // for example.
   if (ui_thread_paint_requested_.exchange(false, std::memory_order_relaxed)) {
     do_paint = true;
   }

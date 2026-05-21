@@ -20,7 +20,9 @@
 @class CAMetalLayer;
 #else
 typedef struct objc_object NSView;
+#ifndef VK_EXT_metal_surface
 typedef struct objc_object CAMetalLayer;
+#endif
 #endif
 
 namespace xe {
@@ -31,7 +33,7 @@ class MacNSViewSurface final : public Surface {
   explicit MacNSViewSurface(NSView* view) : view_(view) {}
   TypeIndex GetType() const override { return kTypeIndex_MacNSView; }
   NSView* view() const { return view_; }
-  CAMetalLayer* GetOrCreateMetalLayer();
+  CAMetalLayer* GetOrCreateMetalLayer() const;
 
  protected:
   bool GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const override;

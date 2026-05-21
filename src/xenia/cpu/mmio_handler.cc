@@ -279,7 +279,28 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p,
   }
 
   uint8_t value_reg_base;
+  uint32_t value_size = sizeof(uint32_t);
   switch (Arm64LoadStoreOp(instruction & kArm64LoadStoreMask)) {
+    case Arm64LoadStoreOp::kSTRB_w:
+      decoded_out.is_load = false;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegX0;
+      value_size = sizeof(uint8_t);
+      break;
+    case Arm64LoadStoreOp::kLDRB_w:
+      decoded_out.is_load = true;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegX0;
+      value_size = sizeof(uint8_t);
+      break;
+    case Arm64LoadStoreOp::kSTRH_w:
+      decoded_out.is_load = false;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegX0;
+      value_size = sizeof(uint16_t);
+      break;
+    case Arm64LoadStoreOp::kLDRH_w:
+      decoded_out.is_load = true;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegX0;
+      value_size = sizeof(uint16_t);
+      break;
     case Arm64LoadStoreOp::kSTR_w:
       decoded_out.is_load = false;
       value_reg_base = DecodedLoadStore::kArm64ValueRegX0;
@@ -287,6 +308,36 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p,
     case Arm64LoadStoreOp::kLDR_w:
       decoded_out.is_load = true;
       value_reg_base = DecodedLoadStore::kArm64ValueRegX0;
+      break;
+    case Arm64LoadStoreOp::kSTR_x:
+      decoded_out.is_load = false;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegX0;
+      value_size = sizeof(uint64_t);
+      break;
+    case Arm64LoadStoreOp::kLDR_x:
+      decoded_out.is_load = true;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegX0;
+      value_size = sizeof(uint64_t);
+      break;
+    case Arm64LoadStoreOp::kSTR_b:
+      decoded_out.is_load = false;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegV0;
+      value_size = sizeof(uint8_t);
+      break;
+    case Arm64LoadStoreOp::kLDR_b:
+      decoded_out.is_load = true;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegV0;
+      value_size = sizeof(uint8_t);
+      break;
+    case Arm64LoadStoreOp::kSTR_h:
+      decoded_out.is_load = false;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegV0;
+      value_size = sizeof(uint16_t);
+      break;
+    case Arm64LoadStoreOp::kLDR_h:
+      decoded_out.is_load = true;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegV0;
+      value_size = sizeof(uint16_t);
       break;
     case Arm64LoadStoreOp::kSTR_s:
       decoded_out.is_load = false;
@@ -296,35 +347,59 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p,
       decoded_out.is_load = true;
       value_reg_base = DecodedLoadStore::kArm64ValueRegV0;
       break;
+    case Arm64LoadStoreOp::kSTR_d:
+      decoded_out.is_load = false;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegV0;
+      value_size = sizeof(uint64_t);
+      break;
+    case Arm64LoadStoreOp::kLDR_d:
+      decoded_out.is_load = true;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegV0;
+      value_size = sizeof(uint64_t);
+      break;
+    case Arm64LoadStoreOp::kSTR_q:
+      decoded_out.is_load = false;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegV0;
+      value_size = 16;
+      break;
+    case Arm64LoadStoreOp::kLDR_q:
+      decoded_out.is_load = true;
+      value_reg_base = DecodedLoadStore::kArm64ValueRegV0;
+      value_size = 16;
+      break;
+    case Arm64LoadStoreOp::kPRFM:
+      decoded_out.is_load = true;
+      decoded_out.is_constant = true;
+      decoded_out.constant = 0;
+      value_reg_base = 0;
+      break;
     default:
       return false;
   }
+  decoded_out.value_size = value_size;
 
   // `Rt` field (load / store register).
-  decoded_out.value_reg = value_reg_base + (instruction & 31);
-  if (decoded_out.is_load &&
-      decoded_out.value_reg == DecodedLoadStore::kArm64ValueRegZero) {
-    // Zero constant rather than a register read.
-    decoded_out.is_constant = true;
-    decoded_out.constant = 0;
+  if (decoded_out.is_constant) {
+    // PRFM or other instruction that doesn't write a register.
+  } else {
+    decoded_out.value_reg = value_reg_base + (instruction & 31);
+    if (decoded_out.is_load &&
+        decoded_out.value_reg == DecodedLoadStore::kArm64ValueRegZero) {
+      decoded_out.is_constant = true;
+      decoded_out.constant = 0;
+    }
   }
 
   decoded_out.mem_has_base = true;
-  // The base is Xn (for 0...30) or SP (for 31).
-  // `Rn` field (first source register).
   decoded_out.mem_base_reg = (instruction >> 5) & 31;
 
   bool is_unsigned_offset =
       (instruction & kArm64LoadStoreUnsignedOffsetFMask) ==
       kArm64LoadStoreUnsignedOffsetFixed;
   if (is_unsigned_offset) {
-    // LDR|STR Wt|St, [Xn|SP{, #pimm}]
-    // pimm (positive immediate) is scaled by the size of the data (4 for
-    // words).
-    // `ImmLSUnsigned` field.
     uint32_t unsigned_offset = (instruction >> 10) & 4095;
     decoded_out.mem_displacement =
-        ptrdiff_t(sizeof(uint32_t) * unsigned_offset);
+        ptrdiff_t(value_size * unsigned_offset);
   } else {
     Arm64LoadStoreOffsetFixed offset =
         Arm64LoadStoreOffsetFixed(instruction & kArm64LoadStoreOffsetFMask);
@@ -379,7 +454,7 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p,
           // Supporting MMIO only for 4-byte words.
           // `ImmShiftLS` field.
           decoded_out.mem_scale =
-              (instruction & (UINT32_C(1) << 12)) ? sizeof(uint32_t) : 1;
+              (instruction & (UINT32_C(1) << 12)) ? value_size : 1;
         }
       } break;
       default:
@@ -440,15 +515,15 @@ bool MMIOHandler::ExceptionCallback(Exception* ex) {
     // clears the watch we just hit).
     // Do this under the lock so we don't introduce another race condition.
     auto lock = global_critical_region_.Acquire();
-#if XE_PLATFORM_LINUX
-    // On Linux, exception handling runs inside a signal handler (SIGSEGV).
-    // QueryProtect uses std::ifstream to read /proc/self/maps, which is NOT
-    // async-signal-safe and can corrupt heap state or deadlock if the signal
-    // interrupted malloc or another non-reentrant function.
-    // Instead, skip the race-condition check and go straight to the callback.
-    // The callback will handle it correctly — if watches were already cleared,
-    // TriggerCallbacks will find no watches and the page will be unprotected
-    // by the time the instruction retries.
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+    // POSIX exception handling runs inside a signal handler (SIGSEGV / SIGBUS).
+    // QueryProtect is not async-signal-safe on either platform: Linux reads
+    // /proc/self/maps via std::ifstream, and macOS uses mach_vm_region via
+    // mach_msg. Either can deadlock or corrupt state if the signal interrupted
+    // malloc, the C++ runtime, or another mach port operation.
+    // Skip the race-condition check and go straight to the callback — if
+    // watches were already cleared by another thread, TriggerCallbacks finds
+    // no watches and the page is unprotected by the time we retry.
     if (access_violation_callback_) {
       return access_violation_callback_(std::move(lock),
                                         access_violation_callback_context_,
@@ -510,63 +585,78 @@ bool MMIOHandler::ExceptionCallback(Exception* ex) {
 
   uint8_t value_reg = decoded_load_store.value_reg;
   if (decoded_load_store.is_load) {
-    // Load of a memory value - read from range, swap, and store in the
-    // register.
-    uint32_t value = range->read(nullptr, range->callback_context,
-                                 fault_guest_virtual_address);
+    uint32_t load_value = range->read(nullptr, range->callback_context,
+                                      fault_guest_virtual_address);
     if (!decoded_load_store.byte_swap) {
-      // We swap only if it's not a movbe, as otherwise we are swapping twice.
-      value = xe::byte_swap(value);
+      load_value = xe::byte_swap(load_value);
     }
 #if XE_ARCH_AMD64
-    ex->ModifyIntRegister(value_reg) = value;
+    ex->ModifyIntRegister(value_reg) = load_value;
 #elif XE_ARCH_ARM64
     if (value_reg >= DecodedLoadStore::kArm64ValueRegX0 &&
         value_reg <= (DecodedLoadStore::kArm64ValueRegX0 + 30)) {
-      ex->ModifyXRegister(value_reg - DecodedLoadStore::kArm64ValueRegX0) =
-          value;
+      uint64_t v = load_value & 0xFFFFFFFFu;
+      if (decoded_load_store.value_size == sizeof(uint8_t)) {
+        v &= 0xFFu;
+      } else if (decoded_load_store.value_size == sizeof(uint16_t)) {
+        v &= 0xFFFFu;
+      }
+      ex->ModifyXRegister(value_reg - DecodedLoadStore::kArm64ValueRegX0) = v;
     } else if (value_reg >= DecodedLoadStore::kArm64ValueRegV0 &&
                value_reg <= (DecodedLoadStore::kArm64ValueRegV0 + 31)) {
-      ex->ModifyVRegister(value_reg - DecodedLoadStore::kArm64ValueRegV0)
-          .u32[0] = value;
+      if (decoded_load_store.value_size == 16) {
+        ex->ModifyVRegister(value_reg - DecodedLoadStore::kArm64ValueRegV0)
+            .u32[0] = load_value;
+        ex->ModifyVRegister(value_reg - DecodedLoadStore::kArm64ValueRegV0)
+            .u32[1] = 0;
+        ex->ModifyVRegister(value_reg - DecodedLoadStore::kArm64ValueRegV0)
+            .u32[2] = 0;
+        ex->ModifyVRegister(value_reg - DecodedLoadStore::kArm64ValueRegV0)
+            .u32[3] = 0;
+      } else if (decoded_load_store.value_size == sizeof(uint64_t)) {
+        ex->ModifyVRegister(value_reg - DecodedLoadStore::kArm64ValueRegV0)
+            .u64[0] = load_value;
+      } else {
+        ex->ModifyVRegister(value_reg - DecodedLoadStore::kArm64ValueRegV0)
+            .u32[0] = load_value;
+      }
     } else {
-      assert_true(value_reg == DecodedLoadStore::kArm64ValueRegZero);
-      // Register write is ignored for X31.
+      assert_true(value_reg == DecodedLoadStore::kArm64ValueRegZero ||
+                  decoded_load_store.is_constant);
     }
 #else
 #error Register value writing not implemented for the target CPU architecture.
 #endif  // XE_ARCH
   } else {
-    // Store of a register value - read register, swap, write to range.
-    uint32_t value;
+    uint32_t store_value;
     if (decoded_load_store.is_constant) {
-      value = uint32_t(decoded_load_store.constant);
+      store_value = uint32_t(decoded_load_store.constant);
     } else {
 #if XE_ARCH_AMD64
-      value = uint32_t(thread_context.int_registers[value_reg]);
+      store_value = uint32_t(thread_context.int_registers[value_reg]);
 #elif XE_ARCH_ARM64
       if (value_reg >= DecodedLoadStore::kArm64ValueRegX0 &&
           value_reg <= (DecodedLoadStore::kArm64ValueRegX0 + 30)) {
-        value = uint32_t(
-            thread_context.x[value_reg - DecodedLoadStore::kArm64ValueRegX0]);
+        uint64_t v =
+            thread_context.x[value_reg - DecodedLoadStore::kArm64ValueRegX0];
+        store_value = uint32_t(v);
       } else if (value_reg >= DecodedLoadStore::kArm64ValueRegV0 &&
                  value_reg <= (DecodedLoadStore::kArm64ValueRegV0 + 31)) {
-        value = thread_context.v[value_reg - DecodedLoadStore::kArm64ValueRegV0]
-                    .u32[0];
+        store_value = thread_context.v[value_reg - DecodedLoadStore::kArm64ValueRegV0]
+                          .u32[0];
       } else {
         assert_true(value_reg == DecodedLoadStore::kArm64ValueRegZero);
-        value = 0;
+        store_value = 0;
       }
 #else
 #error Register value reading not implemented for the target CPU architecture.
 #endif  // XE_ARCH
       if (!decoded_load_store.byte_swap) {
-        // We swap only if it's not a movbe, as otherwise we are swapping twice.
-        value = xe::byte_swap(value);
+        store_value = xe::byte_swap(store_value);
       }
     }
     range->write(nullptr, range->callback_context, fault_guest_virtual_address,
-                 value);
+                 store_value);
   }
 
 #if XE_ARCH_ARM64

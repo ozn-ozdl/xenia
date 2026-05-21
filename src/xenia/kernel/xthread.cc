@@ -29,12 +29,19 @@ DEFINE_bool(ignore_thread_priorities, true,
 DEFINE_bool(ignore_thread_affinities, true,
             "Ignores game-specified thread affinities.", "Kernel");
 
-#if 0
+#if XE_PLATFORM_APPLE
+DEFINE_bool(disable_guest_stack_guard_pages, true,
+            "Disable guest stack guard pages on Apple platforms to avoid "
+            "LLDB intercepting first-chance SIGSEGVs on guard pages.",
+            "Kernel");
+#endif
+
 DEFINE_int64(stack_size_multiplier_hack, 1,
              "A hack for games with setjmp/longjmp issues.", "Kernel");
-DEFINE_int64(main_xthread_stack_size_multiplier_hack, 1,
+DEFINE_int64(main_xthread_stack_size_multiplier_hack, 16,
              "A hack for games with setjmp/longjmp issues.", "Kernel");
-#endif
+DEFINE_int64(main_xthread_min_stack_size, 8 * 1024 * 1024,
+             "Minimum stack size for the main xthread.", "Kernel");
 
 namespace xe {
 namespace kernel {
@@ -151,10 +158,51 @@ void XThread::set_name(const std::string_view name) {
   }
 }
 
+void XThread::SetStackBounds(uint32_t stack_alloc_base, uint32_t stack_base,
+                             uint32_t stack_limit, uint32_t stack_pointer) {
+  stack_alloc_base_ = stack_alloc_base;
+  stack_base_ = stack_base;
+  stack_limit_ = stack_limit;
+
+  bool stack_pointer_in_range =
+      stack_pointer >= stack_limit_ && stack_pointer <= stack_base_;
+  if (thread_state_ && stack_pointer_in_range) {
+    thread_state_->context()->r[1] = stack_pointer;
+  }
+
+  if (guest_object()) {
+    auto guest_thread = guest_object<X_KTHREAD>();
+    guest_thread->stack_alloc_base = stack_alloc_base_;
+    guest_thread->stack_base = stack_base_;
+    guest_thread->stack_limit = stack_limit_;
+    guest_thread->stack_kernel = stack_base_ - 240;
+  }
+
+  if (!stack_pointer_in_range) {
+    XELOGW("Thread {:08X} stack pointer {:08X} outside {:08X}-{:08X}",
+           handle(), stack_pointer, stack_limit_, stack_base_);
+  }
+
+  if (pcr_address_) {
+    auto pcr = memory()->TranslateVirtual<X_KPCR*>(pcr_address_);
+    pcr->stack_base_ptr = stack_base_;
+    pcr->stack_end_ptr = stack_limit_;
+  }
+}
+
 static uint8_t next_cpu = 0;
 static uint8_t GetFakeCpuNumber(uint8_t proc_mask) {
   // NOTE: proc_mask is logical processors, not physical processors or cores.
   if (!proc_mask) {
+    // On Xbox 360, threads without an explicit processor assignment stay on
+    // the same hardware thread as the parent.  Preserve this so that the
+    // guest CPU assignment reflects the game's intent — parent-child thread
+    // pairs that share a HW thread may rely on implicit serialization.
+    // https://docs.microsoft.com/en-us/windows/win32/dxtecharts/coding-for-multiple-cores
+    XThread* parent = current_xthread_tls_;
+    if (parent) {
+      return parent->active_cpu();
+    }
     next_cpu = (next_cpu + 1) % 6;
     return next_cpu;  // is this reasonable?
     // TODO(Triang3l): Does the following apply here?
@@ -208,13 +256,23 @@ void XThread::InitializeGuestObject() {
   guest_thread->apc_lists[0].Initialize(memory());
   guest_thread->apc_lists[1].Initialize(memory());
 
+  guest_thread->unk_C8 = process->unk_18;
+  auto base_prio = process->unk_19;
+  guest_thread->unk_C9 = base_prio;
+  guest_thread->unk_B9 = base_prio;
+  guest_thread->priority = base_prio;
+  guest_thread->unk_CA = process->unk_1A;
+  guest_thread->quantum = process->quantum;
+
+  priority_ = base_prio;
+
   guest_thread->a_prcb_ptr = kpcrb;
   guest_thread->another_prcb_ptr = kpcrb;
 
   guest_thread->may_queue_apcs = 1;
   guest_thread->msr_mask = 0xFDFFD7FF;
   guest_thread->process = process_info_block_address;
-  guest_thread->stack_alloc_base = this->stack_base_;
+  guest_thread->stack_alloc_base = this->stack_alloc_base_;
   guest_thread->create_time = Clock::QueryGuestSystemTime();
   guest_thread->timer_list.flink_ptr = thread_guest_ptr + 324;
   guest_thread->timer_list.blink_ptr = thread_guest_ptr + 324;
@@ -267,9 +325,15 @@ bool XThread::AllocateStack(uint32_t size) {
   stack_limit_ = address + (padding / 2);
   stack_base_ = stack_limit_ + size;
 
+#if XE_PLATFORM_APPLE
+  if (!cvars::disable_guest_stack_guard_pages) {
+#endif
   // Setup the guard pages
   heap->Protect(stack_alloc_base_, padding / 2, kMemoryProtectNoAccess);
   heap->Protect(stack_base_, padding / 2, kMemoryProtectNoAccess);
+#if XE_PLATFORM_APPLE
+  }
+#endif
 
   return true;
 }
@@ -294,7 +358,19 @@ X_STATUS XThread::Create() {
   }
 
   // Allocate a stack.
-  if (!AllocateStack(creation_params_.stack_size)) {
+  uint32_t requested_stack_size = creation_params_.stack_size;
+  if (main_thread_) {
+    requested_stack_size = static_cast<uint32_t>(
+        requested_stack_size * cvars::main_xthread_stack_size_multiplier_hack);
+    if (cvars::main_xthread_min_stack_size > 0) {
+      uint32_t min_stack_size =
+          static_cast<uint32_t>(cvars::main_xthread_min_stack_size);
+      if (requested_stack_size < min_stack_size) {
+        requested_stack_size = min_stack_size;
+      }
+    }
+  }
+  if (!AllocateStack(requested_stack_size)) {
     return X_STATUS_NO_MEMORY;
   }
 
@@ -556,7 +632,7 @@ void XThread::Execute() {
   // On Windows, setjmp/longjmp is used because MSVC's longjmp performs SEH
   // stack unwinding which already calls destructors.
   uint32_t next_address;
-#if !XE_PLATFORM_WIN32
+#if !XE_PLATFORM_WIN32 && !XE_PLATFORM_MAC
   try {
     exit_code = static_cast<int>(kernel_state()->processor()->Execute(
         thread_state_, address, args.data(), args.size()));
@@ -620,7 +696,7 @@ void XThread::Reenter(uint32_t address) {
   // Called when the game switches fiber stacks (e.g., via
   // KeSetCurrentStackPointers in games like Forza Horizon 2).
   // Must unwind through all frames between here and Execute().
-#if !XE_PLATFORM_WIN32
+#if !XE_PLATFORM_WIN32 && !XE_PLATFORM_MAC
   // Throw a C++ exception that unwinds through JIT frames (using DWARF
   // .eh_frame info) and host frames (using compiler-generated DWARF),
   // calling destructors properly along the way.
@@ -672,16 +748,16 @@ void XThread::SetPriority(int32_t increment) {
   }
   priority_ = increment;
   int32_t target_priority = 0;
-  if (increment > 0x22) {
+  if (increment >= 24) {
     target_priority = xe::threading::ThreadPriority::kHighest;
-  } else if (increment > 0x11) {
+  } else if (increment >= 17) {
     target_priority = xe::threading::ThreadPriority::kAboveNormal;
-  } else if (increment < -0x22) {
-    target_priority = xe::threading::ThreadPriority::kLowest;
-  } else if (increment < -0x11) {
+  } else if (increment >= 10) {
+    target_priority = xe::threading::ThreadPriority::kNormal;
+  } else if (increment >= 5) {
     target_priority = xe::threading::ThreadPriority::kBelowNormal;
   } else {
-    target_priority = xe::threading::ThreadPriority::kNormal;
+    target_priority = xe::threading::ThreadPriority::kLowest;
   }
   if (!cvars::ignore_thread_priorities) {
     thread_->set_priority(target_priority);

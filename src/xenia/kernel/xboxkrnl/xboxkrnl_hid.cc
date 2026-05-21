@@ -29,6 +29,68 @@ dword_result_t HidReadKeys_entry(dword_t unk1, unknown_t unk2, unknown_t unk3) {
 }
 DECLARE_XBOXKRNL_EXPORT1(HidReadKeys, kInput, kStub);
 
+dword_result_t XInputdFFGetDeviceInfo_entry(dword_t user_index,
+                                            lpvoid_t device_info) {
+  if (user_index >= XUserMaxUserCount) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  if (device_info) {
+    std::memset(device_info, 0, 0x100);
+  }
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(XInputdFFGetDeviceInfo, kInput, kStub);
+
+dword_result_t XInputdFFSetEffect_entry(dword_t user_index, dword_t effect_id,
+                                        lpvoid_t effect) {
+  return user_index < XUserMaxUserCount ? X_ERROR_SUCCESS
+                                        : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XBOXKRNL_EXPORT1(XInputdFFSetEffect, kInput, kStub);
+
+dword_result_t XInputdFFUpdateEffect_entry(dword_t user_index,
+                                           dword_t effect_id,
+                                           lpvoid_t effect) {
+  return user_index < XUserMaxUserCount ? X_ERROR_SUCCESS
+                                        : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XBOXKRNL_EXPORT1(XInputdFFUpdateEffect, kInput, kStub);
+
+dword_result_t XInputdFFEffectOperation_entry(dword_t user_index,
+                                             dword_t effect_id,
+                                             dword_t operation) {
+  return user_index < XUserMaxUserCount ? X_ERROR_SUCCESS
+                                        : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XBOXKRNL_EXPORT1(XInputdFFEffectOperation, kInput, kStub);
+
+dword_result_t XInputdFFDeviceControl_entry(dword_t user_index,
+                                            dword_t control,
+                                            lpvoid_t buffer) {
+  return user_index < XUserMaxUserCount ? X_ERROR_SUCCESS
+                                        : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XBOXKRNL_EXPORT1(XInputdFFDeviceControl, kInput, kStub);
+
+dword_result_t XInputdFFSetDeviceGain_entry(dword_t user_index, dword_t gain) {
+  return user_index < XUserMaxUserCount ? X_ERROR_SUCCESS
+                                        : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XBOXKRNL_EXPORT1(XInputdFFSetDeviceGain, kInput, kStub);
+
+dword_result_t XInputdFFCancelIo_entry(dword_t user_index) {
+  return user_index < XUserMaxUserCount ? X_ERROR_SUCCESS
+                                        : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XBOXKRNL_EXPORT1(XInputdFFCancelIo, kInput, kStub);
+
+dword_result_t XInputdFFSetRumble_entry(dword_t user_index, dword_t left_motor,
+                                        dword_t right_motor) {
+  return user_index < XUserMaxUserCount ? X_ERROR_SUCCESS
+                                        : X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XBOXKRNL_EXPORT1(XInputdFFSetRumble, kInput, kStub);
+
 }  // namespace xboxkrnl
 }  // namespace kernel
 }  // namespace xe

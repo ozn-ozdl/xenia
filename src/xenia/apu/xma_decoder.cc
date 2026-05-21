@@ -197,8 +197,10 @@ void XmaDecoder::WorkerThreadMain() {
     // Okay, let's loop through XMA contexts to find ones we need to decode!
     bool did_work = false;
     for (uint32_t n = 0; n < kContextCount; n++) {
+      bool was_enabled = contexts_[n]->is_enabled() &&
+                         contexts_[n]->is_allocated();
       bool worked = contexts_[n]->Work();
-      if (worked) {
+      if (was_enabled || worked) {
         contexts_[n]->SignalWorkDone();
       }
       did_work = did_work || worked;
@@ -337,9 +339,12 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
     // The context ID is a bit in the range of the entire context array.
     const uint32_t base_context_id = (r - XmaRegister::Context0Kick) * 32;
     const uint32_t kicked_value = value;
+    uint64_t wait_generations[32] = {};
     while (value) {
-      const uint32_t context_id = base_context_id + std::countr_zero(value);
+      const uint32_t context_index = std::countr_zero(value);
+      const uint32_t context_id = base_context_id + context_index;
       auto& context = *contexts_[context_id];
+      wait_generations[context_index] = context.PrepareWorkDoneWait();
       context.Enable();
       if (!cvars::use_dedicated_xma_thread) {
         context.Work();
@@ -352,9 +357,18 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
       // Block until the worker finishes, so the game sees updated context data.
       uint32_t remaining = kicked_value;
       while (remaining) {
-        const uint32_t context_id =
-            base_context_id + std::countr_zero(remaining);
-        contexts_[context_id]->WaitForWorkDone();
+        const uint32_t context_index = std::countr_zero(remaining);
+        const uint32_t context_id = base_context_id + context_index;
+        XmaContext& context = *contexts_[context_id];
+        const uint64_t wait_generation = wait_generations[context_index];
+        while (!context.WaitForWorkDone(wait_generation,
+                                        std::chrono::milliseconds(10))) {
+          work_event_->SetBoostPriority();
+          bool worked = context.Work();
+          if (worked || !context.IsWorkDone(wait_generation)) {
+            context.SignalWorkDone();
+          }
+        }
         remaining &= remaining - 1;
       }
     }

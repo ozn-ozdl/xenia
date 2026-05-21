@@ -169,6 +169,15 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
              args->unk1.get(), args->unk2.get(), args->unk3.get());
       return X_E_SUCCESS;
     }
+    case 0x0002B004: {
+      // Kinect/camera state query - used by Forza Horizon (4D5309C9) and
+      // potentially other titles. Returning X_E_FAIL causes the game to
+      // hang during loading. Stub as success with no camera present.
+      XELOGD("XamUnk2B004(buffer_ptr={:08X}, buffer_length={:08X}), "
+             "stubbed (Kinect not present)",
+             buffer_ptr, buffer_length);
+      return X_E_SUCCESS;
+    }
   }
   XELOGE(
       "Unimplemented XAM message app={:08X}, msg={:08X}, arg1={:08X}, "

@@ -191,14 +191,8 @@ std::unique_ptr<MenuItem> MenuItem::Create(Type type, const std::string& text,
   }
 }
 
-// Override drawRect to trigger painting
-- (void)drawRect:(NSRect)dirtyRect {
-  [super drawRect:dirtyRect];
-
-  if (xenia_window_) {
-    // Trigger a paint when the view needs to be redrawn.
-    xenia_window_->RequestPaint();
-  }
+- (BOOL)isOpaque {
+  return YES;
 }
 @end
 
@@ -350,14 +344,11 @@ bool MacWindow::OpenImpl() {
   [window_ makeFirstResponder:custom_view];
 
   // Create a timer for continuous redraws (needed for ImGui animations).
-  // setNeedsDisplay triggers drawRect: which calls RequestPaint().
   MacWindow* self = this;
   refresh_timer_ = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60.0
                                                    repeats:YES
                                                      block:^(NSTimer* timer) {
-                                                       if (self->content_view_) {
-                                                         [self->content_view_ setNeedsDisplay:YES];
-                                                       }
+                                                       self->RequestPaint();
                                                      }];
 
   // Apply the main menu if one was set before opening (similar to Windows implementation)
@@ -478,9 +469,18 @@ void MacWindow::RequestPaintImpl() {
     return;
   }
 
-  if (content_view_) {
-    [content_view_ setNeedsDisplay:YES];
+  if (paint_pending_) {
+    return;
   }
+
+  paint_pending_ = true;
+  MacWindow* self = this;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    self->paint_pending_ = false;
+    if (self->content_view_) {
+      self->OnPaint(false);
+    }
+  });
 }
 
 void MacWindow::HandleSizeUpdate() {

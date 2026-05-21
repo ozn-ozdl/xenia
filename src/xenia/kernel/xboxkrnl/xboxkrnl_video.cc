@@ -522,6 +522,14 @@ void VdSwap_entry(
 DECLARE_XBOXKRNL_EXPORT3(VdSwap, kVideo, kImplemented, kHighFrequency,
                          kImportant);
 
+dword_result_t PsCamDeviceRequest_entry(dword_t request_type,
+                                        lpvoid_t param_ptr) {
+  // No Kinect camera device is exposed. Match the sibling macOS branches and
+  // fail quietly so SpeechFacade can follow its no-camera path.
+  return X_E_FAIL;
+}
+DECLARE_XBOXKRNL_EXPORT1(PsCamDeviceRequest, kVideo, kStub);
+
 void RegisterVideoExports(xe::cpu::ExportResolver* export_resolver,
                           KernelState* kernel_state) {
   auto memory = kernel_state->memory();

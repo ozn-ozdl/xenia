@@ -29,9 +29,15 @@ bool VulkanPrimitiveProcessor::Initialize() {
   const ui::vulkan::VulkanDevice::Properties& device_properties =
       vulkan_device->properties();
   if (!InitializeCommon(
-          device_properties.fullDrawIndexUint32, device_properties.triangleFans,
-          false, device_properties.geometryShader,
-          device_properties.geometryShader, device_properties.geometryShader)) {
+          device_properties.fullDrawIndexUint32,
+#if XE_PLATFORM_MAC
+          true,
+#else
+          false,
+#endif
+          device_properties.triangleFans, false,
+          device_properties.geometryShader, device_properties.geometryShader,
+          device_properties.geometryShader)) {
     Shutdown();
     return false;
   }

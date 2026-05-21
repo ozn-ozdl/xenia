@@ -28,6 +28,8 @@
 #include "xenia/kernel/xam/ui/signin_ui.h"
 #include "xenia/kernel/xam/ui/title_info_ui.h"
 
+#include <algorithm>
+
 DEFINE_bool(storage_selection_dialog, false,
             "Show storage device selection dialog when the game requests it.",
             "UI");
@@ -55,29 +57,40 @@ namespace xam {
 // We deliberately delay the XN_SYS_UI = false notification to give games time
 // to create a listener (if they're insane enough do this).
 template <typename T>
-X_RESULT xeXamDispatchDialog(T* dialog,
+X_RESULT xeXamDispatchDialog(std::function<T*()> dialog_factory,
                              std::function<X_RESULT(T*)> close_callback,
                              uint32_t overlapped) {
   auto pre = []() {
     kernel_state()->BroadcastNotification(kXNotificationSystemUI, true);
   };
-  auto run = [dialog, close_callback]() -> X_RESULT {
-    X_RESULT result;
-    dialog->set_close_callback([&dialog, &result, &close_callback]() {
-      result = close_callback(dialog);
-    });
+  auto run = [dialog_factory, close_callback]() -> X_RESULT {
+    XELOGI("xeXamDispatchDialog::run ENTER - overlapped path");
+    X_RESULT result = X_ERROR_SUCCESS;
+    T* dialog = nullptr;
     xe::threading::Fence fence;
     xe::ui::WindowedAppContext& app_context =
         kernel_state()->emulator()->display_window()->app_context();
-    if (app_context.CallInUIThreadSynchronous(
-            [&dialog, &fence]() { dialog->Then(&fence); })) {
+    if (app_context.CallInUIThreadSynchronous([&]() {
+          XELOGI("xeXamDispatchDialog - creating dialog on UI thread");
+          dialog = dialog_factory();
+          dialog->set_close_callback([&dialog, &result, &close_callback]() {
+            result = close_callback(dialog);
+          });
+          dialog->Then(&fence);
+          XELOGI("xeXamDispatchDialog - dialog created, close_callback registered");
+        })) {
       kernel_state()->xam_state()->xam_dialogs_shown_++;
+      XELOGI("xeXamDispatchDialog - BEFORE fence.Wait() (blocking until dialog closes)");
       fence.Wait();
+      XELOGI("xeXamDispatchDialog - AFTER fence.Wait() result={:08X}",
+             static_cast<uint32_t>(result));
       kernel_state()->xam_state()->xam_dialogs_shown_--;
-    } else {
+    } else if (dialog) {
+      XELOGI("xeXamDispatchDialog - CallInUIThreadSynchronous failed, deleting dialog");
       delete dialog;
     }
-    // dialog should be deleted at this point!
+    XELOGI("xeXamDispatchDialog::run EXIT result={:08X}",
+           static_cast<uint32_t>(result));
     return result;
   };
   auto post = []() {
@@ -97,29 +110,41 @@ X_RESULT xeXamDispatchDialog(T* dialog,
 
 template <typename T>
 X_RESULT xeXamDispatchDialogEx(
-    T* dialog, std::function<X_RESULT(T*, uint32_t&, uint32_t&)> close_callback,
+    std::function<T*()> dialog_factory,
+    std::function<X_RESULT(T*, uint32_t&, uint32_t&)> close_callback,
     uint32_t overlapped) {
   auto pre = []() {
     kernel_state()->BroadcastNotification(kXNotificationSystemUI, true);
   };
-  auto run = [dialog, close_callback](uint32_t& extended_error,
-                                      uint32_t& length) -> X_RESULT {
+  auto run = [dialog_factory, close_callback](uint32_t& extended_error,
+                                              uint32_t& length) -> X_RESULT {
     auto display_window = kernel_state()->emulator()->display_window();
-    X_RESULT result;
-    dialog->set_close_callback(
-        [&dialog, &result, &extended_error, &length, &close_callback]() {
-          result = close_callback(dialog, extended_error, length);
-        });
+    XELOGI("xeXamDispatchDialogEx::run ENTER");
+    X_RESULT result = X_ERROR_SUCCESS;
+    T* dialog = nullptr;
     xe::threading::Fence fence;
-    if (display_window->app_context().CallInUIThreadSynchronous(
-            [&dialog, &fence]() { dialog->Then(&fence); })) {
+    if (display_window->app_context().CallInUIThreadSynchronous([&]() {
+          XELOGI("xeXamDispatchDialogEx - creating dialog on UI thread");
+          dialog = dialog_factory();
+          dialog->set_close_callback(
+              [&dialog, &result, &extended_error, &length, &close_callback]() {
+                result = close_callback(dialog, extended_error, length);
+              });
+          dialog->Then(&fence);
+          XELOGI("xeXamDispatchDialogEx - dialog created, close_callback registered");
+        })) {
       kernel_state()->xam_state()->xam_dialogs_shown_++;
+      XELOGI("xeXamDispatchDialogEx - BEFORE fence.Wait()");
       fence.Wait();
+      XELOGI("xeXamDispatchDialogEx - AFTER fence.Wait() result={:08X}",
+             static_cast<uint32_t>(result));
       kernel_state()->xam_state()->xam_dialogs_shown_--;
-    } else {
+    } else if (dialog) {
+      XELOGI("xeXamDispatchDialogEx - CallInUIThreadSynchronous failed, deleting dialog");
       delete dialog;
     }
-    // dialog should be deleted at this point!
+    XELOGI("xeXamDispatchDialogEx::run EXIT result={:08X}",
+           static_cast<uint32_t>(result));
     return result;
   };
   auto post = []() {
@@ -185,25 +210,29 @@ X_RESULT xeXamDispatchHeadlessEx(
 }
 
 template <typename T>
-X_RESULT xeXamDispatchDialogAsync(T* dialog,
+X_RESULT xeXamDispatchDialogAsync(std::function<T*()> dialog_factory,
                                   std::function<void(T*)> close_callback) {
   kernel_state()->BroadcastNotification(kXNotificationSystemUI, true);
   kernel_state()->xam_state()->xam_dialogs_shown_++;
+  auto display_window = kernel_state()->emulator()->display_window();
   // Important to pass captured vars by value here since we return from this
   // without waiting for the dialog to close so the original local vars will be
   // destroyed.
-  dialog->set_close_callback([dialog, close_callback]() {
-    close_callback(dialog);
+  display_window->app_context().CallInUIThread([dialog_factory, close_callback]() {
+    T* dialog = dialog_factory();
+    dialog->set_close_callback([dialog, close_callback]() {
+      close_callback(dialog);
 
-    kernel_state()->xam_state()->xam_dialogs_shown_--;
+      kernel_state()->xam_state()->xam_dialogs_shown_--;
 
-    auto run = []() -> void {
-      xe::threading::Sleep(std::chrono::milliseconds(100));
-      kernel_state()->BroadcastNotification(kXNotificationSystemUI, false);
-    };
+      auto run = []() -> void {
+        xe::threading::Sleep(std::chrono::milliseconds(100));
+        kernel_state()->BroadcastNotification(kXNotificationSystemUI, false);
+      };
 
-    std::thread thread(run);
-    thread.detach();
+      std::thread thread(run);
+      thread.detach();
+    });
   });
 
   return X_ERROR_SUCCESS;
@@ -245,6 +274,19 @@ void MessageBoxDialog::OnDraw(ImGuiIO& io) {
     }
     if (first_draw) {
       ImGui::SetKeyboardFocusHere();
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Enter) ||
+        ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) {
+      chosen_button_ = buttons_.empty()
+                           ? 0
+                           : std::min<uint32_t>(
+                                 default_button_, uint32_t(buttons_.size() - 1));
+      ImGui::CloseCurrentPopup();
+      Close();
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      chosen_button_ = 0;
+      ImGui::CloseCurrentPopup();
+      Close();
     }
     for (size_t i = 0; i < buttons_.size(); ++i) {
       if (ImGui::Button(buttons_[i].c_str())) {
@@ -334,6 +376,18 @@ static dword_result_t XamShowMessageBoxUi(
         kernel_state()->memory()->TranslateVirtual(button_ptr));
     buttons.push_back(xe::to_utf8(button));
   }
+  std::string button_list;
+  for (size_t i = 0; i < buttons.size(); ++i) {
+    if (i) {
+      button_list += "|";
+    }
+    button_list += buttons[i];
+  }
+  XELOGI(
+      "XamShowMessageBoxUI(user={:08X}, title='{}', text='{}', buttons={}, "
+      "active={}, flags={:08X}, overlapped={:08X})",
+      uint32_t(user_index), title, text, button_list, uint32_t(active_button),
+      uint32_t(flags), uint32_t(overlapped));
 
   X_RESULT result;
   if (cvars::headless) {
@@ -371,7 +425,10 @@ static dword_result_t XamShowMessageBoxUi(
       };
 
       result = xeXamDispatchDialog<ui::ProfilePasscodeUI>(
-          new ui::ProfilePasscodeUI(imgui_drawer, title, text, result_ptr),
+          [imgui_drawer, title, text, result_ptr]() {
+            return new ui::ProfilePasscodeUI(imgui_drawer, title, text,
+                                             result_ptr);
+          },
           close, overlapped);
     } else {
       auto close = [result_ptr](MessageBoxDialog* dialog) -> X_RESULT {
@@ -380,8 +437,11 @@ static dword_result_t XamShowMessageBoxUi(
       };
 
       result = xeXamDispatchDialog<MessageBoxDialog>(
-          new MessageBoxDialog(imgui_drawer, title, text, buttons,
-                               static_cast<uint32_t>(active_button)),
+          [imgui_drawer, title, text, buttons, active_button]() {
+            return new MessageBoxDialog(
+                imgui_drawer, title, text, buttons,
+                static_cast<uint32_t>(active_button));
+          },
           close, overlapped);
     }
   }
@@ -496,8 +556,10 @@ dword_result_t XamShowKeyboardUI_entry(
         default_text ? xe::to_utf8(default_text.value()) : "";
 
     result = xeXamDispatchDialogEx<KeyboardInputDialog>(
-        new KeyboardInputDialog(imgui_drawer, title_str, desc_str, def_text_str,
-                                buffer_length),
+        [imgui_drawer, title_str, desc_str, def_text_str, buffer_length]() {
+          return new KeyboardInputDialog(imgui_drawer, title_str, desc_str,
+                                         def_text_str, buffer_length);
+        },
         close, overlapped);
   }
   return result;
@@ -554,8 +616,10 @@ dword_result_t XamShowDeviceSelectorUI_entry(
   const Emulator* emulator = kernel_state()->emulator();
   xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
   return xeXamDispatchDialog<MessageBoxDialog>(
-      new MessageBoxDialog(imgui_drawer, title, desc, buttons, 0), close,
-      overlapped);
+      [imgui_drawer, title, desc, buttons]() {
+        return new MessageBoxDialog(imgui_drawer, title, desc, buttons, 0);
+      },
+      close, overlapped);
 }
 DECLARE_XAM_EXPORT1(XamShowDeviceSelectorUI, kUI, kImplemented);
 
@@ -574,7 +638,9 @@ void XamShowDirtyDiscErrorUI_entry(dword_t user_index) {
   const Emulator* emulator = kernel_state()->emulator();
   xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
   xeXamDispatchDialog<MessageBoxDialog>(
-      new MessageBoxDialog(imgui_drawer, title, desc, {"OK"}, 0),
+      [imgui_drawer, title, desc]() {
+        return new MessageBoxDialog(imgui_drawer, title, desc, {"OK"}, 0);
+      },
       [](MessageBoxDialog*) -> X_RESULT { return X_ERROR_SUCCESS; }, 0);
   // This is death, and should never return.
   // TODO(benvanik): cleaner exit.
@@ -743,7 +809,10 @@ dword_result_t XamShowMarketplaceUIEx_entry(dword_t user_index, dword_t ui_type,
   const Emulator* emulator = kernel_state()->emulator();
   xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
   return xeXamDispatchDialogAsync<MessageBoxDialog>(
-      new MessageBoxDialog(imgui_drawer, title, desc, buttons, 0), close);
+      [imgui_drawer, title, desc, buttons]() {
+        return new MessageBoxDialog(imgui_drawer, title, desc, buttons, 0);
+      },
+      close);
 }
 DECLARE_XAM_EXPORT1(XamShowMarketplaceUIEx, kUI, kSketchy);
 
@@ -821,8 +890,10 @@ dword_result_t XamShowMarketplaceDownloadItemsUI_entry(
   const Emulator* emulator = kernel_state()->emulator();
   xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
   return xeXamDispatchDialog<MessageBoxDialog>(
-      new MessageBoxDialog(imgui_drawer, title, desc, buttons, 0), close,
-      overlapped);
+      [imgui_drawer, title, desc, buttons]() {
+        return new MessageBoxDialog(imgui_drawer, title, desc, buttons, 0);
+      },
+      close, overlapped);
 }
 DECLARE_XAM_EXPORT1(XamShowMarketplaceDownloadItemsUI, kUI, kSketchy);
 
@@ -903,7 +974,13 @@ X_RESULT xeXamShowSigninUI(uint32_t user_index, uint32_t users_needed,
     return X_ERROR_INVALID_PARAMETER;
   }
 
+  auto profile_manager = kernel_state()->xam_state()->profile_manager();
   if (cvars::headless) {
+    if (!profile_manager->GetAccountCount()) {
+      XELOGI(
+          "XamShowSigninUI: creating default local profile for headless sign-in");
+      profile_manager->CreateProfile("Player1", true, true);
+    }
     return xeXamDispatchHeadlessAsync([users_needed]() {
       std::map<uint8_t, uint64_t> xuids;
 
@@ -924,9 +1001,11 @@ X_RESULT xeXamShowSigninUI(uint32_t user_index, uint32_t users_needed,
   const Emulator* emulator = kernel_state()->emulator();
   xe::ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
   return xeXamDispatchDialogAsync<ui::SigninUI>(
-      new ui::SigninUI(
-          imgui_drawer, kernel_state()->xam_state()->profile_manager(),
-          emulator->input_system()->GetLastUsedSlot(), users_needed),
+      [imgui_drawer, profile_manager, emulator, users_needed]() {
+        return new ui::SigninUI(imgui_drawer, profile_manager,
+                                emulator->input_system()->GetLastUsedSlot(),
+                                users_needed);
+      },
       close);
 }
 
@@ -942,7 +1021,10 @@ X_RESULT xeXamShowCreateProfileUIEx(uint32_t user_index, dword_t flag,
   auto close = [](ui::CreateProfileUI* dialog) -> void {};
 
   return xeXamDispatchDialogAsync<ui::CreateProfileUI>(
-      new ui::CreateProfileUI(imgui_drawer, emulator), close);
+      [imgui_drawer, emulator]() {
+        return new ui::CreateProfileUI(imgui_drawer, emulator);
+      },
+      close);
 }
 
 dword_result_t XamShowSigninUI_entry(dword_t users_needed, dword_t flags) {
@@ -1013,8 +1095,10 @@ dword_result_t XamShowAchievementsUI_entry(dword_t user_index,
 
   auto close = [](ui::GameAchievementsUI* dialog) -> void {};
   return xeXamDispatchDialogAsync<ui::GameAchievementsUI>(
-      new ui::GameAchievementsUI(imgui_drawer, ImVec2(100.f, 100.f),
-                                 &info.value(), user),
+      [imgui_drawer, info, user]() {
+        return new ui::GameAchievementsUI(imgui_drawer, ImVec2(100.f, 100.f),
+                                          &info.value(), user);
+      },
       close);
 }
 DECLARE_XAM_EXPORT1(XamShowAchievementsUI, kUserProfiles, kStub);
@@ -1030,8 +1114,10 @@ dword_result_t XamShowGamerCardUI_entry(dword_t user_index) {
 
   auto close = [](ui::GamercardUI* dialog) -> void {};
   return xeXamDispatchDialogAsync<ui::GamercardUI>(
-      new ui::GamercardUI(kernel_state()->emulator()->display_window(),
-                          imgui_drawer, kernel_state(), user->xuid()),
+      [imgui_drawer, user]() {
+        return new ui::GamercardUI(kernel_state()->emulator()->display_window(),
+                                   imgui_drawer, kernel_state(), user->xuid());
+      },
       close);
 }
 DECLARE_XAM_EXPORT1(XamShowGamerCardUI, kUserProfiles, kImplemented);
@@ -1047,8 +1133,10 @@ dword_result_t XamShowEditProfileUI_entry(dword_t user_index) {
 
   auto close = [](ui::GamercardUI* dialog) -> void {};
   return xeXamDispatchDialogAsync<ui::GamercardUI>(
-      new ui::GamercardUI(kernel_state()->emulator()->display_window(),
-                          imgui_drawer, kernel_state(), user->xuid()),
+      [imgui_drawer, user]() {
+        return new ui::GamercardUI(kernel_state()->emulator()->display_window(),
+                                   imgui_drawer, kernel_state(), user->xuid());
+      },
       close);
 }
 DECLARE_XAM_EXPORT1(XamShowEditProfileUI, kUserProfiles, kImplemented);

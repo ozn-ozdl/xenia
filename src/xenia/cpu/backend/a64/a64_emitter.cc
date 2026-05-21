@@ -71,7 +71,7 @@ const uint32_t A64Emitter::vec_reg_map_[VEC_COUNT] = {
 };
 
 A64Emitter::A64Emitter(A64Backend* backend, XbyakA64Allocator* allocator)
-    : CodeGenerator(kMaxCodeSize, Xbyak_aarch64::DontSetProtectRWE, allocator),
+    : CodeGenerator(kMaxCodeSize, Xbyak_aarch64::AutoGrow, allocator),
       processor_(backend->processor()),
       backend_(backend),
       code_cache_(backend->code_cache()),
@@ -102,7 +102,37 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
 
   // Try to emit.
   EmitFunctionInfo func_info = {};
-  if (!Emit(builder, func_info)) {
+  try {
+    if (!Emit(builder, func_info)) {
+      return false;
+    }
+  } catch (const Xbyak_aarch64::Error& e) {
+    if (current_instr_) {
+      XELOGE(
+          "A64: Xbyak error while emitting guest function {:08X}, opcode {}, "
+          "block {}, instr {}, code_size {}: {}",
+          current_guest_function_,
+          hir::GetOpcodeName(current_instr_->GetOpcodeInfo()),
+          current_instr_->block ? current_instr_->block->ordinal : 0,
+          current_instr_->ordinal, getSize(), e.what());
+    } else {
+      XELOGE(
+          "A64: Xbyak error while emitting guest function {:08X}, code_size "
+          "{}: {}",
+          current_guest_function_, getSize(), e.what());
+    }
+    reset();
+    tail_code_.clear();
+    for (auto* cached_label : label_cache_) {
+      delete cached_label;
+    }
+    label_cache_.clear();
+    for (auto& pair : label_map_) {
+      delete pair.second;
+    }
+    label_map_.clear();
+    epilog_label_ = nullptr;
+    current_instr_ = nullptr;
     return false;
   }
 
@@ -216,6 +246,7 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
           EnsureSynchronizedGuestAndHostStack();
         }
       }
+      current_instr_ = const_cast<hir::Instr*>(instr);
       const hir::Instr* new_tail = instr;
       if (!SelectSequence(this, instr, &new_tail)) {
         // No sequence matched — this is expected in Phase 1 before
@@ -323,6 +354,78 @@ void A64Emitter::MarkSourceOffset(const hir::Instr* i) {
 void A64Emitter::DebugBreak() { brk(0xF000); }
 
 void A64Emitter::Trap(uint16_t trap_type) { brk(trap_type); }
+
+void A64Emitter::b(const Xbyak_aarch64::Cond cond,
+                   const Xbyak_aarch64::Label& label) {
+  Xbyak_aarch64::Label skip;
+  CodeGenerator::b(static_cast<Xbyak_aarch64::Cond>(cond ^ 1), skip);
+  CodeGenerator::b(label);
+  L(skip);
+}
+
+void A64Emitter::cbz(const Xbyak_aarch64::WReg& rt,
+                     const Xbyak_aarch64::Label& label) {
+  Xbyak_aarch64::Label skip;
+  CodeGenerator::cbnz(rt, skip);
+  CodeGenerator::b(label);
+  L(skip);
+}
+
+void A64Emitter::cbz(const Xbyak_aarch64::XReg& rt,
+                     const Xbyak_aarch64::Label& label) {
+  Xbyak_aarch64::Label skip;
+  CodeGenerator::cbnz(rt, skip);
+  CodeGenerator::b(label);
+  L(skip);
+}
+
+void A64Emitter::cbnz(const Xbyak_aarch64::WReg& rt,
+                      const Xbyak_aarch64::Label& label) {
+  Xbyak_aarch64::Label skip;
+  CodeGenerator::cbz(rt, skip);
+  CodeGenerator::b(label);
+  L(skip);
+}
+
+void A64Emitter::cbnz(const Xbyak_aarch64::XReg& rt,
+                      const Xbyak_aarch64::Label& label) {
+  Xbyak_aarch64::Label skip;
+  CodeGenerator::cbz(rt, skip);
+  CodeGenerator::b(label);
+  L(skip);
+}
+
+void A64Emitter::tbz(const Xbyak_aarch64::WReg& rt, uint32_t imm,
+                     const Xbyak_aarch64::Label& label) {
+  Xbyak_aarch64::Label skip;
+  CodeGenerator::tbnz(rt, imm, skip);
+  CodeGenerator::b(label);
+  L(skip);
+}
+
+void A64Emitter::tbz(const Xbyak_aarch64::XReg& rt, uint32_t imm,
+                     const Xbyak_aarch64::Label& label) {
+  Xbyak_aarch64::Label skip;
+  CodeGenerator::tbnz(rt, imm, skip);
+  CodeGenerator::b(label);
+  L(skip);
+}
+
+void A64Emitter::tbnz(const Xbyak_aarch64::WReg& rt, uint32_t imm,
+                      const Xbyak_aarch64::Label& label) {
+  Xbyak_aarch64::Label skip;
+  CodeGenerator::tbz(rt, imm, skip);
+  CodeGenerator::b(label);
+  L(skip);
+}
+
+void A64Emitter::tbnz(const Xbyak_aarch64::XReg& rt, uint32_t imm,
+                      const Xbyak_aarch64::Label& label) {
+  Xbyak_aarch64::Label skip;
+  CodeGenerator::tbz(rt, imm, skip);
+  CodeGenerator::b(label);
+  L(skip);
+}
 
 void A64Emitter::UnimplementedInstr(const hir::Instr* i) {
   XELOGE("A64: Unimplemented HIR instruction: {}",
@@ -651,16 +754,17 @@ void A64Emitter::EnsureSynchronizedGuestAndHostStack() {
                        StackLayout::GUEST_SAVED_STACKPOINT_DEPTH)));
   cmp(w17, w16);
 
-  auto& sync_label = AddToTail([&return_from_sync](A64Emitter& e, Label& lbl) {
-    // Set up arguments for the sync helper:
+  auto& sync_label = AddToTail([](A64Emitter& e, Label& lbl) {
+    // x8 is set up in the body to point at return_from_sync because adr's
+    // +/-1 MiB range may not span body + tail in large functions.
     //   x8 = return address (where to resume after fixup)
     //   x9 = this function's stack size
-    e.adr(e.x8, return_from_sync);
     e.mov(e.x9, static_cast<uint64_t>(e.stack_size()));
     e.mov(e.x10, reinterpret_cast<uint64_t>(
                      e.backend()->synchronize_guest_and_host_stack_helper()));
     e.br(e.x10);
   });
+  adr(x8, return_from_sync);
   b(NE, sync_label);
 
   L(return_from_sync);

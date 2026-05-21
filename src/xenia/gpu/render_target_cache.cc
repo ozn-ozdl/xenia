@@ -17,6 +17,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/gpu/draw_util.h"
+#include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/xenos.h"
@@ -574,6 +575,9 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
 
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
   xenos::MsaaSamples msaa_samples = rb_surface_info.msaa_samples;
+  if (cvars::vulkan_debug_force_1x_msaa) {
+    msaa_samples = xenos::MsaaSamples::k1X;
+  }
   assert_true(msaa_samples <= xenos::MsaaSamples::k4X);
   if (msaa_samples > xenos::MsaaSamples::k4X) {
     // Safety check because a lot of code assumes up to 4x.

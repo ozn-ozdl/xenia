@@ -158,6 +158,22 @@ dword_result_t XamInputSetState_entry(
 }
 DECLARE_XAM_EXPORT1(XamInputSetState, kInput, kImplemented);
 
+dword_result_t XamInputGetUserVibrationLevel_entry(dword_t user_index,
+                                                   lpdword_t left_motor,
+                                                   lpdword_t right_motor) {
+  if (user_index >= XUserMaxUserCount) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  if (left_motor) {
+    *left_motor = 100;
+  }
+  if (right_motor) {
+    *right_motor = 100;
+  }
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamInputGetUserVibrationLevel, kInput, kStub);
+
 // https://msdn.microsoft.com/en-us/library/windows/desktop/microsoft.directx_sdk.reference.xinputgetkeystroke(v=vs.85).aspx
 dword_result_t XamInputGetKeystroke_entry(
     dword_t user_index, dword_t flags, pointer_t<X_INPUT_KEYSTROKE> keystroke) {

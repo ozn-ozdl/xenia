@@ -87,7 +87,8 @@ void ImGuiDrawer::AddDialog(ImGuiDialog* dialog) {
       dialogs_.cend()) {
     return;
   }
-  if (dialogs_.empty() && !IsDrawingDialogs()) {
+  bool was_empty = dialogs_.empty();
+  if (was_empty && !IsDrawingDialogs()) {
     // First dialog added. !IsDrawingDialogs() is also checked because in a
     // situation of removing the only dialog, then adding a dialog, from within
     // a dialog's Draw function, re-registering the ImGuiDrawer may result in
@@ -98,6 +99,11 @@ void ImGuiDrawer::AddDialog(ImGuiDialog* dialog) {
     }
   }
   dialogs_.push_back(dialog);
+  if (presenter_ && (!was_empty || IsDrawingDialogs())) {
+    presenter_->RequestUIPaintFromUIThread();
+  } else if (!presenter_) {
+    window_->RequestPaint();
+  }
 }
 
 void ImGuiDrawer::RemoveDialog(ImGuiDialog* dialog) {
@@ -543,14 +549,14 @@ void ImGuiDrawer::SetPresenter(Presenter* new_presenter) {
     if (presenter_ == new_presenter) {
       return;
     }
-    if (!dialogs_.empty()) {
+    if (!dialogs_.empty() || !notifications_.empty()) {
       presenter_->RemoveUIDrawerFromUIThread(this);
     }
     ImGuiIO& io = GetIO();
   }
   presenter_ = new_presenter;
   if (presenter_) {
-    if (!dialogs_.empty()) {
+    if (!dialogs_.empty() || !notifications_.empty()) {
       presenter_->AddUIDrawerFromUIThread(this, z_order_);
     }
   }

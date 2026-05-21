@@ -2339,6 +2339,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
             Shader::HostVertexShaderType::kVertex &&
         primitive_processing_result.host_vertex_shader_type !=
             Shader::HostVertexShaderType::kPointListAsTriangleStrip &&
+        primitive_processing_result.host_vertex_shader_type !=
+            Shader::HostVertexShaderType::kRectangleListAsTriangleStrip &&
         !Shader::IsHostVertexShaderTypeDomain(
             primitive_processing_result.host_vertex_shader_type)) {
       return false;
@@ -3780,6 +3782,10 @@ void VulkanCommandProcessor::UpdateDynamicState(
         xenos::kPolygonOffsetScaleSubpixelUnit *
         float(std::max(render_target_cache_->draw_resolution_scale_x(),
                        render_target_cache_->draw_resolution_scale_y()));
+    if (cvars::vulkan_debug_disable_depth_bias) {
+      depth_bias_constant_factor = 0.0f;
+      depth_bias_slope_factor = 0.0f;
+    }
     // std::memcmp instead of != so in case of NaN, every draw won't be
     // invalidating it.
     dynamic_depth_bias_update_needed_ |=
@@ -3955,6 +3961,10 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   auto rb_stencilrefmask_bf =
       regs.Get<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF);
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  if (cvars::vulkan_debug_force_1x_msaa ||
+      cvars::vulkan_debug_force_1x_msaa_shader_state) {
+    rb_surface_info.msaa_samples = xenos::MsaaSamples::k1X;
+  }
   auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
   auto vgt_indx_offset = regs.Get<int32_t>(XE_GPU_REG_VGT_INDX_OFFSET);
 

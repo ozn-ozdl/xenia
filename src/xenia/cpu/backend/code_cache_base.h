@@ -20,6 +20,12 @@
 #include <utility>
 #include <vector>
 
+#include "xenia/base/platform.h"
+
+#if XE_PLATFORM_MAC && defined(__aarch64__)
+#include <pthread.h>
+#endif
+
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/clock.h"
@@ -185,25 +191,31 @@ class CodeCacheBase : public CodeCache {
       // Commit memory if needed.
       EnsureCommitted(high_mark);
 
-      // Copy code.
-      std::memcpy(code_write_address, machine_code, func_info.code_size.total);
+      {
+        ScopedJitWriteProtectionDisable jit_write_scope;
 
-      // Fill unused tail/unwind gap with arch-specific trap instructions.
-      self().FillCode(
-          tail_write_address,
-          static_cast<size_t>(end_write_address - tail_write_address));
+        // Copy code.
+        std::memcpy(code_write_address, machine_code,
+                    func_info.code_size.total);
 
-      // Flush I-cache for code and fill regions.
-      self().FlushCodeRange(code_write_address, func_info.code_size.total);
-      if (tail_write_address < end_write_address) {
-        self().FlushCodeRange(
+        // Fill unused tail/unwind gap with arch-specific trap instructions.
+        self().FillCode(
             tail_write_address,
             static_cast<size_t>(end_write_address - tail_write_address));
-      }
 
-      // Platform-specific unwind registration.
-      self().PlaceCode(guest_address, machine_code, func_info,
-                       code_execute_address, unwind_reservation);
+        // Flush I-cache for code and fill regions.
+        self().FlushCodeRange(code_write_address, func_info.code_size.total);
+        if (tail_write_address < end_write_address) {
+          self().FlushCodeRange(
+              tail_write_address,
+              static_cast<size_t>(end_write_address - tail_write_address));
+        }
+
+        // Platform-specific unwind registration may write unwind data into the
+        // code cache allocation.
+        self().PlaceCode(guest_address, machine_code, func_info,
+                         code_execute_address, unwind_reservation);
+      }
     }
 
     // Post-placement hook (e.g. VTune notification).
@@ -225,7 +237,10 @@ class CodeCacheBase : public CodeCache {
       high_mark = generated_code_offset_;
     }
     EnsureCommitted(high_mark);
-    std::memcpy(data_address, data, length);
+    {
+      ScopedJitWriteProtectionDisable jit_write_scope;
+      std::memcpy(data_address, data, length);
+    }
     return uint32_t(uintptr_t(data_address));
   }
 
@@ -280,6 +295,21 @@ class CodeCacheBase : public CodeCache {
   };
 
   CodeCacheBase() = default;
+
+  class ScopedJitWriteProtectionDisable {
+   public:
+    ScopedJitWriteProtectionDisable() {
+#if XE_PLATFORM_MAC && defined(__aarch64__)
+      pthread_jit_write_protect_np(false);
+#endif
+    }
+
+    ~ScopedJitWriteProtectionDisable() {
+#if XE_PLATFORM_MAC && defined(__aarch64__)
+      pthread_jit_write_protect_np(true);
+#endif
+    }
+  };
 
   bool Initialize() {
     indirection_table_base_ = reinterpret_cast<uint8_t*>(xe::memory::AllocFixed(

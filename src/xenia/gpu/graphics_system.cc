@@ -164,12 +164,12 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                                                     normalized_framerate_limit))
                     : 1.0;
             uint64_t last_frame_time = Clock::QueryGuestTickCount();
-    // Sleep for 90% of the vblank duration on Windows, spin for 10%
-    // Linux uses full sleep duration due to scheduler quantum issues
+            // Sleep for 90% of the vblank duration on Windows, spin for 10%.
+            // POSIX platforms use the full sleep duration.
 #if XE_PLATFORM_WIN32
             constexpr double duration_scalar = 0.90;
 #endif
-#if XE_PLATFORM_LINUX
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
             constexpr double duration_scalar = 1.0;
 #endif
 
@@ -212,8 +212,8 @@ X_STATUS GraphicsSystem::Setup(cpu::Processor* processor,
                 }
               }
 #endif
-#if XE_PLATFORM_LINUX
-              // Linux: Use simplified timing logic to avoid oversleeping
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+              // POSIX: Use simplified timing logic to avoid oversleeping.
               MarkVblank();
 
               if (cvars::vsync || normalized_framerate_limit > 0) {

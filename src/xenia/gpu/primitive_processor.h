@@ -254,6 +254,7 @@ class PrimitiveProcessor {
   //     support the fallback paths since they require different vertex shader
   //     structure (for the fallback HostVertexShaderTypes).
   bool InitializeCommon(bool full_32bit_vertex_indices_supported,
+                        bool primitive_reset_always_enabled,
                         bool triangle_fans_supported, bool line_loops_supported,
                         bool quad_lists_supported,
                         bool point_sprites_supported_without_vs_expansion,
@@ -696,6 +697,7 @@ class PrimitiveProcessor {
   SharedMemory& shared_memory_;
 
   bool full_32bit_vertex_indices_used_ = false;
+  bool primitive_reset_always_enabled_ = false;
   bool convert_triangle_fans_to_lists_ = false;
   bool convert_line_loops_to_strips_ = false;
   bool convert_quad_lists_to_triangle_lists_ = false;

@@ -28,14 +28,30 @@ namespace a64 {
 A64CodeCache::~A64CodeCache() {
   delete[] external_table_;
   external_table_ = nullptr;
+#if XE_PLATFORM_MAC && defined(__aarch64__)
+  if (mapping_ == xe::memory::kFileMappingHandleInvalid &&
+      generated_code_execute_base_) {
+    xe::memory::DeallocFixed(generated_code_execute_base_, kGeneratedCodeSize,
+                             xe::memory::DeallocationType::kRelease);
+    generated_code_execute_base_ = nullptr;
+    generated_code_write_base_ = nullptr;
+  }
+#endif
 }
 
 bool A64CodeCache::Initialize() {
+#if XE_PLATFORM_MAC && defined(__aarch64__)
+  // macOS ARM64: fixed-address allocations in 32-bit range corrupt malloc
+  // metadata. Skip the fixed-address path entirely and use the dynamic
+  // indirection fallback.
+  encoded_indirection_ = true;
+#else
   // Try the fast path: fixed-address allocation.
   if (CodeCacheBase::Initialize()) {
     encoded_indirection_ = false;
     return true;
   }
+#endif
 
   // Fixed allocation failed (e.g. macOS ARM64). Fall back to dynamic.
   XELOGI(
@@ -52,6 +68,17 @@ bool A64CodeCache::Initialize() {
     return false;
   }
 
+#if XE_PLATFORM_MAC && defined(__aarch64__)
+  generated_code_execute_base_ = reinterpret_cast<uint8_t*>(
+      xe::memory::AllocFixed(nullptr, kGeneratedCodeSize,
+                             xe::memory::AllocationType::kReserveCommit,
+                             xe::memory::PageAccess::kExecuteReadWrite));
+  generated_code_write_base_ = generated_code_execute_base_;
+  if (!generated_code_execute_base_) {
+    XELOGE("A64CodeCache: unable to allocate MAP_JIT code cache (dynamic)");
+    return false;
+  }
+#else
   // Create file mapping for the code cache.
   file_name_ = fmt::format("xenia_code_cache_{}", Clock::QueryHostTickCount());
   mapping_ = xe::memory::CreateFileMappingHandle(
@@ -80,6 +107,7 @@ bool A64CodeCache::Initialize() {
     XELOGE("A64CodeCache: unable to map code cache views (dynamic)");
     return false;
   }
+#endif
 
   XELOGI("A64CodeCache: indirection table at {:016X}, code cache at {:016X}",
          reinterpret_cast<uint64_t>(indirection_table_base_),

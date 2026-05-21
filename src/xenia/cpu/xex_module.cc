@@ -1369,23 +1369,29 @@ void XexInfoCache::Init(XexModule* xexmod) {
   unsigned num_codebytes = xexmod->high_address_ - xexmod->low_address_;
   num_codebytes += 3;  // round up to nearest multiple of 4
   num_codebytes &= ~3;
+  const size_t infocache_size =
+      sizeof(InfoCacheFlagsHeader) +
+      (sizeof(InfoCacheFlags) * (num_codebytes / 4));
 
-  auto try_open = [this, &infocache_path, num_codebytes]() {
+  auto try_open = [this, &infocache_path, infocache_size]() {
     bool did_exist = true;
 
     if (!std::filesystem::exists(infocache_path)) {
       xe::filesystem::CreateEmptyFile(infocache_path);
       did_exist = false;
     }
+    if (did_exist && std::filesystem::file_size(infocache_path) !=
+                         infocache_size) {
+      std::filesystem::resize_file(infocache_path, 0);
+      did_exist = false;
+    }
+    std::filesystem::resize_file(infocache_path, infocache_size);
 
     // todo: prepopulate with stuff from pdata, dll exports
 
     this->executable_addr_flags_ = std::move(xe::MappedMemory::Open(
         infocache_path, xe::MappedMemory::Mode::kReadWrite, 0,
-        sizeof(InfoCacheFlagsHeader) +
-            (sizeof(InfoCacheFlags) *
-             (num_codebytes /
-              4))));  // one infocacheflags entry for each PPC instr-sized addr
+        infocache_size));  // one entry for each PPC instr-sized address
     return did_exist;
   };
 
@@ -1401,12 +1407,15 @@ void XexInfoCache::Init(XexModule* xexmod) {
     if (GetHeader()->version != CURRENT_INFOCACHE_VERSION) {
       this->executable_addr_flags_->Close();
       std::filesystem::remove(infocache_path);
-      try_open();
+      did_exist = try_open();
+      if (GetHeader()) {
+        GetHeader()->version = CURRENT_INFOCACHE_VERSION;
+      }
     }
   }
 }
 InfoCacheFlags* XexModule::GetInstructionAddressFlags(uint32_t guest_addr) {
-  if (guest_addr < low_address_ || guest_addr > high_address_) {
+  if (guest_addr < low_address_ || guest_addr >= high_address_) {
     return nullptr;
   }
 

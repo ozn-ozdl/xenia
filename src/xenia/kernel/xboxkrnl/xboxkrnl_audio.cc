@@ -81,6 +81,12 @@ dword_result_t XAudioRegisterRenderDriverClient_entry(lpdword_t callback_ptr,
 DECLARE_XBOXKRNL_EXPORT1(XAudioRegisterRenderDriverClient, kAudio,
                          kImplemented);
 
+dword_result_t XAudioRegisterRenderDriverMECClient_entry(
+    lpdword_t callback_ptr, lpdword_t driver_ptr) {
+  return XAudioRegisterRenderDriverClient_entry(callback_ptr, driver_ptr);
+}
+DECLARE_XBOXKRNL_EXPORT1(XAudioRegisterRenderDriverMECClient, kAudio, kStub);
+
 dword_result_t XAudioUnregisterRenderDriverClient_entry(
     lpunknown_t driver_ptr) {
   assert_true((driver_ptr.guest_address() & 0xFFFF0000) == 0x41550000);
@@ -91,6 +97,12 @@ dword_result_t XAudioUnregisterRenderDriverClient_entry(
 }
 DECLARE_XBOXKRNL_EXPORT1(XAudioUnregisterRenderDriverClient, kAudio,
                          kImplemented);
+
+dword_result_t XAudioUnregisterRenderDriverMECClient_entry(
+    lpunknown_t driver_ptr) {
+  return XAudioUnregisterRenderDriverClient_entry(driver_ptr);
+}
+DECLARE_XBOXKRNL_EXPORT1(XAudioUnregisterRenderDriverMECClient, kAudio, kStub);
 
 dword_result_t XAudioSubmitRenderDriverFrame_entry(lpunknown_t driver_ptr,
                                                    lpunknown_t samples_ptr) {
@@ -104,6 +116,20 @@ dword_result_t XAudioSubmitRenderDriverFrame_entry(lpunknown_t driver_ptr,
   return X_ERROR_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT2(XAudioSubmitRenderDriverFrame, kAudio, kImplemented,
+                         kHighFrequency);
+
+dword_result_t XAudioCaptureRenderDriverFrame_entry(lpunknown_t driver_ptr,
+                                                    lpunknown_t samples_ptr) {
+  return XAudioSubmitRenderDriverFrame_entry(driver_ptr, samples_ptr);
+}
+DECLARE_XBOXKRNL_EXPORT2(XAudioCaptureRenderDriverFrame, kAudio, kStub,
+                         kHighFrequency);
+
+dword_result_t XAudioGetRenderDriverTic_entry(lpunknown_t driver_ptr) {
+  assert_true((driver_ptr.guest_address() & 0xFFFF0000) == 0x41550000);
+  return 0;
+}
+DECLARE_XBOXKRNL_EXPORT2(XAudioGetRenderDriverTic, kAudio, kStub,
                          kHighFrequency);
 
 }  // namespace xboxkrnl

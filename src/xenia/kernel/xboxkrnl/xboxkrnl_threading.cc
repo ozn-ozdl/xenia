@@ -10,10 +10,13 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/base/atomic.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/cvar.h"
+#include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+#include "xenia/kernel/xthread.h"
 #include "xenia/kernel/xsemaphore.h"
 #include "xenia/kernel/xtimer.h"
 #include "xenia/xbox.h"
@@ -21,6 +24,11 @@
 namespace xe {
 namespace kernel {
 namespace xboxkrnl {
+
+DEFINE_bool(log_stack_pointer_transitions, false,
+            "Log guest stack pointer/base/limit transitions from "
+            "KeSetCurrentStackPointers.",
+            "Kernel");
 
 // r13 + 0x100: pointer to thread local state
 // Thread local state:
@@ -300,20 +308,57 @@ void KeSetCurrentStackPointers_entry(lpvoid_t stack_ptr,
                                      lpvoid_t stack_base, lpvoid_t stack_limit,
                                      const ppc_context_t& context) {
   auto current_thread = XThread::GetCurrentThread();
+  auto target_thread =
+      XObject::GetNativeObject<XThread>(context->kernel_state, thread);
+  bool target_is_current =
+      target_thread && current_thread &&
+      target_thread->guest_object() == current_thread->guest_object();
 
   auto pcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
   // also supposed to load msr mask, and the current msr with that, and store
-  thread->stack_alloc_base = stack_alloc_base.value();
-  thread->stack_base = stack_base.value();
-  thread->stack_limit = stack_limit.value();
-  pcr->stack_base_ptr = stack_base.guest_address();
-  pcr->stack_end_ptr = stack_limit.guest_address();
-  context->r[1] = stack_ptr.guest_address();
+  const uint32_t stack_alloc_base_value = stack_alloc_base.value();
+  const uint32_t stack_base_value = stack_base.value();
+  const uint32_t stack_limit_value = stack_limit.value();
+  const uint32_t stack_ptr_value = stack_ptr.guest_address();
+  thread->stack_alloc_base = stack_alloc_base_value;
+  thread->stack_base = stack_base_value;
+  thread->stack_limit = stack_limit_value;
+
+  if (target_thread) {
+    target_thread->SetStackBounds(stack_alloc_base_value, stack_base_value,
+                                  stack_limit_value, stack_ptr_value);
+  }
+
+  bool stack_ptr_in_range =
+      stack_ptr_value >= stack_limit_value && stack_ptr_value <= stack_base_value;
+  if (target_is_current && stack_ptr_in_range) {
+    pcr->stack_base_ptr = stack_base_value;
+    pcr->stack_end_ptr = stack_limit_value;
+    context->r[1] = stack_ptr_value;
+  } else if (target_is_current && cvars::log_stack_pointer_transitions) {
+    XELOGKERNEL(
+        "KeSetCurrentStackPointers: keeping current context stack pointer "
+        "{:08X}, refusing out-of-range {:08X} for {:08X}-{:08X}",
+        uint32_t(context->r[1]), stack_ptr_value, stack_limit_value,
+        stack_base_value);
+  } else if (target_thread && cvars::log_stack_pointer_transitions) {
+    XELOGKERNEL(
+        "KeSetCurrentStackPointers: not updating current context for foreign "
+        "thread {:08X}",
+        thread.guest_address());
+  }
+
+  if (!stack_ptr_in_range && cvars::log_stack_pointer_transitions) {
+    XELOGKERNEL(
+        "KeSetCurrentStackPointers: published stack pointer {:08X} outside "
+        "range {:08X}-{:08X} for thread {:08X}",
+        stack_ptr_value, stack_limit_value, stack_base_value,
+        thread.guest_address());
+  }
 
   // If a fiber is set, and the thread matches, reenter to avoid issues with
   // host stack overflowing.
-  if (thread->fiber_ptr &&
-      current_thread->guest_object() == thread.guest_address()) {
+  if (thread->fiber_ptr && target_is_current) {
     context->processor->backend()->PrepareForReentry(context.value());
     current_thread->Reenter(static_cast<uint32_t>(context->lr));
   }
@@ -1138,11 +1183,26 @@ uint32_t xeKeKfAcquireSpinLock(PPCContext* ctx, X_KSPINLOCK* lock,
 
   PrefetchForCAS(lock);
   assert_true(lock->prcb_of_owner != static_cast<uint32_t>(ctx->r[13]));
+
+  uint32_t our_pcr = static_cast<uint32_t>(ctx->r[13]);
+  uint8_t our_cpu =
+      ctx->TranslateVirtualGPR<X_KPCR*>(our_pcr)->prcb_data.current_cpu;
+
   // Lock.
-  while (!xe::atomic_cas(0, xe::byte_swap(static_cast<uint32_t>(ctx->r[13])),
+  while (!xe::atomic_cas(0, xe::byte_swap(our_pcr),
                          &lock->prcb_of_owner.value)) {
-    // Spin!
-    // TODO(benvanik): error on deadlock?
+    // On real hardware, threads sharing a Xenon HW thread are serialized by
+    // the kernel scheduler. If the holder is on the same emulated CPU, yield
+    // aggressively so it can run and release the lock.
+    uint32_t owner_pcr_be = lock->prcb_of_owner.value;
+    if (owner_pcr_be) {
+      uint32_t owner_pcr = xe::byte_swap(owner_pcr_be);
+      auto* owner_kpcr = ctx->TranslateVirtual<X_KPCR*>(owner_pcr);
+      if (owner_kpcr->prcb_data.current_cpu == our_cpu) {
+        xe::threading::Sleep(std::chrono::milliseconds(0));
+        continue;
+      }
+    }
     xe::threading::MaybeYield();
   }
 

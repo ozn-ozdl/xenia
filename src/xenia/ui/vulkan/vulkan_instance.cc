@@ -9,6 +9,7 @@
 
 #include "xenia/ui/vulkan/vulkan_instance.h"
 
+#include <cstdlib>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -26,6 +27,7 @@
 #include "xenia/base/platform_win.h"
 #elif XE_PLATFORM_MAC
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 DEFINE_bool(
@@ -77,17 +79,44 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
   functions_loaded &= (ifn.name = PFN_##name(GetProcAddress( \
                            vulkan_instance->loader_, #name))) != nullptr;
 #elif XE_PLATFORM_MAC
-  // On macOS, try MoltenVK (via libvulkan.1.dylib or vulkan-1.dylib)
-  const char* const loader_library_name = "libvulkan.1.dylib";
-  vulkan_instance->loader_ = dlopen(loader_library_name, RTLD_NOW | RTLD_LOCAL);
-  if (!vulkan_instance->loader_) {
-    // Fallback to alternate name
-    vulkan_instance->loader_ = dlopen("vulkan-1.dylib", RTLD_NOW | RTLD_LOCAL);
+  if (!std::getenv("VK_ICD_FILENAMES")) {
+    constexpr const char* kHomebrewMoltenVKICD =
+        "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json";
+    if (access(kHomebrewMoltenVKICD, R_OK) == 0) {
+      setenv("VK_ICD_FILENAMES", kHomebrewMoltenVKICD, 0);
+      XELOGI("Using Vulkan ICD '{}'", kHomebrewMoltenVKICD);
+    }
+  }
+  std::vector<std::string> loader_library_names = {
+      "/opt/homebrew/lib/libvulkan.1.dylib",
+      "/opt/homebrew/lib/libvulkan.dylib",
+      "/usr/local/lib/libvulkan.1.dylib",
+      "/usr/local/lib/libvulkan.dylib",
+      "libvulkan.1.dylib",
+      "libvulkan.dylib",
+      "vulkan-1.dylib",
+  };
+  if (const char* const vulkan_sdk = std::getenv("VULKAN_SDK")) {
+    loader_library_names.emplace_back(std::string(vulkan_sdk) +
+                                      "/lib/libvulkan.1.dylib");
+  }
+  std::string loaded_loader_library_name;
+  for (const std::string& loader_library_name : loader_library_names) {
+    vulkan_instance->loader_ =
+        dlopen(loader_library_name.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (vulkan_instance->loader_) {
+      loaded_loader_library_name = loader_library_name;
+      break;
+    }
   }
   if (!vulkan_instance->loader_) {
-    XELOGE("Failed to load {}", loader_library_name);
+    XELOGE(
+        "Failed to load the Vulkan loader for MoltenVK. Install the Vulkan SDK "
+        "or run `brew install molten-vk vulkan-loader`, and ensure the loader "
+        "is reachable through DYLD_LIBRARY_PATH, Homebrew, or VULKAN_SDK.");
     return nullptr;
   }
+  XELOGI("Loaded Vulkan loader '{}'", loaded_loader_library_name);
 #define XE_VULKAN_LOAD_LOADER_FUNCTION(name)                             \
   functions_loaded &=                                                    \
       (ifn.name = PFN_##name(dlsym(vulkan_instance->loader_, #name))) != \
@@ -181,6 +210,12 @@ requested_extensions.emplace(
 requested_extensions.emplace(
 "VK_MVK_macos_surface",
 &vulkan_instance->extensions_.ext_MVK_macos_surface);
+#endif
+#ifdef VK_USE_PLATFORM_METAL_EXT
+    // #218.
+    requested_extensions.emplace(
+        "VK_EXT_metal_surface",
+        &vulkan_instance->extensions_.ext_EXT_metal_surface);
 #endif
 }
 
@@ -469,6 +504,11 @@ if (vulkan_instance->extensions_.ext_KHR_win32_surface) {
 if (vulkan_instance->extensions_.ext_MVK_macos_surface) {
 #include "xenia/ui/vulkan/functions/instance_mvk_macos_surface.inc"
 }
+#endif
+#ifdef VK_USE_PLATFORM_METAL_EXT
+  if (vulkan_instance->extensions_.ext_EXT_metal_surface) {
+#include "xenia/ui/vulkan/functions/instance_ext_metal_surface.inc"
+  }
 #endif
   if (vulkan_instance->extensions_.ext_KHR_surface) {
 #include "xenia/ui/vulkan/functions/instance_khr_surface.inc"
