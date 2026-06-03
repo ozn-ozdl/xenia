@@ -394,19 +394,6 @@ VulkanPipelineCache::GetCurrentVertexShaderModification(
   return modification;
 }
 
-static bool IsForzaGame(uint32_t title_id) {
-  switch (title_id) {
-    case 0x4D5309C9: // Forza Horizon
-    case 0x4D530AA4: // Forza Horizon 2
-    case 0x4D5307D5: // Forza Motorsport 2
-    case 0x4D53084C: // Forza Motorsport 3
-    case 0x4D530910: // Forza Motorsport 4
-      return true;
-    default:
-      return false;
-  }
-}
-
 SpirvShaderTranslator::Modification
 VulkanPipelineCache::GetCurrentPixelShaderModification(
     const Shader& shader, uint32_t interpolator_mask,
@@ -440,11 +427,6 @@ VulkanPipelineCache::GetCurrentPixelShaderModification(
       modification.pixel.interpolators_centroid = 0;
       break;
     default:
-#if XE_PLATFORM_MAC
-      if (IsForzaGame(shader_storage_title_id_)) {
-        modification.pixel.interpolators_centroid = 0;
-      }
-#endif
       break;
   }
   modification.pixel.interpolators_centroid &=
@@ -721,7 +703,11 @@ bool VulkanPipelineCache::ConfigurePipeline(
             tessellation_control_shader;
         creation_arguments.render_pass = render_pass;
         creation_arguments.priority = priority;
+        creation_arguments.blocking = true;
         creation_queue_.push(creation_arguments);
+        creation_queue_blocking_.fetch_add(1, std::memory_order_relaxed);
+        COUNT_profile_set("gpu/vulkan/pipeline_cache/queued_blocking",
+                          creation_queue_blocking_.load());
       }
       creation_request_cond_.notify_one();
     } else {
@@ -773,12 +759,13 @@ void VulkanPipelineCache::EndSubmission() {
     // Non-blocking: let background threads work asynchronously.
     creation_request_cond_.notify_one();
   } else {
-    // Blocking: wait for all queued pipelines.
+    // Blocking: wait only for pipelines needed by current submissions.
     bool await_creation_completion_event;
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       await_creation_completion_event =
-          !creation_queue_.empty() || creation_threads_busy_ != 0;
+          creation_queue_blocking_.load(std::memory_order_relaxed) != 0 ||
+          creation_threads_busy_blocking_.load(std::memory_order_relaxed) != 0;
       if (await_creation_completion_event) {
         creation_completion_event_->Reset();
         creation_completion_set_event_.store(true, std::memory_order_release);
@@ -799,6 +786,12 @@ bool VulkanPipelineCache::IsCreatingPipelines() {
     return false;
   }
   std::lock_guard<std::mutex> lock(creation_request_lock_);
+  COUNT_profile_set("gpu/vulkan/pipeline_cache/queued_blocking",
+                    creation_queue_blocking_.load());
+  COUNT_profile_set("gpu/vulkan/pipeline_cache/queued_nonblocking",
+                    creation_queue_nonblocking_.load());
+  COUNT_profile_set("gpu/vulkan/pipeline_cache/busy_threads",
+                    creation_threads_busy_.load());
   return !creation_queue_.empty() || creation_threads_busy_ != 0;
 }
 
@@ -815,7 +808,21 @@ void VulkanPipelineCache::CreationThread() {
       }
       creation_arguments = creation_queue_.top();
       creation_queue_.pop();
+      if (creation_arguments.blocking) {
+        creation_queue_blocking_.fetch_sub(1, std::memory_order_relaxed);
+        creation_threads_busy_blocking_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        creation_queue_nonblocking_.fetch_sub(1, std::memory_order_relaxed);
+        creation_threads_busy_nonblocking_.fetch_add(1,
+                                                     std::memory_order_relaxed);
+      }
       ++creation_threads_busy_;
+      COUNT_profile_set("gpu/vulkan/pipeline_cache/queued_blocking",
+                        creation_queue_blocking_.load());
+      COUNT_profile_set("gpu/vulkan/pipeline_cache/queued_nonblocking",
+                        creation_queue_nonblocking_.load());
+      COUNT_profile_set("gpu/vulkan/pipeline_cache/busy_threads",
+                        creation_threads_busy_.load());
     }
 
     if (!EnsureShadersTranslated(creation_arguments.vertex_shader,
@@ -838,14 +845,31 @@ void VulkanPipelineCache::CreationThread() {
     {
       std::unique_lock<std::mutex> lock(creation_request_lock_);
       --creation_threads_busy_;
-      if (creation_threads_busy_ == 0 && creation_queue_.empty()) {
-        // All pipelines created.
+      if (creation_arguments.blocking) {
+        creation_threads_busy_blocking_.fetch_sub(1, std::memory_order_relaxed);
+      } else {
+        creation_threads_busy_nonblocking_.fetch_sub(1,
+                                                     std::memory_order_relaxed);
+      }
+      COUNT_profile_set("gpu/vulkan/pipeline_cache/queued_blocking",
+                        creation_queue_blocking_.load());
+      COUNT_profile_set("gpu/vulkan/pipeline_cache/queued_nonblocking",
+                        creation_queue_nonblocking_.load());
+      COUNT_profile_set("gpu/vulkan/pipeline_cache/busy_threads",
+                        creation_threads_busy_.load());
+      const bool blocking_done =
+          creation_queue_blocking_.load(std::memory_order_relaxed) == 0 &&
+          creation_threads_busy_blocking_.load(std::memory_order_relaxed) == 0;
+      if (blocking_done) {
         if (creation_completion_set_event_.load(std::memory_order_acquire)) {
           // Signal the event (blocking mode).
           creation_completion_set_event_.store(false,
                                                std::memory_order_release);
           creation_completion_event_->Set();
         }
+      }
+      if (creation_threads_busy_ == 0 && creation_queue_.empty()) {
+        // All pipelines created.
         if (creation_completion_callback_) {
           // Invoke completion callback (non-blocking mode).
           auto callback = std::move(creation_completion_callback_);
@@ -3093,6 +3117,17 @@ void VulkanPipelineCache::ProcessDeferredDestructions() {
       dfn.vkDestroyPipeline(device, pipeline, nullptr);
     }
   }
+
+  {
+    std::lock_guard<std::mutex> lock(deferred_destroy_mutex_);
+    COUNT_profile_set("gpu/vulkan/pipeline_cache/pipelines", pipelines_.size());
+    COUNT_profile_set("gpu/vulkan/pipeline_cache/deferred_destroy_pipelines",
+                      deferred_destroy_pipelines_.size());
+  }
+}
+
+void VulkanPipelineCache::ProcessDeferredDestructionsOnGpuCompletion() {
+  ProcessDeferredDestructions();
 }
 
 void VulkanPipelineCache::InitializeShaderStorage(
@@ -3385,7 +3420,17 @@ void VulkanPipelineCache::InitializeShaderStorage(
             tessellation_control_shader;
         creation_arguments.render_pass = render_pass;
         creation_arguments.priority = priority;
+        creation_arguments.blocking = blocking;
         creation_queue_.push(creation_arguments);
+        if (creation_arguments.blocking) {
+          creation_queue_blocking_.fetch_add(1, std::memory_order_relaxed);
+          COUNT_profile_set("gpu/vulkan/pipeline_cache/queued_blocking",
+                            creation_queue_blocking_.load());
+        } else {
+          creation_queue_nonblocking_.fetch_add(1, std::memory_order_relaxed);
+          COUNT_profile_set("gpu/vulkan/pipeline_cache/queued_nonblocking",
+                            creation_queue_nonblocking_.load());
+        }
         creation_request_cond_.notify_one();
       } else {
         // No creation threads - create synchronously.

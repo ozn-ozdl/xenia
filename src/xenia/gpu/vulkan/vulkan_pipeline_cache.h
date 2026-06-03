@@ -111,6 +111,7 @@ class VulkanPipelineCache {
   uint32_t shader_storage_title_id() const { return shader_storage_title_id_; }
 
   void EndSubmission();
+  void ProcessDeferredDestructionsOnGpuCompletion();
   bool IsCreatingPipelines();
 
   VulkanShader* LoadShader(xenos::ShaderType shader_type,
@@ -295,6 +296,8 @@ class VulkanPipelineCache {
     // Priority for async compilation (higher = compiled sooner).
     // Pipelines that write to visible render targets get higher priority.
     uint8_t priority = 0;
+    // Placeholder replacement pipelines should not stall EndSubmission.
+    bool blocking = true;
   };
 
   // Comparator for priority queue - higher priority first.
@@ -466,6 +469,10 @@ class VulkanPipelineCache {
   std::vector<std::unique_ptr<xe::threading::Thread>> creation_threads_;
   std::atomic<bool> creation_threads_shutdown_{false};
   std::atomic<size_t> creation_threads_busy_{0};
+  std::atomic<size_t> creation_queue_blocking_{0};
+  std::atomic<size_t> creation_queue_nonblocking_{0};
+  std::atomic<size_t> creation_threads_busy_blocking_{0};
+  std::atomic<size_t> creation_threads_busy_nonblocking_{0};
   // Priority queue contains pointers to map entries. Pipelines are never
   // evicted as games have a finite set that should all remain cached for
   // performance. Higher priority pipelines (those writing to visible RTs)

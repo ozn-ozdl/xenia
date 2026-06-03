@@ -10,6 +10,7 @@
 #ifndef XENIA_APU_SDL_SDL_AUDIO_DRIVER_H_
 #define XENIA_APU_SDL_SDL_AUDIO_DRIVER_H_
 
+#include <atomic>
 #include <mutex>
 #include <queue>
 #include <stack>
@@ -53,9 +54,17 @@ class SDLAudioDriver : public AudioDriver {
   uint32_t channel_samples_;
   uint32_t frame_size_;
   bool need_format_conversion_;
+
+  // Bounded queue - drop oldest frames when full (matches ALSA ring policy).
+  static constexpr size_t kMaxQueuedFrames = 64;
   std::queue<float*> frames_queued_ = {};
   std::stack<float*> frames_unused_ = {};
   std::mutex frames_mutex_ = {};
+  std::atomic<uint64_t> frames_submitted_{0};
+  std::atomic<uint64_t> frames_consumed_{0};
+  std::atomic<uint64_t> frames_dropped_{0};
+  std::atomic<uint64_t> frames_underrun_{0};
+  std::atomic<uint32_t> frames_queued_high_water_{0};
 };
 
 }  // namespace sdl

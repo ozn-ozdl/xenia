@@ -13,7 +13,9 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/threading.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/shared_memory.h"
 
@@ -416,6 +418,9 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
 
   LoadTexturesData(textures_to_load, num_textures_to_load);
 
+  COUNT_profile_set("gpu/texture_cache/textures_to_load_last",
+                    num_textures_to_load);
+
   if (bindings_changed) {
     UpdateTextureBindingsImpl(bindings_changed);
   }
@@ -640,6 +645,7 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   }
 
   // Create the texture and add it to the map.
+  SCOPE_profile_cpu_f("gpu");
   Texture* texture;
   {
     std::unique_ptr<Texture> new_texture = CreateTexture(key);
@@ -651,8 +657,13 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
     texture =
         textures_.emplace(key, std::move(new_texture)).first->second.get();
   }
+  COUNT_profile_add("gpu/texture_cache/textures_created", 1);
   COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
   texture->LogAction("Created");
+#if XE_PLATFORM_MAC
+  // Spread driver allocation work so the GPU command thread stays responsive.
+  xe::threading::MaybeYield();
+#endif
   return texture;
 }
 void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
@@ -760,14 +771,21 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     }
 
     // Actually load the texture data.
+    SCOPE_profile_cpu_f("gpu");
     if (!LoadTextureDataFromResidentMemoryImpl(
             texture, (index_base_outdated & (1ULL << i)) != 0,
             (index_mips_outdated & (1ULL << i)) != 0)) {
       continue;
     }
+    COUNT_profile_add("gpu/texture_cache/textures_uploaded", 1);
 
     // reque for makeuptodatandwatch
     textures[i] = &texture;
+#if XE_PLATFORM_MAC
+    if (nkept > 1) {
+      xe::threading::MaybeYield();
+    }
+#endif
   }
   {
     auto crit = global_critical_region_.Acquire();

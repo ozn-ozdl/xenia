@@ -84,6 +84,12 @@ DEFINE_int32(anisotropic_override, -1,
              "  5 = Force 16x anisotropic filtering",
              "GPU");
 
+DEFINE_uint32(pm4_wait_reg_mem_yield_interval, 8,
+              "Number of PM4 WAIT_REG_MEM poll misses before yielding the GPU "
+              "command thread. 1 restores the old yield-on-every-miss "
+              "behavior.",
+              "GPU");
+
 DEFINE_bool(no_discard_stencil_in_transfer_pipelines, false,
             "Skip stencil bit discard in render target transfer pipelines. "
             "May improve performance on some GPUs.",
@@ -109,7 +115,7 @@ DEFINE_bool(vulkan_debug_draw_log, false,
             "GPU");
 
 DEFINE_int32(
-    vulkan_debug_line_draw_filter, 1,
+    vulkan_debug_line_draw_filter, 0,
     "Temporary Vulkan line draw artifact diagnostic filter.\n"
     "0 = do not discard line draws.\n"
     "1 = discard guest line-list and line-strip draws before primitive "

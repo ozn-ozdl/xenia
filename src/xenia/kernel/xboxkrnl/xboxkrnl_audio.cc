@@ -109,9 +109,10 @@ dword_result_t XAudioSubmitRenderDriverFrame_entry(lpunknown_t driver_ptr,
   assert_true((driver_ptr.guest_address() & 0xFFFF0000) == 0x41550000);
 
   auto audio_system = kernel_state()->emulator()->audio_system();
+  const size_t client_index = driver_ptr.guest_address() & 0x0000FFFF;
   auto samples =
       kernel_state()->memory()->TranslateVirtual<float*>(samples_ptr);
-  audio_system->SubmitFrame(driver_ptr.guest_address() & 0x0000FFFF, samples);
+  audio_system->SubmitFrame(client_index, samples);
 
   return X_ERROR_SUCCESS;
 }

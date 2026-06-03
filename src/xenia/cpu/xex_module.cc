@@ -646,6 +646,15 @@ int XexModule::ReadImageBasicCompressed(const void* xex_addr,
   }
 
   uint8_t* buffer = memory()->TranslateVirtual(base_address_);
+  const uint32_t range_end = base_address_ + total_size - 1;
+  if (!buffer || heap->QueryRangeAccess(base_address_, range_end) !=
+                     xe::memory::PageAccess::kReadWrite) {
+    XELOGE(
+        "XEX image memory at {:08X}-{:08X} is not writable after allocation "
+        "(buffer={}, total_size={:08X})",
+        base_address_, range_end, fmt::ptr(buffer), total_size);
+    return 1;
+  }
   std::memset(buffer, 0, total_size);  // Quickly zero the contents.
   uint8_t* d = buffer;
 

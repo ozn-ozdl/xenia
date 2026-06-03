@@ -59,19 +59,9 @@ dword_result_t XamXStudioRequest_entry(dword_t request_type,
                                        lpdword_t response_ptr) {
   // XStudio backs NUI / speech Kinect queries. Returning failure matches the
   // no-Kinect path used by the macOS sibling branches and avoids letting
-  // helper modules continue as if XStudio were available.
-  if (response_ptr) {
-    const uint32_t response_address = response_ptr.guest_address();
-    auto heap = kernel_memory()->LookupHeap(response_address);
-    const uint32_t response_end = response_address + sizeof(uint32_t) - 1;
-    if (heap && heap->QueryRangeAccess(response_address, response_end) ==
-                    xe::memory::PageAccess::kReadWrite) {
-      *response_ptr = 0;
-    } else {
-      XELOGW("XamXStudioRequest received an unwritable response pointer {:08X}",
-             response_address);
-    }
-  }
+  // helper modules continue as if XStudio were available. Avoid touching the
+  // guest out pointer here because some titles pass an invalid buffer even on
+  // the failure path.
   return X_E_FAIL;
 }
 DECLARE_XAM_EXPORT1(XamXStudioRequest, kNone, kStub);

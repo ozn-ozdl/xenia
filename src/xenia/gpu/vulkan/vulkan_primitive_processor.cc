@@ -114,9 +114,12 @@ void VulkanPrimitiveProcessor::BeginSubmission() {
   }
 }
 
-void VulkanPrimitiveProcessor::BeginFrame() {
-  frame_index_buffer_pool_->Reclaim(command_processor_.GetCompletedFrame());
+void VulkanPrimitiveProcessor::ReclaimTransientResources() {
+  frame_index_buffer_pool_->Reclaim(
+      command_processor_.GetCompletedTransientSubmission());
 }
+
+void VulkanPrimitiveProcessor::BeginFrame() { ReclaimTransientResources(); }
 
 void VulkanPrimitiveProcessor::EndSubmission() {
   frame_index_buffer_pool_->FlushWrites();
@@ -205,7 +208,7 @@ void* VulkanPrimitiveProcessor::RequestHostConvertedIndexBufferForCurrentFrame(
   VkBuffer buffer;
   VkDeviceSize offset;
   uint8_t* mapping = frame_index_buffer_pool_->Request(
-      command_processor_.GetCurrentFrame(),
+      command_processor_.GetCurrentTransientSubmission(),
       index_size * index_count +
           (coalign_for_simd ? XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE : 0),
       index_size, buffer, offset);

@@ -85,6 +85,10 @@ class LinkedTypeDescriptorSetAllocator {
 
   void Reset();
 
+  uint32_t full_page_count() const {
+    return uint32_t(pages_full_.size());
+  }
+
   VkDescriptorSet Allocate(VkDescriptorSetLayout descriptor_set_layout,
                            const VkDescriptorPoolSize* descriptor_counts,
                            uint32_t descriptor_type_count);

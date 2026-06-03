@@ -21,6 +21,18 @@
 namespace xe {
 namespace apu {
 namespace sdl {
+namespace {
+
+void UpdateHighWater(std::atomic<uint32_t>& high_water, uint32_t value) {
+  uint32_t previous = high_water.load(std::memory_order_relaxed);
+  while (value > previous &&
+         !high_water.compare_exchange_weak(previous, value,
+                                           std::memory_order_relaxed,
+                                           std::memory_order_relaxed)) {
+  }
+}
+
+}  // namespace
 
 SDLAudioDriver::SDLAudioDriver(xe::threading::Semaphore* semaphore,
                                uint32_t frequency, uint32_t channels,
@@ -67,6 +79,12 @@ bool SDLAudioDriver::Initialize() {
   }
   sdl_initialized_ = true;
 
+  // Preallocate frame buffers so SubmitFrame never hits the heap at runtime.
+  const size_t samples_per_frame = frame_channels_ * channel_samples_;
+  for (size_t i = 0; i < kMaxQueuedFrames; ++i) {
+    frames_unused_.push(new float[samples_per_frame]);
+  }
+
   SDL_AudioSpec desired_spec = {};
   SDL_AudioSpec obtained_spec;
   desired_spec.freq = frame_frequency_;
@@ -106,12 +124,25 @@ bool SDLAudioDriver::Initialize() {
 }
 
 void SDLAudioDriver::SubmitFrame(float* frame) {
-  float* output_frame;
+  float* output_frame = nullptr;
   {
     std::unique_lock<std::mutex> guard(frames_mutex_);
-    if (frames_unused_.empty()) {
-      output_frame = new float[frame_channels_ * channel_samples_];
-    } else {
+
+    // Drop the oldest frame when the queue is full to bound latency.
+    if (frames_queued_.size() >= kMaxQueuedFrames) {
+      output_frame = frames_queued_.front();
+      frames_queued_.pop();
+      frames_dropped_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    if (!output_frame) {
+      if (frames_unused_.empty()) {
+        // All preallocated buffers are in the queue; drop the incoming frame.
+        frames_dropped_.fetch_add(1, std::memory_order_relaxed);
+        COUNT_profile_set("apu/sdl/frames_queued", frames_queued_.size());
+        COUNT_profile_set("apu/sdl/frames_dropped", frames_dropped_.load());
+        return;
+      }
       output_frame = frames_unused_.top();
       frames_unused_.pop();
     }
@@ -122,6 +153,14 @@ void SDLAudioDriver::SubmitFrame(float* frame) {
   {
     std::unique_lock<std::mutex> guard(frames_mutex_);
     frames_queued_.push(output_frame);
+    frames_submitted_.fetch_add(1, std::memory_order_relaxed);
+    UpdateHighWater(frames_queued_high_water_,
+                    uint32_t(frames_queued_.size()));
+    COUNT_profile_set("apu/sdl/frames_queued", frames_queued_.size());
+    COUNT_profile_set("apu/sdl/frames_queued_high_water",
+                      frames_queued_high_water_.load());
+    COUNT_profile_set("apu/sdl/frames_submitted", frames_submitted_.load());
+    COUNT_profile_set("apu/sdl/frames_dropped", frames_dropped_.load());
   }
 }
 
@@ -160,47 +199,54 @@ void SDLAudioDriver::SDLCallback(void* userdata, Uint8* stream, int len) {
                          driver->sdl_device_channels_);
 
   std::unique_lock<std::mutex> guard(driver->frames_mutex_);
-  bool consumed_frame = false;
   if (driver->frames_queued_.empty()) {
     std::memset(stream, 0, len);
-  } else {
-    auto buffer = driver->frames_queued_.front();
-    driver->frames_queued_.pop();
-    consumed_frame = true;
-    if (cvars::mute) {
-      std::memset(stream, 0, len);
-    } else if (driver->need_format_conversion_) {
-      switch (driver->sdl_device_channels_) {
-        case 2:
-          conversion::sequential_6_BE_to_interleaved_2_LE(
-              reinterpret_cast<float*>(stream), buffer,
-              driver->channel_samples_);
-          break;
-        case 6:
-          conversion::sequential_6_BE_to_interleaved_6_LE(
-              reinterpret_cast<float*>(stream), buffer,
-              driver->channel_samples_);
-          break;
-        default:
-          assert_unhandled_case(driver->sdl_device_channels_);
-          break;
-      }
-    } else {
-      assert_true(driver->sdl_device_channels_ == driver->frame_channels_);
-      if (driver->volume_ != 1.0f) {
-        std::memset(stream, 0, len);
-        SDL_MixAudioFormat(
-            stream, reinterpret_cast<Uint8*>(buffer), AUDIO_F32, len,
-            static_cast<int>(driver->volume_ * SDL_MIX_MAXVOLUME));
-      } else {
-        std::memcpy(stream, buffer, len);
-      }
-    }
-    driver->frames_unused_.push(buffer);
+    driver->frames_underrun_.fetch_add(1, std::memory_order_relaxed);
+    COUNT_profile_set("apu/sdl/frames_queued", 0);
+    COUNT_profile_set("apu/sdl/underruns",
+                      driver->frames_underrun_.load());
+    return;
   }
 
+  auto buffer = driver->frames_queued_.front();
+  driver->frames_queued_.pop();
+  if (cvars::mute) {
+    std::memset(stream, 0, len);
+  } else if (driver->need_format_conversion_) {
+    switch (driver->sdl_device_channels_) {
+      case 2:
+        conversion::sequential_6_BE_to_interleaved_2_LE(
+            reinterpret_cast<float*>(stream), buffer,
+            driver->channel_samples_);
+        break;
+      case 6:
+        conversion::sequential_6_BE_to_interleaved_6_LE(
+            reinterpret_cast<float*>(stream), buffer,
+            driver->channel_samples_);
+        break;
+      default:
+        assert_unhandled_case(driver->sdl_device_channels_);
+        break;
+    }
+  } else {
+    assert_true(driver->sdl_device_channels_ == driver->frame_channels_);
+    if (driver->volume_ != 1.0f) {
+      std::memset(stream, 0, len);
+      SDL_MixAudioFormat(
+          stream, reinterpret_cast<Uint8*>(buffer), AUDIO_F32, len,
+          static_cast<int>(driver->volume_ * SDL_MIX_MAXVOLUME));
+    } else {
+      std::memcpy(stream, buffer, len);
+    }
+  }
+  driver->frames_unused_.push(buffer);
+  driver->frames_consumed_.fetch_add(1, std::memory_order_relaxed);
+  COUNT_profile_set("apu/sdl/frames_queued", driver->frames_queued_.size());
+  COUNT_profile_set("apu/sdl/frames_consumed",
+                    driver->frames_consumed_.load());
+
   auto ret = driver->semaphore_->Release(1, nullptr);
-  assert_true(ret || !consumed_frame);
+  assert_true(ret);
 };
 }  // namespace sdl
 }  // namespace apu

@@ -9,6 +9,8 @@
 
 #include "xenia/apu/xma_decoder.h"
 
+#include <thread>
+
 #include "xenia/apu/xma_context.h"
 #include "xenia/apu/xma_context_fake.h"
 #include "xenia/apu/xma_context_master.h"
@@ -61,6 +63,21 @@ DEFINE_bool(use_dedicated_xma_thread, true,
             "better results, but decrease performance a bit.",
             "APU");
 
+#if XE_PLATFORM_MAC
+// Async kick by default on macOS — synchronous waits on guest threads were
+// observed to contribute to frame stutter while the XMA worker runs FFmpeg.
+constexpr int32_t kDefaultXmaContextSyncWaitMs = 0;
+#else
+constexpr int32_t kDefaultXmaContextSyncWaitMs = -1;
+#endif
+DEFINE_int32(
+    xma_context_sync_wait_ms, kDefaultXmaContextSyncWaitMs,
+    "Maximum time to synchronously wait for a kicked XMA context to finish. "
+    "0 = do not wait (async kick). Use -1 to wait indefinitely. "
+    "On macOS the default is 0; try 1-2 if audio glitches without reducing "
+    "stutter.",
+    "APU");
+
 DEFINE_string(
     xma_decoder, "new",
     "Decoder version used to process XMA audio.\n"
@@ -82,7 +99,7 @@ XmaDecoder::XmaDecoder(cpu::Processor* processor)
 XmaDecoder::~XmaDecoder() = default;
 
 void av_log_callback(void* avcl, int level, const char* fmt, va_list va) {
-  if (!cvars::ffmpeg_verbose && level > AV_LOG_WARNING) {
+  if (!cvars::ffmpeg_verbose && level > AV_LOG_FATAL) {
     return;
   }
 
@@ -212,6 +229,7 @@ void XmaDecoder::WorkerThreadMain() {
     }
 
     if (did_work) {
+      std::this_thread::yield();
       continue;
     }
     xe::threading::Wait(work_event_.get(), false);
@@ -356,18 +374,22 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
     if (cvars::use_dedicated_xma_thread) {
       // Block until the worker finishes, so the game sees updated context data.
       uint32_t remaining = kicked_value;
+      const auto wait_timeout =
+          cvars::xma_context_sync_wait_ms < 0
+              ? std::chrono::milliseconds::max()
+              : std::chrono::milliseconds(cvars::xma_context_sync_wait_ms);
       while (remaining) {
         const uint32_t context_index = std::countr_zero(remaining);
         const uint32_t context_id = base_context_id + context_index;
         XmaContext& context = *contexts_[context_id];
         const uint64_t wait_generation = wait_generations[context_index];
-        while (!context.WaitForWorkDone(wait_generation,
-                                        std::chrono::milliseconds(10))) {
+        if (!context.WaitForWorkDone(wait_generation, wait_timeout)) {
           work_event_->SetBoostPriority();
-          bool worked = context.Work();
-          if (worked || !context.IsWorkDone(wait_generation)) {
-            context.SignalWorkDone();
-          }
+          COUNT_profile_add("apu/xma/kick_continued_async", 1);
+          XELOGAPU(
+              "XMA context {} kick still pending after {} ms; continuing "
+              "asynchronously",
+              context_id, cvars::xma_context_sync_wait_ms);
         }
         remaining &= remaining - 1;
       }

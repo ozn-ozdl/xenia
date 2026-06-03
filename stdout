@@ -1,0 +1,8 @@
+w> 00000103 SDL GameControllerDB: file 'gamecontrollerdb.txt' does not exist.
+w> 00009727 Available Vulkan physical devices (use the 'vulkan_device' configuration variable to force a specific device):
+w> 00009727 * 0: Apple M1 Pro
+!> F8000034 ResolvePath(\Device) failed - device not found
+w> F8000034 Stub XFileFsDeviceInformation!
+w> F8000034 Stub XFileFsDeviceInformation!
+!> F8000034 ResolvePath(update:\media.zip) failed - device not found
+!> F8000034 BaseHeap::Release failed because address is not a region start

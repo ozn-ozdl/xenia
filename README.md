@@ -48,6 +48,9 @@ See [building.md](docs/building.md) for setup and information about the
 `xb` script. When writing code, check the [style guide](docs/style_guide.md)
 and be sure to run clang-format!
 
+On macOS, see [macos_performance.md](docs/macos_performance.md) for Vulkan/MoltenVK
+stutter tuning and profile counters.
+
 ## Contributors Wanted!
 
 Have some spare time, know advanced C++, and want to write an emulator?

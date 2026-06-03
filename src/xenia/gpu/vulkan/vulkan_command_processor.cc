@@ -1919,7 +1919,7 @@ VkDescriptorSet VulkanCommandProcessor::AllocateSingleTransientDescriptor(
     }
   }
   UsedSingleTransientDescriptor used_descriptor;
-  used_descriptor.frame = frame_current_;
+  used_descriptor.submission = GetCurrentSubmission();
   used_descriptor.layout = transient_descriptor_layout;
   used_descriptor.set = descriptor_set;
   single_transient_descriptors_used_.emplace_back(used_descriptor);
@@ -3240,6 +3240,23 @@ void VulkanCommandProcessor::CheckSubmissionCompletionAndDeviceLoss(
     dfn.vkFreeMemory(device, destroy_pair.second, nullptr);
     destroy_memory_.pop_front();
   }
+
+  pipeline_cache_->ProcessDeferredDestructionsOnGpuCompletion();
+
+  // Advance completed frame tracking and reclaim transient GPU resources even
+  // when the guest is not presenting (addresses descriptor pool leak FIXME).
+  uint64_t new_frame_completed = frame_completed_;
+  for (uint64_t frame = frame_completed_ + 1; frame < frame_current_; ++frame) {
+    if (closed_frame_submissions_[frame % kMaxFramesInFlight] >
+        completed_submission) {
+      break;
+    }
+    new_frame_completed = frame;
+  }
+  if (new_frame_completed > frame_completed_) {
+    frame_completed_ = new_frame_completed;
+  }
+  ReclaimTransientResources();
 }
 
 bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
@@ -3371,52 +3388,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
         UINT32_C(1)
         << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram;
 
-    // Reclaim pool pages - no need to do this every small submission since some
-    // may be reused.
-    // FIXME(Triang3l): This will result in a memory leak if the guest is not
-    // presenting.
-    uniform_buffer_pool_->Reclaim(frame_completed_);
-    while (!single_transient_descriptors_used_.empty()) {
-      const UsedSingleTransientDescriptor& used_transient_descriptor =
-          single_transient_descriptors_used_.front();
-      if (used_transient_descriptor.frame > frame_completed_) {
-        break;
-      }
-      single_transient_descriptors_free_[size_t(
-                                             used_transient_descriptor.layout)]
-          .push_back(used_transient_descriptor.set);
-      single_transient_descriptors_used_.pop_front();
-    }
-    while (!constants_transient_descriptors_used_.empty()) {
-      const std::pair<uint64_t, VkDescriptorSet>& used_transient_descriptor =
-          constants_transient_descriptors_used_.front();
-      if (used_transient_descriptor.first > frame_completed_) {
-        break;
-      }
-      constants_transient_descriptors_free_.push_back(
-          used_transient_descriptor.second);
-      constants_transient_descriptors_used_.pop_front();
-    }
-    while (!texture_transient_descriptor_sets_used_.empty()) {
-      const UsedTextureTransientDescriptorSet& used_transient_descriptor_set =
-          texture_transient_descriptor_sets_used_.front();
-      if (used_transient_descriptor_set.frame > frame_completed_) {
-        break;
-      }
-      auto it = texture_transient_descriptor_sets_free_.find(
-          used_transient_descriptor_set.layout);
-      if (it == texture_transient_descriptor_sets_free_.end()) {
-        it =
-            texture_transient_descriptor_sets_free_
-                .emplace(
-                    std::piecewise_construct,
-                    std::forward_as_tuple(used_transient_descriptor_set.layout),
-                    std::forward_as_tuple())
-                .first;
-      }
-      it->second.push_back(used_transient_descriptor_set.set);
-      texture_transient_descriptor_sets_used_.pop_front();
-    }
+    ReclaimTransientResources();
 
     primitive_processor_->BeginFrame();
 
@@ -3654,6 +3626,61 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
   }
 
   return true;
+}
+
+void VulkanCommandProcessor::ReclaimTransientResources() {
+  const uint64_t completed_submission = GetCompletedSubmission();
+  uniform_buffer_pool_->Reclaim(completed_submission);
+  primitive_processor_->ReclaimTransientResources();
+  while (!single_transient_descriptors_used_.empty()) {
+    const UsedSingleTransientDescriptor& used_transient_descriptor =
+        single_transient_descriptors_used_.front();
+    if (used_transient_descriptor.submission > completed_submission) {
+      break;
+    }
+    single_transient_descriptors_free_[size_t(used_transient_descriptor.layout)]
+        .push_back(used_transient_descriptor.set);
+    single_transient_descriptors_used_.pop_front();
+  }
+  while (!constants_transient_descriptors_used_.empty()) {
+    const std::pair<uint64_t, VkDescriptorSet>& used_transient_descriptor =
+        constants_transient_descriptors_used_.front();
+    if (used_transient_descriptor.first > completed_submission) {
+      break;
+    }
+    constants_transient_descriptors_free_.push_back(
+        used_transient_descriptor.second);
+    constants_transient_descriptors_used_.pop_front();
+  }
+  while (!texture_transient_descriptor_sets_used_.empty()) {
+    const UsedTextureTransientDescriptorSet& used_transient_descriptor_set =
+        texture_transient_descriptor_sets_used_.front();
+    if (used_transient_descriptor_set.submission > completed_submission) {
+      break;
+    }
+    auto it = texture_transient_descriptor_sets_free_.find(
+        used_transient_descriptor_set.layout);
+    if (it == texture_transient_descriptor_sets_free_.end()) {
+      it = texture_transient_descriptor_sets_free_
+               .emplace(std::piecewise_construct,
+                        std::forward_as_tuple(used_transient_descriptor_set
+                                                  .layout),
+                        std::forward_as_tuple())
+               .first;
+    }
+    it->second.push_back(used_transient_descriptor_set.set);
+    texture_transient_descriptor_sets_used_.pop_front();
+  }
+
+  UpdateTransientDescriptorPoolCounters();
+}
+
+void VulkanCommandProcessor::UpdateTransientDescriptorPoolCounters() const {
+  const uint32_t full_pages =
+      transient_descriptor_allocator_uniform_buffer_.full_page_count() +
+      transient_descriptor_allocator_storage_buffer_.full_page_count() +
+      transient_descriptor_allocator_textures_.full_page_count();
+  COUNT_profile_set("gpu/vulkan/descriptor_pools_full", full_pages);
 }
 
 void VulkanCommandProcessor::ClearTransientDescriptorPools() {
@@ -4538,7 +4565,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       VkDescriptorBufferInfo& buffer_info = current_constant_buffer_infos_
           [SpirvShaderTranslator::kConstantBufferSystem];
       uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, sizeof(SpirvShaderTranslator::SystemConstants),
+          GetCurrentSubmission(), sizeof(SpirvShaderTranslator::SystemConstants),
           uniform_buffer_alignment, buffer_info.buffer, buffer_info.offset);
       if (!mapping) {
         return false;
@@ -4557,7 +4584,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       VkDescriptorBufferInfo& buffer_info = current_constant_buffer_infos_
           [SpirvShaderTranslator::kConstantBufferClipPlanes];
       uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, sizeof(SpirvShaderTranslator::ClipPlaneConstants),
+          GetCurrentSubmission(), sizeof(SpirvShaderTranslator::ClipPlaneConstants),
           uniform_buffer_alignment, buffer_info.buffer, buffer_info.offset);
       if (!mapping) {
         return false;
@@ -4586,7 +4613,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       VkDescriptorBufferInfo& buffer_info = current_constant_buffer_infos_
           [SpirvShaderTranslator::kConstantBufferTessellation];
       uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, sizeof(SpirvShaderTranslator::TessellationConstants),
+          GetCurrentSubmission(), sizeof(SpirvShaderTranslator::TessellationConstants),
           uniform_buffer_alignment, buffer_info.buffer, buffer_info.offset);
       if (!mapping) {
         return false;
@@ -4634,7 +4661,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
           sizeof(float) * 4 *
           std::max(float_constant_count_vertex, UINT32_C(1));
       uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, float_constants_size, uniform_buffer_alignment,
+          GetCurrentSubmission(), float_constants_size, uniform_buffer_alignment,
           buffer_info.buffer, buffer_info.offset);
       if (!mapping) {
         return false;
@@ -4665,7 +4692,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       size_t float_constants_size =
           sizeof(float) * 4 * std::max(float_constant_count_pixel, UINT32_C(1));
       uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, float_constants_size, uniform_buffer_alignment,
+          GetCurrentSubmission(), float_constants_size, uniform_buffer_alignment,
           buffer_info.buffer, buffer_info.offset);
       if (!mapping) {
         return false;
@@ -4695,7 +4722,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
           [SpirvShaderTranslator::kConstantBufferBoolLoop];
       constexpr size_t kBoolLoopConstantsSize = sizeof(uint32_t) * (8 + 32);
       uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, kBoolLoopConstantsSize, uniform_buffer_alignment,
+          GetCurrentSubmission(), kBoolLoopConstantsSize, uniform_buffer_alignment,
           buffer_info.buffer, buffer_info.offset);
       if (!mapping) {
         return false;
@@ -4713,7 +4740,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
           [SpirvShaderTranslator::kConstantBufferFetch];
       constexpr size_t kFetchConstantsSize = sizeof(uint32_t) * 6 * 32;
       uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, kFetchConstantsSize, uniform_buffer_alignment,
+          GetCurrentSubmission(), kFetchConstantsSize, uniform_buffer_alignment,
           buffer_info.buffer, buffer_info.offset);
       if (!mapping) {
         return false;
@@ -4852,8 +4879,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         return false;
       }
     }
-    constants_transient_descriptors_used_.emplace_back(
-        frame_current_, constants_descriptor_set);
+    constants_transient_descriptors_used_.emplace_back(GetCurrentSubmission(),
+                                                       constants_descriptor_set);
     // Consecutive bindings updated via a single VkWriteDescriptorSet must have
     // identical stage flags, but for the constants they vary.
     for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
@@ -5012,7 +5039,7 @@ uint32_t VulkanCommandProcessor::WriteTransientTextureBindings(
   }
   UsedTextureTransientDescriptorSet& used_texture_descriptor_set =
       texture_transient_descriptor_sets_used_.emplace_back();
-  used_texture_descriptor_set.frame = frame_current_;
+  used_texture_descriptor_set.submission = GetCurrentSubmission();
   used_texture_descriptor_set.layout = texture_descriptor_set_layout_key;
   used_texture_descriptor_set.set = texture_descriptor_set;
   uint32_t descriptor_set_write_count = 0;

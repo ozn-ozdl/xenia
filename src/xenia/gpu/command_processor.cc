@@ -49,7 +49,7 @@ DEFINE_bool(clear_memory_page_state, false,
             "GPU");
 
 DEFINE_string(
-    readback_resolve, "none",
+    readback_resolve, "fast",
     "Controls CPU readback of render-to-texture resolve results.\n"
     " fast: Read from previous frame (1 frame delay, no GPU stall, slight "
     "performance hit)\n"

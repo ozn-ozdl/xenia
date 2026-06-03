@@ -715,6 +715,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
                 : register_file_->values[poll_reg_addr];
 
   bool matched = false;
+#if XE_PLATFORM_MAC
+  uint32_t wait_spin_count = 0;
+  const uint32_t wait_yield_interval =
+      std::max(uint32_t(1), cvars::pm4_wait_reg_mem_yield_interval);
+#endif
 
   do {
     uint32_t value = value_ref;
@@ -732,22 +737,56 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     matched = MatchValueAndRef(value & mask, ref, wait_info);
 
     if (!matched) {
+      COUNT_profile_add("gpu/pm4/wait_reg_mem_spins", 1);
+#if XE_PLATFORM_MAC
+      ++wait_spin_count;
+      const bool should_yield = (wait_spin_count % wait_yield_interval) == 0;
+#endif
       // Wait.
       if (wait >= 0x100) {
+#if XE_PLATFORM_MAC
+        if (!should_yield) {
+          if ((wait_spin_count & 7) == 0) {
+            xe::threading::SyncMemory();
+          }
+          continue;
+        }
+#endif
         PrepareForWait();
         if (!cvars::vsync) {
           // User wants it fast and dangerous.
-          // do nothing
+          xe::threading::MaybeYield();
         } else {
+#if XE_PLATFORM_MAC
+          // MoltenVK/macOS: avoid nanosleep on the GPU command thread during
+          // register polling — it has caused multi-frame stalls. Yield only.
+          xe::threading::MaybeYield();
+#else
           xe::threading::Sleep(std::chrono::milliseconds(wait / 0x100));
-          ReturnFromWait();
+#endif
         }
+#if XE_PLATFORM_MAC
+        xe::threading::SyncMemory();
+#else
+        xe::threading::SyncMemory();
+#endif
+        ReturnFromWait();
 
         if (!worker_running_) {
           // Short-circuited exit.
           return false;
         }
       } else {
+#if XE_PLATFORM_MAC
+        if (should_yield) {
+          xe::threading::MaybeYield();
+        }
+        if ((wait_spin_count & 15) == 0) {
+          xe::threading::SyncMemory();
+        }
+#else
+        xe::threading::MaybeYield();
+#endif
       }
     }
   } while (!matched);

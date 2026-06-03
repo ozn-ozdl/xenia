@@ -391,7 +391,7 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
   // the packet header) before filling in a valid offset. Clamp to the first
   // valid data position to avoid rejecting the packet entirely.
   if (data->input_buffer_read_offset < kBitsPerPacketHeader) {
-    XELOGW(
+    XELOGAPU(
         "XmaContext {}: Read offset {} is inside packet header, clamping to {}",
         id(), data->input_buffer_read_offset, kBitsPerPacketHeader);
     data->input_buffer_read_offset = kBitsPerPacketHeader;
@@ -550,12 +550,19 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
 
   PrepareDecoder(data->sample_rate, bool(data->is_stereo));
   PreparePacket(packet_info.current_frame_size_, padding_start);
-  if (DecodePacket(av_context_, av_packet_, av_frame_)) {
+  const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
+  if (decoded) {
     // dump_raw(av_frame_, id());
     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data),
                  bool(data->is_stereo), raw_frame_.data());
-    current_frame_remaining_subframes_ = 4 << data->is_stereo;
+  }
 
+  // If FFmpeg rejects a frame, keep the XMA timeline moving with silence.
+  // Otherwise bad or unsupported frames can be retried/logged in a tight loop
+  // without writing output, starving the rest of the emulator.
+  current_frame_remaining_subframes_ = 4 << data->is_stereo;
+
+  if (decoded) {
     // Loop end: limit output to subframes 0..loop_subframe_end.
     if (is_loop_end_frame) {
       loop_frame_output_limit_ = (data->loop_subframe_end + 1)
@@ -581,6 +588,9 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
       }
       loop_start_skip_pending_ = false;
     }
+  } else {
+    loop_frame_output_limit_ = 0;
+    loop_start_skip_pending_ = false;
   }
 
   // Compute where to go next.

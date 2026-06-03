@@ -39,6 +39,7 @@ class VulkanPrimitiveProcessor final : public PrimitiveProcessor {
 
   void CompletedSubmissionUpdated();
   void BeginSubmission();
+  void ReclaimTransientResources();
   void BeginFrame();
   void EndSubmission();
   void EndFrame();

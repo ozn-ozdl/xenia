@@ -876,16 +876,16 @@ X_INPUT_GAMEPAD SDLInputDriver::GetKeyboardGamepadState(
   if (is_down(ui::VirtualKey::kBack)) buttons |= X_INPUT_GAMEPAD_BACK;
   if (is_down(ui::VirtualKey::kF)) buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
   if (is_down(ui::VirtualKey::kH)) buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
-  if (is_down(ui::VirtualKey::kU)) buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
-  if (is_down(ui::VirtualKey::kO)) buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
+  if (is_down(ui::VirtualKey::kQ)) buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
+  if (is_down(ui::VirtualKey::kE)) buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
 
   if (is_down(ui::VirtualKey::kV)) buttons |= X_INPUT_GAMEPAD_A;
   if (is_down(ui::VirtualKey::kC)) buttons |= X_INPUT_GAMEPAD_B;
   if (is_down(ui::VirtualKey::kX)) buttons |= X_INPUT_GAMEPAD_X;
   if (is_down(ui::VirtualKey::kB)) buttons |= X_INPUT_GAMEPAD_Y;
 
-  if (is_down(ui::VirtualKey::kQ)) gamepad.left_trigger = 0xFF;
-  if (is_down(ui::VirtualKey::kE)) gamepad.right_trigger = 0xFF;
+  if (is_down(ui::VirtualKey::kS)) gamepad.left_trigger = 0xFF;
+  if (is_down(ui::VirtualKey::kW)) gamepad.right_trigger = 0xFF;
 
   if (is_down(ui::VirtualKey::kA)) gamepad.thumb_lx = kKeyboardThumbMin;
   if (is_down(ui::VirtualKey::kD)) gamepad.thumb_lx = kKeyboardThumbMax;

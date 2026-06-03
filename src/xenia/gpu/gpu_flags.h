@@ -34,6 +34,8 @@ DECLARE_int32(anisotropic_override);
 
 DECLARE_bool(disassemble_pm4);
 
+DECLARE_uint32(pm4_wait_reg_mem_yield_interval);
+
 DECLARE_bool(no_discard_stencil_in_transfer_pipelines);
 
 DECLARE_bool(async_shader_compilation);

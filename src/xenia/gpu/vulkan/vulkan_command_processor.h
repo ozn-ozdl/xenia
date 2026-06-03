@@ -171,6 +171,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
   uint64_t GetCompletedSubmission() const {
     return completion_timeline_.GetCompletedSubmissionFromLastUpdate();
   }
+  uint64_t GetCurrentTransientSubmission() const { return GetCurrentSubmission(); }
+  uint64_t GetCompletedTransientSubmission() const {
+    return GetCompletedSubmission();
+  }
 
   // Sparse binds are:
   // - In a single submission, all submitted in one vkQueueBindSparse.
@@ -379,13 +383,13 @@ class VulkanCommandProcessor final : public CommandProcessor {
   };
 
   struct UsedSingleTransientDescriptor {
-    uint64_t frame;
+    uint64_t submission;
     SingleTransientDescriptorLayout layout;
     VkDescriptorSet set;
   };
 
   struct UsedTextureTransientDescriptorSet {
-    uint64_t frame;
+    uint64_t submission;
     TextureDescriptorSetLayoutKey layout;
     VkDescriptorSet set;
   };
@@ -436,6 +440,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   VkBuffer RequestReadbackBuffer(uint32_t size);
 
   void ClearTransientDescriptorPools();
+  void ReclaimTransientResources();
+  void UpdateTransientDescriptorPoolCounters() const;
 
   void SplitPendingBarrier();
 

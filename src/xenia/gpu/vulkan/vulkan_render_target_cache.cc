@@ -30,8 +30,14 @@
 #include "xenia/gpu/xenos.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 
+#if XE_PLATFORM_MAC
+constexpr const char* kDefaultVulkanRenderTargetPath = "fsi";
+#else
+constexpr const char* kDefaultVulkanRenderTargetPath = "";
+#endif
+
 DEFINE_string(
-    render_target_path_vulkan, "",
+    render_target_path_vulkan, kDefaultVulkanRenderTargetPath,
     "Render target emulation path to use on Vulkan.\n"
     "Use: [any, fbo, fsi]\n"
     " fbo:\n"
@@ -1702,7 +1708,10 @@ VkFormat VulkanRenderTargetCache::GetColorVulkanFormat(
                                              : VK_FORMAT_R8G8B8A8_UNORM;
     case xenos::ColorRenderTargetFormat::k_2_10_10_10:
     case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
-      return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+      // Match upstream Vulkan FBO behavior. Using native A2B10G10R10 storage
+      // changes fixed-function blending/resolve behavior for games that use
+      // this target format heavily, causing progressive over-brightening.
+      return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
     case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
     case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
       return VK_FORMAT_R16G16B16A16_SFLOAT;
