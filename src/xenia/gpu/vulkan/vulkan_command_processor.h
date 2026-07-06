@@ -394,6 +394,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
     VkDescriptorSet set;
   };
 
+  struct FastReadbackBatchBuffer;
+  struct ReadbackBuffer;
+
   enum SwapApplyGammaDescriptorSet : uint32_t {
     kSwapApplyGammaDescriptorSetRamp,
     kSwapApplyGammaDescriptorSetSource,
@@ -438,6 +441,20 @@ class VulkanCommandProcessor final : public CommandProcessor {
 
   // Requests a readback buffer for CPU access to GPU data.
   VkBuffer RequestReadbackBuffer(uint32_t size);
+  bool PrepareReadbackResolveWriteBuffer(ReadbackBuffer& readback_buffer,
+                                         uint32_t write_index, uint32_t size);
+  bool PrepareFastReadbackBatchBuffer(FastReadbackBatchBuffer& batch_buffer,
+                                      uint32_t size);
+  bool QueueFastReadbackResolve(uint64_t resolve_key,
+                                ReadbackBuffer& readback_buffer,
+                                uint32_t write_index, uint32_t address,
+                                uint32_t length);
+  void SubmitQueuedFastReadbackResolves();
+  void DestroyReadbackBuffer(ReadbackBuffer& readback_buffer);
+  void DestroyFastReadbackBatchBuffer(FastReadbackBatchBuffer& batch_buffer);
+  uint64_t GetReadbackBuffersTotalSize() const;
+  uint64_t GetFastReadbackBatchBuffersTotalSize() const;
+  void TrimReadbackBufferCache(uint64_t extra_size_needed = 0);
 
   void ClearTransientDescriptorPools();
   void ReclaimTransientResources();
@@ -460,6 +477,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
       uint32_t normalized_color_mask);
   bool UpdateBindings(const VulkanShader* vertex_shader,
                       const VulkanShader* pixel_shader);
+  void ClearTextureDescriptorSetReuseState(uint32_t descriptor_set_index);
+  void InvalidateTextureDescriptorSetForLayout(uint32_t descriptor_set_index);
   // Allocates a descriptor set and fills one or two VkWriteDescriptorSet
   // structure instances (for images and samplers).
   // The descriptor set layout must be the one for the given is_vertex,
@@ -717,6 +736,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
 
   // Pipeline layout of the current guest graphics pipeline.
   const PipelineLayout* current_guest_graphics_pipeline_layout_;
+  bool current_index_buffer_valid_ = false;
+  VkBuffer current_index_buffer_ = VK_NULL_HANDLE;
+  VkDeviceSize current_index_buffer_offset_ = 0;
+  VkIndexType current_index_buffer_type_ = VK_INDEX_TYPE_UINT16;
   VkDescriptorBufferInfo current_constant_buffer_infos_
       [SpirvShaderTranslator::kConstantBufferCount];
   // Whether up-to-date data has been written to constant (uniform) buffers, and
@@ -727,6 +750,18 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Whether descriptor sets in current_graphics_descriptor_sets_ point to
   // up-to-date data.
   uint32_t current_graphics_descriptor_set_values_up_to_date_;
+  struct TextureDescriptorSetReuseState {
+    bool valid = false;
+    VkDescriptorSetLayout descriptor_set_layout = VK_NULL_HANDLE;
+    uint32_t texture_count = 0;
+    uint32_t sampler_count = 0;
+    std::vector<VkImageView> texture_image_views;
+    std::vector<VkSampler> samplers;
+    std::vector<VkImageView> pending_texture_image_views;
+    std::vector<VkSampler> pending_samplers;
+  };
+  std::array<TextureDescriptorSetReuseState, 2>
+      texture_descriptor_set_reuse_states_;
   // Whether the descriptor sets currently bound to the command buffer - only
   // low bits for the descriptor set layouts that remained the same are kept
   // when changing the pipeline layout. May be out of sync with
@@ -769,16 +804,59 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Temporary storage for memexport stream constants used in the draw.
   std::vector<draw_util::MemExportRange> memexport_ranges_;
 
-  // Per-resolve double-buffered readback for delayed sync
+  static constexpr uint32_t kReadbackResolveSlotCount = kMaxFramesInFlight;
+  static constexpr uint32_t kFastReadbackBatchOffsetAlignment = 256;
+
+  struct FastReadbackBatchBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t size = 0;
+    uint64_t submission = 0;
+    uint64_t generation = 0;
+  };
+
+  // Per-resolve readback ring for delayed sync.
   struct ReadbackBuffer {
-    VkBuffer buffers[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    VkDeviceMemory memories[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    uint32_t sizes[2] = {0, 0};
+    VkBuffer buffers[kReadbackResolveSlotCount] = {};
+    VkDeviceMemory memories[kReadbackResolveSlotCount] = {};
+    uint32_t sizes[kReadbackResolveSlotCount] = {};
+    uint32_t offsets[kReadbackResolveSlotCount] = {};
+    uint64_t submissions[kReadbackResolveSlotCount] = {};
+    uint32_t batch_slots[kReadbackResolveSlotCount] = {};
+    uint64_t batch_generations[kReadbackResolveSlotCount] = {};
+    bool owns_buffers[kReadbackResolveSlotCount] = {};
     uint32_t current_index = 0;
     uint64_t last_used_frame = 0;
+
+    uint64_t allocated_size() const {
+      uint64_t size = 0;
+      for (uint32_t i = 0; i < kReadbackResolveSlotCount; ++i) {
+        if (owns_buffers[i]) {
+          size += sizes[i];
+        }
+      }
+      return size;
+    }
   };
   // Map: (written_address << 32 | written_length) -> ReadbackBuffer
   std::unordered_map<uint64_t, ReadbackBuffer> readback_buffers_;
+  FastReadbackBatchBuffer
+      fast_readback_batch_buffers_[kReadbackResolveSlotCount] = {};
+  uint32_t fast_readback_batch_next_slot_ = 0;
+  struct PendingFastReadbackResolve {
+    uint64_t key;
+    uint32_t address;
+    uint32_t length;
+    uint32_t write_index;
+  };
+  std::vector<PendingFastReadbackResolve> pending_fast_readback_resolves_;
+  std::unordered_map<uint64_t, size_t>
+      pending_fast_readback_resolve_indices_;
+  uint64_t readback_resolve_fast_budget_frame_ = 0;
+  uint32_t readback_resolve_fast_copies_this_frame_ = 0;
+  uint32_t readback_resolve_fast_bytes_this_frame_ = 0;
+  uint32_t readback_resolve_fast_skipped_large_this_frame_ = 0;
+  uint32_t readback_resolve_fast_skipped_budget_this_frame_ = 0;
 
   // Simple single buffer for memexport (always syncs, no double-buffering)
   VkBuffer memexport_readback_buffer_ = VK_NULL_HANDLE;

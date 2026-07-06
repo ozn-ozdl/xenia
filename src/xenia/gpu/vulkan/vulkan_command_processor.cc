@@ -11,10 +11,12 @@
 
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
@@ -36,6 +38,19 @@
 #include "xenia/ui/vulkan/vulkan_util.h"
 
 DECLARE_bool(clear_memory_page_state);
+DECLARE_uint32(readback_resolve_fast_max_bytes_per_frame);
+DECLARE_uint32(readback_resolve_fast_max_copies_per_frame);
+DECLARE_uint32(readback_resolve_fast_max_size);
+DECLARE_bool(readback_resolve_fast_submit_on_swap);
+
+DEFINE_bool(vulkan_guest_texture_descriptor_set_reuse, true,
+            "Reuse unchanged guest texture/sampler descriptor sets within one "
+            "Vulkan submission.",
+            "Vulkan");
+DEFINE_bool(vulkan_guest_index_buffer_bind_reuse, true,
+            "Skip redundant guest index buffer binds within one Vulkan "
+            "command buffer.",
+            "Vulkan");
 
 namespace xe {
 namespace gpu {
@@ -1121,17 +1136,16 @@ void VulkanCommandProcessor::ShutdownContext() {
                                          gamma_ramp_buffer_memory_);
 
   // Clean up all readback buffers.
+  pending_fast_readback_resolves_.clear();
+  pending_fast_readback_resolve_indices_.clear();
   for (auto& pair : readback_buffers_) {
-    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
-                                           pair.second.buffers[0]);
-    ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
-                                           pair.second.memories[0]);
-    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
-                                           pair.second.buffers[1]);
-    ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
-                                           pair.second.memories[1]);
+    DestroyReadbackBuffer(pair.second);
   }
   readback_buffers_.clear();
+  for (FastReadbackBatchBuffer& batch_buffer :
+       fast_readback_batch_buffers_) {
+    DestroyFastReadbackBatchBuffer(batch_buffer);
+  }
 
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
                                          memexport_readback_buffer_);
@@ -1810,9 +1824,21 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass) {
   SplitPendingBarrier();
   if (pending_barriers_.empty()) {
     if (force_end_render_pass) {
+      if (current_render_pass_ != VK_NULL_HANDLE) {
+        COUNT_profile_add("gpu/vulkan/barriers/forced_render_pass_ends", 1);
+      }
       EndRenderPass();
     }
     return false;
+  }
+  COUNT_profile_add("gpu/vulkan/barriers/pipeline_barrier_calls",
+                    pending_barriers_.size());
+  COUNT_profile_add("gpu/vulkan/barriers/buffer_memory_barriers",
+                    pending_barriers_buffer_memory_barriers_.size());
+  COUNT_profile_add("gpu/vulkan/barriers/image_memory_barriers",
+                    pending_barriers_image_memory_barriers_.size());
+  if (current_render_pass_ != VK_NULL_HANDLE) {
+    COUNT_profile_add("gpu/vulkan/barriers/render_pass_ends", 1);
   }
   EndRenderPass();
   for (auto it = pending_barriers_.cbegin(); it != pending_barriers_.cend();
@@ -2527,13 +2553,31 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
             descriptor_sets_kept,
             uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel));
       }
-      // Invalidate descriptor set bindings for incompatible sets.
-      current_graphics_descriptor_sets_bound_up_to_date_ &=
+      // Invalidate descriptor set values and bindings for incompatible sets.
+      uint32_t descriptor_sets_kept_mask =
           (UINT32_C(1) << descriptor_sets_kept) - 1;
+      current_graphics_descriptor_set_values_up_to_date_ &=
+          descriptor_sets_kept_mask;
+      current_graphics_descriptor_sets_bound_up_to_date_ &=
+          descriptor_sets_kept_mask;
+      if (descriptor_sets_kept <=
+          uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesVertex)) {
+        ClearTextureDescriptorSetReuseState(
+            uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesVertex));
+      }
+      if (descriptor_sets_kept <=
+          uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel)) {
+        ClearTextureDescriptorSetReuseState(
+            uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel));
+      }
     } else {
       // No or unknown pipeline layout previously bound - all bindings are in an
       // indeterminate state.
       current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+      ClearTextureDescriptorSetReuseState(
+          uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesVertex));
+      ClearTextureDescriptorSetReuseState(
+          uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel));
     }
     current_guest_graphics_pipeline_layout_ = pipeline_layout;
   }
@@ -2763,12 +2807,26 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         assert_unhandled_case(primitive_processing_result.index_buffer_type);
         return false;
     }
-    deferred_command_buffer_.CmdVkBindIndexBuffer(
-        index_buffer.first, index_buffer.second,
+    VkIndexType index_type =
         primitive_processing_result.host_index_format ==
                 xenos::IndexFormat::kInt16
             ? VK_INDEX_TYPE_UINT16
-            : VK_INDEX_TYPE_UINT32);
+            : VK_INDEX_TYPE_UINT32;
+    if (!cvars::vulkan_guest_index_buffer_bind_reuse ||
+        !current_index_buffer_valid_ ||
+        current_index_buffer_ != index_buffer.first ||
+        current_index_buffer_offset_ != index_buffer.second ||
+        current_index_buffer_type_ != index_type) {
+      deferred_command_buffer_.CmdVkBindIndexBuffer(
+          index_buffer.first, index_buffer.second, index_type);
+      current_index_buffer_valid_ = true;
+      current_index_buffer_ = index_buffer.first;
+      current_index_buffer_offset_ = index_buffer.second;
+      current_index_buffer_type_ = index_type;
+      COUNT_profile_add("gpu/vulkan/index_buffer_binds/written", 1);
+    } else {
+      COUNT_profile_add("gpu/vulkan/index_buffer_binds/reused", 1);
+    }
     deferred_command_buffer_.CmdVkDrawIndexed(
         primitive_processing_result.host_draw_vertex_count, 1, 0, 0, 0);
   }
@@ -2802,18 +2860,22 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
 
         // Copy each memexport range to the readback buffer.
+        std::vector<VkBufferCopy> copy_regions;
+        copy_regions.reserve(memexport_ranges_.size());
         uint32_t readback_buffer_offset = 0;
         for (const draw_util::MemExportRange& memexport_range :
              memexport_ranges_) {
-          VkBufferCopy copy_region = {};
+          VkBufferCopy& copy_region = copy_regions.emplace_back();
           copy_region.srcOffset = memexport_range.base_address_dwords << 2;
           copy_region.dstOffset = readback_buffer_offset;
           copy_region.size = memexport_range.size_bytes;
 
-          deferred_command_buffer_.CmdVkCopyBuffer(
-              shared_memory_buffer, readback_buffer, 1, &copy_region);
-
           readback_buffer_offset += memexport_range.size_bytes;
+        }
+        if (!copy_regions.empty()) {
+          deferred_command_buffer_.CmdVkCopyBuffer(
+              shared_memory_buffer, readback_buffer,
+              uint32_t(copy_regions.size()), copy_regions.data());
         }
 
         // Wait for GPU to finish (SYNCHRONIZATION STALL)
@@ -2907,81 +2969,135 @@ bool VulkanCommandProcessor::IssueCopy() {
     const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
     const VkDevice device = vulkan_device->device();
 
+    const bool use_delayed_sync = readback_mode == ReadbackResolveMode::kFast;
     uint32_t write_index = rb.current_index;
-    uint32_t size = AlignReadbackBufferSize(written_length);
+    const uint32_t size = AlignReadbackBufferSize(written_length);
 
-    // Allocate/resize write buffer if needed
-    if (size > rb.sizes[write_index]) {
-      // Create buffer with TRANSFER_DST usage for copying from GPU.
-      VkBufferCreateInfo buffer_info = {};
-      buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-      buffer_info.size = size;
-      buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-      buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-      VkBuffer new_buffer;
-      if (dfn.vkCreateBuffer(device, &buffer_info, nullptr, &new_buffer) !=
-          VK_SUCCESS) {
+    auto read_completed_buffer = [&](uint32_t read_index) {
+      if (rb.buffers[read_index] == VK_NULL_HANDLE ||
+          written_length > rb.sizes[read_index] ||
+          rb.submissions[read_index] == 0 ||
+          rb.submissions[read_index] > GetCompletedSubmission()) {
+        return false;
+      }
+      if (!rb.owns_buffers[read_index]) {
+        uint32_t batch_slot = rb.batch_slots[read_index];
+        if (batch_slot >= kReadbackResolveSlotCount ||
+            fast_readback_batch_buffers_[batch_slot].generation !=
+                rb.batch_generations[read_index]) {
+          return false;
+        }
+      }
+      void* mapped_data;
+      if (dfn.vkMapMemory(device, rb.memories[read_index],
+                          rb.offsets[read_index], written_length, 0,
+                          &mapped_data) != VK_SUCCESS) {
         XELOGE(
-            "VulkanCommandProcessor: Failed to create readback buffer of {} MB",
-            size >> 20);
-        return true;
+            "VulkanCommandProcessor: Failed to map readback buffer memory for "
+            "resolve");
+        return false;
       }
-
-      // Get memory requirements.
-      VkMemoryRequirements memory_requirements;
-      dfn.vkGetBufferMemoryRequirements(device, new_buffer,
-                                        &memory_requirements);
-
-      // Allocate HOST_VISIBLE | HOST_CACHED | HOST_COHERENT memory for
-      // readback.
-      const uint32_t memory_type_index = ui::vulkan::util::ChooseMemoryType(
-          vulkan_device->memory_types(), memory_requirements.memoryTypeBits,
-          ui::vulkan::util::MemoryPurpose::kReadback);
-
-      if (memory_type_index == UINT32_MAX) {
+      if (mapped_data) {
+        // Memory accessibility already checked at the start of this function.
+        uint8_t* dest_ptr = memory_->TranslatePhysical(written_address);
+        memory::vastcpy(dest_ptr, static_cast<uint8_t*>(mapped_data),
+                        written_length);
+      } else {
         XELOGE(
-            "VulkanCommandProcessor: Failed to find memory type for readback "
-            "buffer");
-        dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+            "VulkanCommandProcessor: Failed to map readback buffer "
+            "(mapped_data is null)");
+      }
+      dfn.vkUnmapMemory(device, rb.memories[read_index]);
+      return mapped_data != nullptr;
+    };
+
+    if (use_delayed_sync) {
+      if (pending_fast_readback_resolve_indices_.find(resolve_key) !=
+          pending_fast_readback_resolve_indices_.end()) {
+        // A later copy from the same shared-memory range is already queued for
+        // this submission. Let that single copy capture the final resolve data.
         return true;
       }
 
-      VkMemoryAllocateInfo memory_info = {};
-      memory_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-      memory_info.allocationSize = memory_requirements.size;
-      memory_info.memoryTypeIndex = memory_type_index;
+      if (readback_resolve_fast_budget_frame_ != frame_current_) {
+        readback_resolve_fast_budget_frame_ = frame_current_;
+        readback_resolve_fast_copies_this_frame_ = 0;
+        readback_resolve_fast_bytes_this_frame_ = 0;
+        readback_resolve_fast_skipped_large_this_frame_ = 0;
+        readback_resolve_fast_skipped_budget_this_frame_ = 0;
+      }
 
-      VkDeviceMemory new_memory;
-      if (dfn.vkAllocateMemory(device, &memory_info, nullptr, &new_memory) !=
-          VK_SUCCESS) {
-        XELOGE(
-            "VulkanCommandProcessor: Failed to allocate readback buffer "
-            "memory");
-        dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+      const uint32_t max_copy_size = cvars::readback_resolve_fast_max_size;
+      const uint32_t max_copies =
+          cvars::readback_resolve_fast_max_copies_per_frame;
+      const uint32_t max_bytes =
+          cvars::readback_resolve_fast_max_bytes_per_frame;
+      const uint64_t next_frame_bytes =
+          uint64_t(readback_resolve_fast_bytes_this_frame_) + written_length;
+      if (max_copy_size && written_length > max_copy_size) {
+        ++readback_resolve_fast_skipped_large_this_frame_;
+        COUNT_profile_set(
+            "gpu/vulkan/readback_resolve_fast_skipped_large",
+            readback_resolve_fast_skipped_large_this_frame_);
+        return true;
+      }
+      if ((max_copies &&
+           readback_resolve_fast_copies_this_frame_ >= max_copies) ||
+          (max_bytes && next_frame_bytes > max_bytes)) {
+        ++readback_resolve_fast_skipped_budget_this_frame_;
+        COUNT_profile_set(
+            "gpu/vulkan/readback_resolve_fast_skipped_budget",
+            readback_resolve_fast_skipped_budget_this_frame_);
         return true;
       }
 
-      // Bind memory to buffer.
-      if (dfn.vkBindBufferMemory(device, new_buffer, new_memory, 0) !=
-          VK_SUCCESS) {
-        XELOGE("VulkanCommandProcessor: Failed to bind readback buffer memory");
-        dfn.vkFreeMemory(device, new_memory, nullptr);
-        dfn.vkDestroyBuffer(device, new_buffer, nullptr);
-        return true;
+      // Read the latest already completed copy. Never fall back to a GPU wait
+      // in fast mode; skipping a read is cheaper than forcing MoltenVK to
+      // drain.
+      uint32_t read_index = UINT32_MAX;
+      uint64_t read_submission = 0;
+      const uint64_t completed_submission = GetCompletedSubmission();
+      for (uint32_t i = 0; i < kReadbackResolveSlotCount; ++i) {
+        if (rb.buffers[i] == VK_NULL_HANDLE || written_length > rb.sizes[i] ||
+            rb.submissions[i] == 0 ||
+            rb.submissions[i] > completed_submission ||
+            rb.submissions[i] <= read_submission) {
+          continue;
+        }
+        read_index = i;
+        read_submission = rb.submissions[i];
+      }
+      if (read_index != UINT32_MAX) {
+        read_completed_buffer(read_index);
       }
 
-      // Clean up old buffer if exists
-      if (rb.buffers[write_index] != VK_NULL_HANDLE) {
-        dfn.vkDestroyBuffer(device, rb.buffers[write_index], nullptr);
+      auto can_write_to_buffer = [&](uint32_t index) {
+        return rb.buffers[index] == VK_NULL_HANDLE ||
+               rb.submissions[index] <= GetCompletedSubmission();
+      };
+      if (!can_write_to_buffer(write_index)) {
+        write_index = UINT32_MAX;
+        for (uint32_t i = 0; i < kReadbackResolveSlotCount; ++i) {
+          uint32_t candidate = (rb.current_index + 1 + i) %
+                               kReadbackResolveSlotCount;
+          if (can_write_to_buffer(candidate)) {
+            write_index = candidate;
+            break;
+          }
+        }
+        if (write_index == UINT32_MAX) {
+          return true;
+        }
       }
-      if (rb.memories[write_index] != VK_NULL_HANDLE) {
-        dfn.vkFreeMemory(device, rb.memories[write_index], nullptr);
-      }
+      rb.current_index = (write_index + 1) % kReadbackResolveSlotCount;
 
-      rb.buffers[write_index] = new_buffer;
-      rb.memories[write_index] = new_memory;
-      rb.sizes[write_index] = size;
+      QueueFastReadbackResolve(resolve_key, rb, write_index, written_address,
+                               written_length);
+      return true;
+    }
+
+    if (!PrepareReadbackResolveWriteBuffer(rb, write_index, size)) {
+      return true;
     }
 
     VkBuffer shared_memory_buffer = shared_memory_->buffer();
@@ -2989,7 +3105,7 @@ bool VulkanCommandProcessor::IssueCopy() {
     // Ensure shared memory is ready for transfer.
     shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
 
-    // Copy GPU buffer → staging buffer.
+    // Copy GPU buffer to the staging buffer.
     VkBufferCopy copy_region = {};
     copy_region.srcOffset = written_address;
     copy_region.dstOffset = 0;
@@ -2997,14 +3113,9 @@ bool VulkanCommandProcessor::IssueCopy() {
 
     deferred_command_buffer_.CmdVkCopyBuffer(
         shared_memory_buffer, rb.buffers[write_index], 1, &copy_region);
+    rb.submissions[write_index] = GetCurrentSubmission();
 
-    bool use_delayed_sync = (readback_mode == ReadbackResolveMode::kFast);
-    uint32_t read_index = write_index;
-
-    if (use_delayed_sync) {
-      // Use previous frame's data (avoid stall)
-      read_index = 1 - write_index;
-    } else {
+    if (!use_delayed_sync) {
       // Wait for GPU to finish (accurate but slow)
       if (!AwaitAllQueueOperationsCompletion()) {
         XELOGE(
@@ -3012,47 +3123,422 @@ bool VulkanCommandProcessor::IssueCopy() {
             "resolve readback");
         return true;
       }
+      read_completed_buffer(write_index);
     }
-
-    // Read from the appropriate buffer
-    // If using delayed sync but previous buffer doesn't exist, use current
-    // buffer with sync as fallback
-    if (use_delayed_sync && (rb.buffers[read_index] == VK_NULL_HANDLE ||
-                             written_length > rb.sizes[read_index])) {
-      read_index = write_index;
-      if (!AwaitAllQueueOperationsCompletion()) {
-        XELOGE(
-            "VulkanCommandProcessor: Failed to complete queue operations for "
-            "resolve readback fallback");
-        return true;
-      }
-    }
-
-    if (rb.buffers[read_index] != VK_NULL_HANDLE &&
-        written_length <= rb.sizes[read_index]) {
-      void* mapped_data;
-      if (dfn.vkMapMemory(device, rb.memories[read_index], 0, written_length, 0,
-                          &mapped_data) == VK_SUCCESS) {
-        if (mapped_data) {
-          // Memory accessibility already checked at the start of this function
-          uint8_t* dest_ptr = memory_->TranslatePhysical(written_address);
-          memory::vastcpy(dest_ptr, static_cast<uint8_t*>(mapped_data),
-                          written_length);
-        } else {
-          XELOGE(
-              "VulkanCommandProcessor: Failed to map readback buffer "
-              "(mapped_data is null)");
-        }
-        dfn.vkUnmapMemory(device, rb.memories[read_index]);
-      } else {
-        XELOGE(
-            "VulkanCommandProcessor: Failed to map readback buffer memory for "
-            "resolve");
-      }
-    }
+    TrimReadbackBufferCache();
   }
 
   return true;
+}
+
+bool VulkanCommandProcessor::PrepareReadbackResolveWriteBuffer(
+    ReadbackBuffer& readback_buffer, uint32_t write_index, uint32_t size) {
+  if (readback_buffer.owns_buffers[write_index] &&
+      readback_buffer.buffers[write_index] != VK_NULL_HANDLE &&
+      size <= readback_buffer.sizes[write_index]) {
+    return true;
+  }
+
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  VkBufferCreateInfo buffer_info = {};
+  buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  buffer_info.size = size;
+  buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+  VkBuffer new_buffer;
+  if (dfn.vkCreateBuffer(device, &buffer_info, nullptr, &new_buffer) !=
+      VK_SUCCESS) {
+    XELOGE("VulkanCommandProcessor: Failed to create readback buffer of {} MB",
+           size >> 20);
+    return false;
+  }
+
+  VkMemoryRequirements memory_requirements;
+  dfn.vkGetBufferMemoryRequirements(device, new_buffer, &memory_requirements);
+
+  const uint32_t memory_type_index = ui::vulkan::util::ChooseMemoryType(
+      vulkan_device->memory_types(), memory_requirements.memoryTypeBits,
+      ui::vulkan::util::MemoryPurpose::kReadback);
+  if (memory_type_index == UINT32_MAX) {
+    XELOGE(
+        "VulkanCommandProcessor: Failed to find memory type for readback "
+        "buffer");
+    dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+    return false;
+  }
+
+  VkMemoryAllocateInfo memory_info = {};
+  memory_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  memory_info.allocationSize = memory_requirements.size;
+  memory_info.memoryTypeIndex = memory_type_index;
+
+  VkDeviceMemory new_memory;
+  if (dfn.vkAllocateMemory(device, &memory_info, nullptr, &new_memory) !=
+      VK_SUCCESS) {
+    XELOGE("VulkanCommandProcessor: Failed to allocate readback buffer memory");
+    dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+    return false;
+  }
+
+  if (dfn.vkBindBufferMemory(device, new_buffer, new_memory, 0) !=
+      VK_SUCCESS) {
+    XELOGE("VulkanCommandProcessor: Failed to bind readback buffer memory");
+    dfn.vkFreeMemory(device, new_memory, nullptr);
+    dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+    return false;
+  }
+
+  if (readback_buffer.owns_buffers[write_index] &&
+      readback_buffer.buffers[write_index] != VK_NULL_HANDLE) {
+    if (readback_buffer.submissions[write_index] > GetCompletedSubmission()) {
+      destroy_buffers_.emplace_back(readback_buffer.submissions[write_index],
+                                    readback_buffer.buffers[write_index]);
+    } else {
+      dfn.vkDestroyBuffer(device, readback_buffer.buffers[write_index],
+                          nullptr);
+    }
+  }
+  if (readback_buffer.owns_buffers[write_index] &&
+      readback_buffer.memories[write_index] != VK_NULL_HANDLE) {
+    if (readback_buffer.submissions[write_index] > GetCompletedSubmission()) {
+      destroy_memory_.emplace_back(readback_buffer.submissions[write_index],
+                                   readback_buffer.memories[write_index]);
+    } else {
+      dfn.vkFreeMemory(device, readback_buffer.memories[write_index], nullptr);
+    }
+  }
+
+  readback_buffer.buffers[write_index] = new_buffer;
+  readback_buffer.memories[write_index] = new_memory;
+  readback_buffer.sizes[write_index] = size;
+  readback_buffer.offsets[write_index] = 0;
+  readback_buffer.submissions[write_index] = 0;
+  readback_buffer.batch_slots[write_index] = 0;
+  readback_buffer.batch_generations[write_index] = 0;
+  readback_buffer.owns_buffers[write_index] = true;
+  return true;
+}
+
+bool VulkanCommandProcessor::PrepareFastReadbackBatchBuffer(
+    FastReadbackBatchBuffer& batch_buffer, uint32_t size) {
+  if (size <= batch_buffer.size && batch_buffer.buffer != VK_NULL_HANDLE) {
+    return true;
+  }
+
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  VkBufferCreateInfo buffer_info = {};
+  buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  buffer_info.size = size;
+  buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+  VkBuffer new_buffer;
+  if (dfn.vkCreateBuffer(device, &buffer_info, nullptr, &new_buffer) !=
+      VK_SUCCESS) {
+    XELOGE(
+        "VulkanCommandProcessor: Failed to create fast readback batch buffer "
+        "of {} MB",
+        size >> 20);
+    return false;
+  }
+
+  VkMemoryRequirements memory_requirements;
+  dfn.vkGetBufferMemoryRequirements(device, new_buffer, &memory_requirements);
+
+  const uint32_t memory_type_index = ui::vulkan::util::ChooseMemoryType(
+      vulkan_device->memory_types(), memory_requirements.memoryTypeBits,
+      ui::vulkan::util::MemoryPurpose::kReadback);
+  if (memory_type_index == UINT32_MAX) {
+    XELOGE(
+        "VulkanCommandProcessor: Failed to find memory type for fast readback "
+        "batch buffer");
+    dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+    return false;
+  }
+
+  VkMemoryAllocateInfo memory_info = {};
+  memory_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+  memory_info.allocationSize = memory_requirements.size;
+  memory_info.memoryTypeIndex = memory_type_index;
+
+  VkDeviceMemory new_memory;
+  if (dfn.vkAllocateMemory(device, &memory_info, nullptr, &new_memory) !=
+      VK_SUCCESS) {
+    XELOGE(
+        "VulkanCommandProcessor: Failed to allocate fast readback batch "
+        "buffer memory");
+    dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+    return false;
+  }
+
+  if (dfn.vkBindBufferMemory(device, new_buffer, new_memory, 0) !=
+      VK_SUCCESS) {
+    XELOGE(
+        "VulkanCommandProcessor: Failed to bind fast readback batch buffer "
+        "memory");
+    dfn.vkFreeMemory(device, new_memory, nullptr);
+    dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+    return false;
+  }
+
+  if (batch_buffer.buffer != VK_NULL_HANDLE) {
+    if (batch_buffer.submission > GetCompletedSubmission()) {
+      destroy_buffers_.emplace_back(batch_buffer.submission,
+                                    batch_buffer.buffer);
+    } else {
+      dfn.vkDestroyBuffer(device, batch_buffer.buffer, nullptr);
+    }
+  }
+  if (batch_buffer.memory != VK_NULL_HANDLE) {
+    if (batch_buffer.submission > GetCompletedSubmission()) {
+      destroy_memory_.emplace_back(batch_buffer.submission,
+                                   batch_buffer.memory);
+    } else {
+      dfn.vkFreeMemory(device, batch_buffer.memory, nullptr);
+    }
+  }
+
+  batch_buffer.buffer = new_buffer;
+  batch_buffer.memory = new_memory;
+  batch_buffer.size = size;
+  batch_buffer.submission = 0;
+  return true;
+}
+
+bool VulkanCommandProcessor::QueueFastReadbackResolve(
+    uint64_t resolve_key, ReadbackBuffer& readback_buffer,
+    uint32_t write_index, uint32_t address, uint32_t length) {
+  (void)readback_buffer;
+  if (write_index >= kReadbackResolveSlotCount || length == 0) {
+    return false;
+  }
+
+  auto existing =
+      pending_fast_readback_resolve_indices_.find(resolve_key);
+  if (existing != pending_fast_readback_resolve_indices_.end()) {
+    pending_fast_readback_resolves_[existing->second] =
+        PendingFastReadbackResolve{resolve_key, address, length, write_index};
+    return true;
+  }
+
+  pending_fast_readback_resolve_indices_.emplace(
+      resolve_key, pending_fast_readback_resolves_.size());
+  pending_fast_readback_resolves_.push_back(
+      PendingFastReadbackResolve{resolve_key, address, length, write_index});
+
+  ++readback_resolve_fast_copies_this_frame_;
+  readback_resolve_fast_bytes_this_frame_ += length;
+  COUNT_profile_set("gpu/vulkan/readback_resolve_fast_copies",
+                    readback_resolve_fast_copies_this_frame_);
+  COUNT_profile_set("gpu/vulkan/readback_resolve_fast_bytes",
+                    readback_resolve_fast_bytes_this_frame_);
+  return true;
+}
+
+void VulkanCommandProcessor::SubmitQueuedFastReadbackResolves() {
+  if (pending_fast_readback_resolves_.empty()) {
+    return;
+  }
+
+  const uint64_t completed_submission = GetCompletedSubmission();
+  uint32_t batch_slot = UINT32_MAX;
+  for (uint32_t i = 0; i < kReadbackResolveSlotCount; ++i) {
+    uint32_t candidate =
+        (fast_readback_batch_next_slot_ + i) % kReadbackResolveSlotCount;
+    if (fast_readback_batch_buffers_[candidate].submission <=
+        completed_submission) {
+      batch_slot = candidate;
+      break;
+    }
+  }
+  if (batch_slot == UINT32_MAX) {
+    pending_fast_readback_resolves_.clear();
+    pending_fast_readback_resolve_indices_.clear();
+    return;
+  }
+  fast_readback_batch_next_slot_ =
+      (batch_slot + 1) % kReadbackResolveSlotCount;
+
+  uint32_t batch_size = 0;
+  for (const PendingFastReadbackResolve& pending :
+       pending_fast_readback_resolves_) {
+    if (pending.length == 0) {
+      continue;
+    }
+    batch_size += xe::align(pending.length,
+                            kFastReadbackBatchOffsetAlignment);
+  }
+  if (!batch_size) {
+    pending_fast_readback_resolves_.clear();
+    pending_fast_readback_resolve_indices_.clear();
+    return;
+  }
+
+  FastReadbackBatchBuffer& batch_buffer =
+      fast_readback_batch_buffers_[batch_slot];
+  if (!PrepareFastReadbackBatchBuffer(batch_buffer, batch_size)) {
+    pending_fast_readback_resolves_.clear();
+    pending_fast_readback_resolve_indices_.clear();
+    return;
+  }
+  ++batch_buffer.generation;
+
+  shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+  VkBuffer shared_memory_buffer = shared_memory_->buffer();
+  std::vector<VkBufferCopy> copy_regions;
+  copy_regions.reserve(pending_fast_readback_resolves_.size());
+  uint32_t batch_offset = 0;
+  for (const PendingFastReadbackResolve& pending :
+       pending_fast_readback_resolves_) {
+    auto it = readback_buffers_.find(pending.key);
+    if (it == readback_buffers_.end()) {
+      continue;
+    }
+    ReadbackBuffer& readback_buffer = it->second;
+    if (pending.write_index >= kReadbackResolveSlotCount ||
+        pending.length == 0 ||
+        batch_offset + pending.length > batch_buffer.size) {
+      continue;
+    }
+
+    VkBufferCopy& copy_region = copy_regions.emplace_back();
+    copy_region.srcOffset = pending.address;
+    copy_region.dstOffset = batch_offset;
+    copy_region.size = pending.length;
+
+    readback_buffer.buffers[pending.write_index] = batch_buffer.buffer;
+    readback_buffer.memories[pending.write_index] = batch_buffer.memory;
+    readback_buffer.sizes[pending.write_index] = pending.length;
+    readback_buffer.offsets[pending.write_index] = batch_offset;
+    readback_buffer.submissions[pending.write_index] = GetCurrentSubmission();
+    readback_buffer.batch_slots[pending.write_index] = batch_slot;
+    readback_buffer.batch_generations[pending.write_index] =
+        batch_buffer.generation;
+    readback_buffer.owns_buffers[pending.write_index] = false;
+    readback_buffer.last_used_frame = frame_current_;
+
+    batch_offset += xe::align(pending.length,
+                              kFastReadbackBatchOffsetAlignment);
+  }
+
+  if (!copy_regions.empty()) {
+    deferred_command_buffer_.CmdVkCopyBuffer(
+        shared_memory_buffer, batch_buffer.buffer,
+        uint32_t(copy_regions.size()), copy_regions.data());
+    batch_buffer.submission = GetCurrentSubmission();
+  }
+
+  pending_fast_readback_resolves_.clear();
+  pending_fast_readback_resolve_indices_.clear();
+  TrimReadbackBufferCache();
+}
+
+void VulkanCommandProcessor::DestroyReadbackBuffer(
+    ReadbackBuffer& readback_buffer) {
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  for (uint32_t i = 0; i < xe::countof(readback_buffer.buffers); ++i) {
+    if (readback_buffer.owns_buffers[i]) {
+      ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                             readback_buffer.buffers[i]);
+      ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+                                             readback_buffer.memories[i]);
+    } else {
+      readback_buffer.buffers[i] = VK_NULL_HANDLE;
+      readback_buffer.memories[i] = VK_NULL_HANDLE;
+    }
+    readback_buffer.sizes[i] = 0;
+    readback_buffer.offsets[i] = 0;
+    readback_buffer.submissions[i] = 0;
+    readback_buffer.batch_slots[i] = 0;
+    readback_buffer.batch_generations[i] = 0;
+    readback_buffer.owns_buffers[i] = false;
+  }
+  readback_buffer.current_index = 0;
+  readback_buffer.last_used_frame = 0;
+}
+
+void VulkanCommandProcessor::DestroyFastReadbackBatchBuffer(
+    FastReadbackBatchBuffer& batch_buffer) {
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                         batch_buffer.buffer);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+                                         batch_buffer.memory);
+  batch_buffer.size = 0;
+  batch_buffer.submission = 0;
+  batch_buffer.generation = 0;
+}
+
+uint64_t VulkanCommandProcessor::GetReadbackBuffersTotalSize() const {
+  uint64_t total_size = 0;
+  for (const auto& pair : readback_buffers_) {
+    total_size += pair.second.allocated_size();
+  }
+  return total_size;
+}
+
+uint64_t VulkanCommandProcessor::GetFastReadbackBatchBuffersTotalSize() const {
+  uint64_t total_size = 0;
+  for (const FastReadbackBatchBuffer& batch_buffer :
+       fast_readback_batch_buffers_) {
+    total_size += batch_buffer.size;
+  }
+  return total_size;
+}
+
+void VulkanCommandProcessor::TrimReadbackBufferCache(
+    uint64_t extra_size_needed) {
+  uint64_t cache_size = GetReadbackBuffersTotalSize() +
+                        GetFastReadbackBatchBuffersTotalSize() +
+                        extra_size_needed;
+  if (readback_buffers_.size() <= kMaxReadbackBuffers &&
+      cache_size <= kReadbackBufferCacheSoftLimit) {
+    return;
+  }
+
+  const uint64_t completed_submission = GetCompletedSubmission();
+  while (readback_buffers_.size() > kMaxReadbackBuffers ||
+         cache_size > kReadbackBufferCacheSoftLimit) {
+    auto oldest = readback_buffers_.end();
+    for (auto it = readback_buffers_.begin(); it != readback_buffers_.end();
+         ++it) {
+      const ReadbackBuffer& readback_buffer = it->second;
+      bool in_flight = false;
+      for (uint32_t i = 0; i < kReadbackResolveSlotCount; ++i) {
+        if (readback_buffer.submissions[i] > completed_submission) {
+          in_flight = true;
+          break;
+        }
+      }
+      if (in_flight) {
+        continue;
+      }
+      if (oldest == readback_buffers_.end() ||
+          readback_buffer.last_used_frame < oldest->second.last_used_frame) {
+        oldest = it;
+      }
+    }
+    if (oldest == readback_buffers_.end()) {
+      break;
+    }
+    const uint64_t evicted_size = oldest->second.allocated_size();
+    DestroyReadbackBuffer(oldest->second);
+    readback_buffers_.erase(oldest);
+    cache_size = cache_size > evicted_size ? cache_size - evicted_size : 0;
+  }
 }
 
 VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
@@ -3328,7 +3814,12 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     current_external_graphics_pipeline_ = VK_NULL_HANDLE;
     current_external_compute_pipeline_ = VK_NULL_HANDLE;
     current_guest_graphics_pipeline_layout_ = nullptr;
+    current_index_buffer_valid_ = false;
     current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+    ClearTextureDescriptorSetReuseState(
+        uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesVertex));
+    ClearTextureDescriptorSetReuseState(
+        uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel));
 
     primitive_processor_->BeginSubmission();
 
@@ -3340,38 +3831,11 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 
     // Swap all readback buffers for delayed sync (one frame behind)
     for (auto& pair : readback_buffers_) {
-      pair.second.current_index = 1 - pair.second.current_index;
+      pair.second.current_index =
+          (pair.second.current_index + 1) % kReadbackResolveSlotCount;
     }
 
-    // Evict old readback buffers only when map gets too large to prevent
-    // unbounded memory growth. Don't do this every frame as it's expensive.
-    if (readback_buffers_.size() > kMaxReadbackBuffers) {
-      const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
-      const ui::vulkan::VulkanDevice::Functions& dfn =
-          vulkan_device->functions();
-      const VkDevice device = vulkan_device->device();
-
-      for (auto it = readback_buffers_.begin();
-           it != readback_buffers_.end();) {
-        // Evict if not used recently
-        if (frame_current_ > kReadbackBufferEvictionAgeFrames &&
-            it->second.last_used_frame <
-                frame_current_ - kReadbackBufferEvictionAgeFrames) {
-          // Release both buffers and memories
-          ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
-                                                 it->second.buffers[0]);
-          ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
-                                                 it->second.memories[0]);
-          ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
-                                                 it->second.buffers[1]);
-          ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
-                                                 it->second.memories[1]);
-          it = readback_buffers_.erase(it);
-        } else {
-          ++it;
-        }
-      }
-    }
+    TrimReadbackBufferCache();
 
     // Reset bindings that depend on transient data.
     std::memset(current_float_constant_map_vertex_, 0,
@@ -3387,6 +3851,10 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     current_graphics_descriptor_set_values_up_to_date_ =
         UINT32_C(1)
         << SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram;
+    ClearTextureDescriptorSetReuseState(
+        uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesVertex));
+    ClearTextureDescriptorSetReuseState(
+        uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel));
 
     ReclaimTransientResources();
 
@@ -3467,6 +3935,10 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     shared_memory_->EndSubmission();
 
     uniform_buffer_pool_->FlushWrites();
+
+    if (is_swap || !cvars::readback_resolve_fast_submit_on_swap) {
+      SubmitQueuedFastReadbackResolves();
+    }
 
     // Submit sparse binds earlier, before executing the deferred command
     // buffer, to reduce latency.
@@ -4489,6 +4961,35 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   }
 }
 
+void VulkanCommandProcessor::ClearTextureDescriptorSetReuseState(
+    uint32_t descriptor_set_index) {
+  uint32_t reuse_state_index =
+      descriptor_set_index -
+      uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesVertex);
+  assert_true(reuse_state_index < texture_descriptor_set_reuse_states_.size());
+  if (reuse_state_index >= texture_descriptor_set_reuse_states_.size()) {
+    return;
+  }
+  TextureDescriptorSetReuseState& reuse_state =
+      texture_descriptor_set_reuse_states_[reuse_state_index];
+  reuse_state.valid = false;
+  reuse_state.descriptor_set_layout = VK_NULL_HANDLE;
+  reuse_state.texture_count = 0;
+  reuse_state.sampler_count = 0;
+  reuse_state.texture_image_views.clear();
+  reuse_state.samplers.clear();
+  reuse_state.pending_texture_image_views.clear();
+  reuse_state.pending_samplers.clear();
+}
+
+void VulkanCommandProcessor::InvalidateTextureDescriptorSetForLayout(
+    uint32_t descriptor_set_index) {
+  uint32_t descriptor_set_bit = UINT32_C(1) << descriptor_set_index;
+  current_graphics_descriptor_set_values_up_to_date_ &= ~descriptor_set_bit;
+  current_graphics_descriptor_sets_bound_up_to_date_ &= ~descriptor_set_bit;
+  ClearTextureDescriptorSetReuseState(descriptor_set_index);
+}
+
 bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
                                             const VulkanShader* pixel_shader) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -4774,10 +5275,87 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
     sampler_count_pixel = 0;
     texture_count_pixel = 0;
   }
-  // TODO(Triang3l): Reuse texture and sampler bindings if not changed.
-  current_graphics_descriptor_set_values_up_to_date_ &=
-      ~((UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesVertex) |
-        (UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetTexturesPixel));
+  const bool reuse_texture_descriptor_sets =
+      cvars::vulkan_guest_texture_descriptor_set_reuse;
+  auto prepare_texture_descriptor_set =
+      [&](uint32_t descriptor_set_index,
+          TextureDescriptorSetReuseState& reuse_state,
+          const std::vector<VulkanShader::TextureBinding>* textures,
+          uint32_t texture_count,
+          const std::vector<
+              std::pair<VulkanTextureCache::SamplerParameters, VkSampler>>&
+              samplers,
+          uint32_t sampler_count,
+          VkDescriptorSetLayout descriptor_set_layout) {
+        uint32_t descriptor_set_bit = UINT32_C(1) << descriptor_set_index;
+        if (!texture_count && !sampler_count) {
+          current_graphics_descriptor_set_values_up_to_date_ &=
+              ~descriptor_set_bit;
+          current_graphics_descriptor_sets_bound_up_to_date_ &=
+              ~descriptor_set_bit;
+          ClearTextureDescriptorSetReuseState(descriptor_set_index);
+          return;
+        }
+        if (!reuse_texture_descriptor_sets) {
+          InvalidateTextureDescriptorSetForLayout(descriptor_set_index);
+          return;
+        }
+
+        reuse_state.pending_texture_image_views.clear();
+        reuse_state.pending_texture_image_views.reserve(texture_count);
+        if (texture_count) {
+          assert_not_null(textures);
+          for (const VulkanShader::TextureBinding& texture_binding :
+               *textures) {
+            reuse_state.pending_texture_image_views.emplace_back(
+                texture_cache_->GetActiveBindingOrNullImageView(
+                    texture_binding.fetch_constant, texture_binding.dimension,
+                    bool(texture_binding.is_signed)));
+          }
+        }
+        reuse_state.pending_samplers.clear();
+        reuse_state.pending_samplers.reserve(sampler_count);
+        for (const std::pair<VulkanTextureCache::SamplerParameters, VkSampler>&
+                 sampler_pair : samplers) {
+          reuse_state.pending_samplers.emplace_back(sampler_pair.second);
+        }
+
+        bool descriptor_set_unchanged =
+            reuse_state.valid &&
+            reuse_state.descriptor_set_layout == descriptor_set_layout &&
+            reuse_state.texture_count == texture_count &&
+            reuse_state.sampler_count == sampler_count &&
+            reuse_state.texture_image_views ==
+                reuse_state.pending_texture_image_views &&
+            reuse_state.samplers == reuse_state.pending_samplers;
+        if (descriptor_set_unchanged) {
+          current_graphics_descriptor_set_values_up_to_date_ |=
+              descriptor_set_bit;
+          COUNT_profile_add("gpu/vulkan/texture_descriptors/reused", 1);
+        } else {
+          current_graphics_descriptor_set_values_up_to_date_ &=
+              ~descriptor_set_bit;
+          current_graphics_descriptor_sets_bound_up_to_date_ &=
+              ~descriptor_set_bit;
+          COUNT_profile_add("gpu/vulkan/texture_descriptors/changed", 1);
+        }
+      };
+  TextureDescriptorSetReuseState& vertex_texture_reuse_state =
+      texture_descriptor_set_reuse_states_[0];
+  TextureDescriptorSetReuseState& pixel_texture_reuse_state =
+      texture_descriptor_set_reuse_states_[1];
+  prepare_texture_descriptor_set(
+      uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesVertex),
+      vertex_texture_reuse_state, &textures_vertex, texture_count_vertex,
+      current_samplers_vertex_, sampler_count_vertex,
+      current_guest_graphics_pipeline_layout_
+          ->descriptor_set_layout_textures_vertex_ref());
+  prepare_texture_descriptor_set(
+      uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel),
+      pixel_texture_reuse_state, textures_pixel, texture_count_pixel,
+      current_samplers_pixel_, sampler_count_pixel,
+      current_guest_graphics_pipeline_layout_
+          ->descriptor_set_layout_textures_pixel_ref());
 
   // Make sure new descriptor sets are bound to the command buffer.
 
@@ -4801,48 +5379,86 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       (write_pixel_textures ? texture_count_pixel + sampler_count_pixel : 0));
   size_t vertex_texture_image_info_offset = descriptor_write_image_info_.size();
   if (write_vertex_textures && texture_count_vertex) {
-    for (const VulkanShader::TextureBinding& texture_binding :
-         textures_vertex) {
-      VkDescriptorImageInfo& descriptor_image_info =
-          descriptor_write_image_info_.emplace_back();
-      descriptor_image_info.imageView =
-          texture_cache_->GetActiveBindingOrNullImageView(
-              texture_binding.fetch_constant, texture_binding.dimension,
-              bool(texture_binding.is_signed));
-      descriptor_image_info.imageLayout =
-          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (reuse_texture_descriptor_sets) {
+      for (VkImageView image_view :
+           vertex_texture_reuse_state.pending_texture_image_views) {
+        VkDescriptorImageInfo& descriptor_image_info =
+            descriptor_write_image_info_.emplace_back();
+        descriptor_image_info.imageView = image_view;
+        descriptor_image_info.imageLayout =
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      }
+    } else {
+      for (const VulkanShader::TextureBinding& texture_binding :
+           textures_vertex) {
+        VkDescriptorImageInfo& descriptor_image_info =
+            descriptor_write_image_info_.emplace_back();
+        descriptor_image_info.imageView =
+            texture_cache_->GetActiveBindingOrNullImageView(
+                texture_binding.fetch_constant, texture_binding.dimension,
+                bool(texture_binding.is_signed));
+        descriptor_image_info.imageLayout =
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      }
     }
   }
   size_t vertex_sampler_image_info_offset = descriptor_write_image_info_.size();
   if (write_vertex_textures && sampler_count_vertex) {
-    for (const std::pair<VulkanTextureCache::SamplerParameters, VkSampler>&
-             sampler_pair : current_samplers_vertex_) {
-      VkDescriptorImageInfo& descriptor_image_info =
-          descriptor_write_image_info_.emplace_back();
-      descriptor_image_info.sampler = sampler_pair.second;
+    if (reuse_texture_descriptor_sets) {
+      for (VkSampler sampler : vertex_texture_reuse_state.pending_samplers) {
+        VkDescriptorImageInfo& descriptor_image_info =
+            descriptor_write_image_info_.emplace_back();
+        descriptor_image_info.sampler = sampler;
+      }
+    } else {
+      for (const std::pair<VulkanTextureCache::SamplerParameters, VkSampler>&
+               sampler_pair : current_samplers_vertex_) {
+        VkDescriptorImageInfo& descriptor_image_info =
+            descriptor_write_image_info_.emplace_back();
+        descriptor_image_info.sampler = sampler_pair.second;
+      }
     }
   }
   size_t pixel_texture_image_info_offset = descriptor_write_image_info_.size();
   if (write_pixel_textures && texture_count_pixel) {
-    for (const VulkanShader::TextureBinding& texture_binding :
-         *textures_pixel) {
-      VkDescriptorImageInfo& descriptor_image_info =
-          descriptor_write_image_info_.emplace_back();
-      descriptor_image_info.imageView =
-          texture_cache_->GetActiveBindingOrNullImageView(
-              texture_binding.fetch_constant, texture_binding.dimension,
-              bool(texture_binding.is_signed));
-      descriptor_image_info.imageLayout =
-          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (reuse_texture_descriptor_sets) {
+      for (VkImageView image_view :
+           pixel_texture_reuse_state.pending_texture_image_views) {
+        VkDescriptorImageInfo& descriptor_image_info =
+            descriptor_write_image_info_.emplace_back();
+        descriptor_image_info.imageView = image_view;
+        descriptor_image_info.imageLayout =
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      }
+    } else {
+      for (const VulkanShader::TextureBinding& texture_binding :
+           *textures_pixel) {
+        VkDescriptorImageInfo& descriptor_image_info =
+            descriptor_write_image_info_.emplace_back();
+        descriptor_image_info.imageView =
+            texture_cache_->GetActiveBindingOrNullImageView(
+                texture_binding.fetch_constant, texture_binding.dimension,
+                bool(texture_binding.is_signed));
+        descriptor_image_info.imageLayout =
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      }
     }
   }
   size_t pixel_sampler_image_info_offset = descriptor_write_image_info_.size();
   if (write_pixel_textures && sampler_count_pixel) {
-    for (const std::pair<VulkanTextureCache::SamplerParameters, VkSampler>&
-             sampler_pair : current_samplers_pixel_) {
-      VkDescriptorImageInfo& descriptor_image_info =
-          descriptor_write_image_info_.emplace_back();
-      descriptor_image_info.sampler = sampler_pair.second;
+    if (reuse_texture_descriptor_sets) {
+      for (VkSampler sampler : pixel_texture_reuse_state.pending_samplers) {
+        VkDescriptorImageInfo& descriptor_image_info =
+            descriptor_write_image_info_.emplace_back();
+        descriptor_image_info.sampler = sampler;
+      }
+    } else {
+      for (const std::pair<VulkanTextureCache::SamplerParameters, VkSampler>&
+               sampler_pair : current_samplers_pixel_) {
+        VkDescriptorImageInfo& descriptor_image_info =
+            descriptor_write_image_info_.emplace_back();
+        descriptor_image_info.sampler = sampler_pair.second;
+      }
     }
   }
 
@@ -4950,6 +5566,38 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
     dfn.vkUpdateDescriptorSets(device, write_descriptor_set_count,
                                write_descriptor_sets.data(), 0, nullptr);
   }
+  auto commit_texture_descriptor_set =
+      [&](uint32_t descriptor_set_index,
+          TextureDescriptorSetReuseState& reuse_state,
+          VkDescriptorSetLayout descriptor_set_layout) {
+        uint32_t descriptor_set_bit = UINT32_C(1) << descriptor_set_index;
+        if (!(write_descriptor_set_bits & descriptor_set_bit)) {
+          return;
+        }
+        COUNT_profile_add("gpu/vulkan/texture_descriptors/written", 1);
+        if (!reuse_texture_descriptor_sets) {
+          return;
+        }
+        reuse_state.valid = true;
+        reuse_state.descriptor_set_layout = descriptor_set_layout;
+        reuse_state.texture_count =
+            uint32_t(reuse_state.pending_texture_image_views.size());
+        reuse_state.sampler_count =
+            uint32_t(reuse_state.pending_samplers.size());
+        reuse_state.texture_image_views =
+            reuse_state.pending_texture_image_views;
+        reuse_state.samplers = reuse_state.pending_samplers;
+      };
+  commit_texture_descriptor_set(
+      uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesVertex),
+      vertex_texture_reuse_state,
+      current_guest_graphics_pipeline_layout_
+          ->descriptor_set_layout_textures_vertex_ref());
+  commit_texture_descriptor_set(
+      uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel),
+      pixel_texture_reuse_state,
+      current_guest_graphics_pipeline_layout_
+          ->descriptor_set_layout_textures_pixel_ref());
   // Only make valid if all descriptor sets have been allocated and written
   // successfully.
   current_graphics_descriptor_set_values_up_to_date_ |=

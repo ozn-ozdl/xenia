@@ -15,6 +15,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/profiling.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
@@ -26,6 +27,11 @@ DEFINE_bool(vulkan_sparse_shared_memory, true,
             "increases video memory usage - a 512 MB buffer is created - but "
             "allows graphics debuggers that don't support sparse binding to "
             "work.",
+            "Vulkan");
+
+DEFINE_bool(vulkan_shared_memory_defer_transfer_barriers, true,
+            "Defer barriers between consecutive shared-memory upload transfer "
+            "writes, and merge them into the next transfer-to-read barrier.",
             "Vulkan");
 
 namespace xe {
@@ -231,6 +237,23 @@ void VulkanSharedMemory::Use(Usage usage,
   written_range.second =
       std::min(written_range.second, kBufferSize - written_range.first);
   assert_true(usage != Usage::kRead || !written_range.second);
+
+  if (cvars::vulkan_shared_memory_defer_transfer_barriers &&
+      usage == Usage::kTransferDestination &&
+      last_usage_ == Usage::kTransferDestination &&
+      last_written_range_.second && written_range.second) {
+    uint32_t merged_start =
+        std::min(last_written_range_.first, written_range.first);
+    uint32_t merged_end =
+        std::max(last_written_range_.first + last_written_range_.second,
+                 written_range.first + written_range.second);
+    last_written_range_ = std::make_pair(merged_start,
+                                         merged_end - merged_start);
+    COUNT_profile_add(
+        "gpu/vulkan/shared_memory/transfer_write_barriers_deferred", 1);
+    return;
+  }
+
   if (last_usage_ != usage || last_written_range_.second) {
     VkPipelineStageFlags src_stage_mask, dst_stage_mask;
     VkAccessFlags src_access_mask, dst_access_mask;
@@ -246,8 +269,17 @@ void VulkanSharedMemory::Use(Usage usage,
     } else {
       // Changing the stage and access mask - all preceding writes must be
       // available not only to the source stage, but to the destination as well.
-      offset = 0;
-      size = VK_WHOLE_SIZE;
+      if (cvars::vulkan_shared_memory_defer_transfer_barriers &&
+          last_usage_ == Usage::kTransferDestination &&
+          last_written_range_.second) {
+        offset = VkDeviceSize(last_written_range_.first);
+        size = VkDeviceSize(last_written_range_.second);
+        COUNT_profile_add(
+            "gpu/vulkan/shared_memory/transfer_read_barriers_narrowed", 1);
+      } else {
+        offset = 0;
+        size = VK_WHOLE_SIZE;
+      }
       last_usage_ = usage;
     }
     command_processor_.PushBufferMemoryBarrier(
@@ -402,11 +434,16 @@ bool VulkanSharedMemory::UploadRanges(
   bool successful = true;
   upload_regions_.clear();
   VkBuffer upload_buffer_previous = VK_NULL_HANDLE;
+  uint64_t upload_page_count = 0;
+  uint32_t upload_chunk_count = 0;
+  uint32_t copy_region_count = 0;
+  uint32_t copy_command_count = 0;
 
   // for (auto upload_range : upload_page_ranges) {
   for (unsigned int i = 0; i < num_upload_ranges; ++i) {
     uint32_t upload_range_start = upload_page_ranges[i].first;
     uint32_t upload_range_length = upload_page_ranges[i].second;
+    upload_page_count += upload_range_length;
     trace_writer_.WriteMemoryRead(upload_range_start << page_size_log2(),
                                   upload_range_length << page_size_log2());
 
@@ -445,6 +482,7 @@ bool VulkanSharedMemory::UploadRanges(
         successful = false;
         break;
       }
+      ++upload_chunk_count;
       MakeRangeValid(upload_range_start << page_size_log2(),
                      uint32_t(upload_buffer_size), false);
 
@@ -465,10 +503,12 @@ bool VulkanSharedMemory::UploadRanges(
         command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
                                        uint32_t(upload_regions_.size()),
                                        upload_regions_.data());
+        ++copy_command_count;
         upload_regions_.clear();
       }
       upload_buffer_previous = upload_buffer;
       VkBufferCopy& upload_region = upload_regions_.emplace_back();
+      ++copy_region_count;
       upload_region.srcOffset = upload_buffer_offset;
       upload_region.dstOffset =
           VkDeviceSize(upload_range_start << page_size_log2());
@@ -487,8 +527,20 @@ bool VulkanSharedMemory::UploadRanges(
     command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
                                    uint32_t(upload_regions_.size()),
                                    upload_regions_.data());
+    ++copy_command_count;
     upload_regions_.clear();
   }
+  COUNT_profile_add("gpu/vulkan/shared_memory/upload_calls", 1);
+  COUNT_profile_add("gpu/vulkan/shared_memory/upload_ranges",
+                    num_upload_ranges);
+  COUNT_profile_add("gpu/vulkan/shared_memory/uploaded_kb",
+                    (upload_page_count << page_size_log2()) >> 10);
+  COUNT_profile_add("gpu/vulkan/shared_memory/upload_chunks",
+                    upload_chunk_count);
+  COUNT_profile_add("gpu/vulkan/shared_memory/copy_regions",
+                    copy_region_count);
+  COUNT_profile_add("gpu/vulkan/shared_memory/copy_commands",
+                    copy_command_count);
   return successful;
 }
 

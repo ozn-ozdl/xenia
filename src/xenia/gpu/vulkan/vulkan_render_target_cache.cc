@@ -18,6 +18,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/profiling.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/registers.h"
@@ -30,11 +31,7 @@
 #include "xenia/gpu/xenos.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 
-#if XE_PLATFORM_MAC
-constexpr const char* kDefaultVulkanRenderTargetPath = "fsi";
-#else
 constexpr const char* kDefaultVulkanRenderTargetPath = "";
-#endif
 
 DEFINE_string(
     render_target_path_vulkan, kDefaultVulkanRenderTargetPath,
@@ -1053,6 +1050,18 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
     return true;
   }
+  COUNT_profile_add("gpu/vulkan/resolve/calls", 1);
+  if (resolve_info.copy_dest_extent_length) {
+    COUNT_profile_add("gpu/vulkan/resolve/copy_calls", 1);
+    COUNT_profile_add("gpu/vulkan/resolve/copy_kb",
+                      (resolve_info.copy_dest_extent_length + 1023) >> 10);
+  }
+  if (resolve_info.IsClearingDepth()) {
+    COUNT_profile_add("gpu/vulkan/resolve/clear_depth_calls", 1);
+  }
+  if (resolve_info.IsClearingColor()) {
+    COUNT_profile_add("gpu/vulkan/resolve/clear_color_calls", 1);
+  }
 
   const ui::vulkan::VulkanDevice* const vulkan_device =
       command_processor_.GetVulkanDevice();
@@ -1075,6 +1084,7 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
       uint32_t dump_pitch;
       resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used,
                                         dump_rows, dump_pitch);
+      COUNT_profile_add("gpu/vulkan/resolve/fbo_edram_dumps", 1);
       DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch);
     }
 
@@ -1266,6 +1276,9 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                 sizeof(copy_shader_constants), &copy_shader_constants);
           }
           command_processor_.SubmitBarriers(true);
+          COUNT_profile_add("gpu/vulkan/resolve/copy_dispatches", 1);
+          COUNT_profile_add("gpu/vulkan/resolve/copy_dispatch_groups",
+                            copy_group_count_x * copy_group_count_y);
           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y,
                                        1);
 
@@ -1320,6 +1333,7 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                 resolve_info, clear_rectangle, clear_render_targets[0],
                 clear_transfers_[0], clear_render_targets[1],
                 clear_transfers_[1])) {
+          COUNT_profile_add("gpu/vulkan/resolve/fbo_clear_batches", 1);
           uint64_t clear_values[2];
           clear_values[0] = resolve_info.rb_depth_clear;
           clear_values[1] = resolve_info.rb_color_clear |
@@ -1353,6 +1367,7 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
               resolve_fsi_clear_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
               0, sizeof(depth_clear_constants), &depth_clear_constants);
           command_processor_.SubmitBarriers(true);
+          COUNT_profile_add("gpu/vulkan/resolve/fsi_clear_dispatches", 1);
           command_buffer.CmdVkDispatch(clear_group_count.first,
                                        clear_group_count.second, 1);
         }
@@ -1377,6 +1392,7 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                 0, sizeof(color_clear_constants), &color_clear_constants);
           }
           command_processor_.SubmitBarriers(true);
+          COUNT_profile_add("gpu/vulkan/resolve/fsi_clear_dispatches", 1);
           command_buffer.CmdVkDispatch(clear_group_count.first,
                                        clear_group_count.second, 1);
         }
@@ -4608,6 +4624,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
   // Do host depth storing for the depth destination (assuming there can be only
   // one depth destination) where depth destination == host depth source.
   bool host_depth_store_set_up = false;
+  bool host_depth_store_barriers_submitted = false;
   for (uint32_t i = 0; i < render_target_count; ++i) {
     RenderTarget* dest_rt = render_targets[i];
     if (!dest_rt) {
@@ -4676,6 +4693,10 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           dest_rt_key.msaa_samples, false, transfer_rectangles,
           resolve_clear_rectangle);
       assert_not_zero(transfer_rectangle_count);
+      if (!host_depth_store_barriers_submitted) {
+        command_processor_.SubmitBarriers(true);
+        host_depth_store_barriers_submitted = true;
+      }
       HostDepthStoreRectangleConstant host_depth_store_rectangle_constant;
       for (uint32_t j = 0; j < transfer_rectangle_count; ++j) {
         uint32_t group_count_x, group_count_y;
@@ -4687,7 +4708,6 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
             uint32_t(offsetof(HostDepthStoreConstants, rectangle)),
             sizeof(host_depth_store_rectangle_constant),
             &host_depth_store_rectangle_constant);
-        command_processor_.SubmitBarriers(true);
         command_buffer.CmdVkDispatch(group_count_x, group_count_y, 1);
         MarkEdramBufferModified();
       }
@@ -6092,6 +6112,7 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
   // Dump the render targets.
   DeferredCommandBuffer& command_buffer =
       command_processor_.deferred_command_buffer();
+  command_processor_.SubmitBarriers(true);
   bool edram_buffer_bound = false;
   VkDescriptorSet last_source_descriptor_set = VK_NULL_HANDLE;
   DumpPitches last_pitches;
@@ -6167,7 +6188,6 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
             sizeof(uint32_t) * kDumpPushConstantOffsets, sizeof(last_offsets),
             &last_offsets);
       }
-      command_processor_.SubmitBarriers(true);
       command_buffer.CmdVkDispatch(
           (draw_resolution_scale_x() *
                (xenos::kEdramTileWidthSamples >> uint32_t(rt_key.Is64bpp())) *
