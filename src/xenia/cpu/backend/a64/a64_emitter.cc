@@ -28,6 +28,8 @@
 
 DECLARE_int64(a64_max_stackpoints);
 DECLARE_bool(a64_enable_host_guest_stack_synchronization);
+DECLARE_bool(a64_extern_call_lightweight_thunk);
+DECLARE_bool(a64_extern_call_literal_constants);
 
 namespace {
 void TraceFunctionEntry(void* raw_context, uint64_t function_address) {
@@ -98,6 +100,7 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
   stack_size_ = StackLayout::GUEST_STACK_SIZE;
   source_map_arena_.Reset();
   tail_code_.clear();
+  tail_constant_labels_.clear();
   fpcr_mode_ = FPCRMode::Unknown;
 
   // Try to emit.
@@ -123,6 +126,7 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
     }
     reset();
     tail_code_.clear();
+    tail_constant_labels_.clear();
     for (auto* cached_label : label_cache_) {
       delete cached_label;
     }
@@ -285,8 +289,9 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
   // TAIL CODE
   // ========================================================================
   for (auto& tail_item : tail_code_) {
-    // ARM64 instructions are always 4-byte aligned, so alignment is mostly
-    // a no-op unless we want cache-line alignment for hot paths.
+    if (tail_item.alignment > 4) {
+      align(tail_item.alignment);
+    }
     L(tail_item.label);
     tail_item.func(*this, tail_item.label);
   }
@@ -328,6 +333,7 @@ void* A64Emitter::Emplace(const EmitFunctionInfo& func_info,
   // the codegen state for the next function.
   reset();
   tail_code_.clear();
+  tail_constant_labels_.clear();
 
   // Clean up cached labels.
   for (auto* cached_label : label_cache_) {
@@ -540,6 +546,18 @@ void A64Emitter::CallIndirect(const hir::Instr* instr, int reg_index) {
 
 void A64Emitter::CallExtern(const hir::Instr* instr, const Function* function) {
   ForgetFpcrMode();
+  auto load_pointer = [this](const XReg& dest, uint64_t value) {
+    if (cvars::a64_extern_call_literal_constants) {
+      LoadConstant64FromTail(dest, value);
+    } else {
+      mov(dest, value);
+    }
+  };
+  GuestToHostThunk extern_thunk =
+      cvars::a64_extern_call_lightweight_thunk
+          ? backend()->guest_to_host_thunk_no_vregs()
+          : backend()->guest_to_host_thunk();
+  assert_not_null(extern_thunk);
   bool undefined = true;
   if (function->behavior() == Function::Behavior::kBuiltin) {
     auto builtin_function = static_cast<const BuiltinFunction*>(function);
@@ -547,10 +565,10 @@ void A64Emitter::CallExtern(const hir::Instr* instr, const Function* function) {
       undefined = false;
       // GuestToHostThunk: x0=target, x1=arg0, x2=arg1
       // Thunk rearranges to: x0=context, x1=arg0, x2=arg1, calls target
-      mov(x0, reinterpret_cast<uint64_t>(builtin_function->handler()));
-      mov(x1, reinterpret_cast<uint64_t>(builtin_function->arg0()));
-      mov(x2, reinterpret_cast<uint64_t>(builtin_function->arg1()));
-      mov(x9, reinterpret_cast<uint64_t>(backend()->guest_to_host_thunk()));
+      load_pointer(x0, reinterpret_cast<uint64_t>(builtin_function->handler()));
+      load_pointer(x1, reinterpret_cast<uint64_t>(builtin_function->arg0()));
+      load_pointer(x2, reinterpret_cast<uint64_t>(builtin_function->arg1()));
+      load_pointer(x9, reinterpret_cast<uint64_t>(extern_thunk));
       blr(x9);
     }
   } else if (function->behavior() == Function::Behavior::kExtern) {
@@ -558,10 +576,11 @@ void A64Emitter::CallExtern(const hir::Instr* instr, const Function* function) {
     if (extern_function->extern_handler()) {
       undefined = false;
       // GuestToHostThunk: x0=target, x1=arg0
-      mov(x0, reinterpret_cast<uint64_t>(extern_function->extern_handler()));
+      load_pointer(
+          x0, reinterpret_cast<uint64_t>(extern_function->extern_handler()));
       ldr(x1, ptr(GetContextReg(), static_cast<int32_t>(offsetof(
                                        ppc::PPCContext, kernel_state))));
-      mov(x9, reinterpret_cast<uint64_t>(backend()->guest_to_host_thunk()));
+      load_pointer(x9, reinterpret_cast<uint64_t>(extern_thunk));
       blr(x9);
     }
   }
@@ -657,6 +676,24 @@ Label& A64Emitter::AddToTail(TailEmitCallback callback, uint32_t alignment) {
   tail.func = std::move(callback);
   tail_code_.push_back(std::move(tail));
   return tail_code_.back().label;
+}
+
+void A64Emitter::LoadConstant64FromTail(const XReg& dest, uint64_t value) {
+  auto existing = tail_constant_labels_.find(value);
+  size_t tail_index;
+  if (existing != tail_constant_labels_.end()) {
+    tail_index = existing->second;
+  } else {
+    AddToTail(
+        [value](A64Emitter& e, Label&) {
+          e.dd(static_cast<uint32_t>(value));
+          e.dd(static_cast<uint32_t>(value >> 32));
+        },
+        8);
+    tail_index = tail_code_.size() - 1;
+    tail_constant_labels_.emplace(value, tail_index);
+  }
+  CodeGenerator::ldr(dest, tail_code_[tail_index].label);
 }
 
 Label& A64Emitter::NewCachedLabel() {

@@ -11,8 +11,17 @@
 
 #include <cmath>
 
+#include "xenia/base/cvar.h"
+
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
+
+DEFINE_bool(macos_surface_high_dpi, true,
+            "Use the macOS display backing scale for the Metal presentation "
+            "surface. Disabling this keeps the swapchain at the logical window "
+            "size, improving presentation performance at lower output "
+            "sharpness.",
+            "UI");
 
 namespace xe {
 namespace ui {
@@ -24,12 +33,15 @@ static void ConfigureMetalLayerForView(CAMetalLayer* metal_layer,
   }
 
   NSRect bounds = [view bounds];
-  CGFloat backing_scale = [[view window] backingScaleFactor];
-  if (backing_scale <= 0.0) {
-    backing_scale = [[NSScreen mainScreen] backingScaleFactor];
-  }
-  if (backing_scale <= 0.0) {
-    backing_scale = 1.0;
+  CGFloat backing_scale = 1.0;
+  if (cvars::macos_surface_high_dpi) {
+    backing_scale = [[view window] backingScaleFactor];
+    if (backing_scale <= 0.0) {
+      backing_scale = [[NSScreen mainScreen] backingScaleFactor];
+    }
+    if (backing_scale <= 0.0) {
+      backing_scale = 1.0;
+    }
   }
 
   metal_layer.frame = bounds;
@@ -49,15 +61,17 @@ bool MacNSViewSurface::GetSizeImpl(uint32_t& width_out,
     return false;
   }
 
-  NSRect backing_bounds = [view_ convertRectToBacking:[view_ bounds]];
-  if (backing_bounds.size.width <= 0.0 || backing_bounds.size.height <= 0.0) {
+  NSRect surface_bounds = cvars::macos_surface_high_dpi
+                              ? [view_ convertRectToBacking:[view_ bounds]]
+                              : [view_ bounds];
+  if (surface_bounds.size.width <= 0.0 || surface_bounds.size.height <= 0.0) {
     width_out = 0;
     height_out = 0;
     return false;
   }
 
-  width_out = static_cast<uint32_t>(std::ceil(backing_bounds.size.width));
-  height_out = static_cast<uint32_t>(std::ceil(backing_bounds.size.height));
+  width_out = static_cast<uint32_t>(std::ceil(surface_bounds.size.width));
+  height_out = static_cast<uint32_t>(std::ceil(surface_bounds.size.height));
 
   CALayer* layer = [view_ layer];
   if ([layer isKindOfClass:[CAMetalLayer class]]) {

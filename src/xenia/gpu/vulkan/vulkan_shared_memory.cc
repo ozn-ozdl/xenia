@@ -13,14 +13,17 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/frame_trace.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 
 DECLARE_bool(gpu_allow_invalid_upload_range);
+DECLARE_bool(vulkan_native_metal_uploads);
 
 DEFINE_bool(vulkan_sparse_shared_memory, true,
             "Enable sparse binding for shared memory emulation. Disabling it "
@@ -58,6 +61,11 @@ bool VulkanSharedMemory::Initialize() {
       command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
+#if XE_PLATFORM_MAC
+  const bool native_metal_uploads =
+      cvars::vulkan_native_metal_uploads &&
+      vulkan_device->extensions().ext_EXT_metal_objects;
+#endif
 
   const VkBufferCreateFlags sparse_flags =
       VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
@@ -165,6 +173,21 @@ bool VulkanSharedMemory::Initialize() {
       buffer_memory_dedicated_allocate_info.image = VK_NULL_HANDLE;
       buffer_memory_dedicated_allocate_info.buffer = buffer_;
     }
+#if XE_PLATFORM_MAC
+    VkExportMetalObjectCreateInfoEXT buffer_memory_metal_export_create_info;
+    if (native_metal_uploads) {
+      buffer_memory_allocate_info_last->pNext =
+          &buffer_memory_metal_export_create_info;
+      buffer_memory_allocate_info_last =
+          reinterpret_cast<VkMemoryAllocateInfo*>(
+              &buffer_memory_metal_export_create_info);
+      buffer_memory_metal_export_create_info.sType =
+          VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
+      buffer_memory_metal_export_create_info.pNext = nullptr;
+      buffer_memory_metal_export_create_info.exportObjectType =
+          VK_EXPORT_METAL_OBJECT_TYPE_METAL_BUFFER_BIT_EXT;
+    }
+#endif
     VkDeviceMemory buffer_memory;
     if (dfn.vkAllocateMemory(device, &buffer_memory_allocate_info, nullptr,
                              &buffer_memory) != VK_SUCCESS) {
@@ -247,14 +270,15 @@ void VulkanSharedMemory::Use(Usage usage,
     uint32_t merged_end =
         std::max(last_written_range_.first + last_written_range_.second,
                  written_range.first + written_range.second);
-    last_written_range_ = std::make_pair(merged_start,
-                                         merged_end - merged_start);
+    last_written_range_ =
+        std::make_pair(merged_start, merged_end - merged_start);
     COUNT_profile_add(
         "gpu/vulkan/shared_memory/transfer_write_barriers_deferred", 1);
     return;
   }
 
   if (last_usage_ != usage || last_written_range_.second) {
+    Usage previous_usage = last_usage_;
     VkPipelineStageFlags src_stage_mask, dst_stage_mask;
     VkAccessFlags src_access_mask, dst_access_mask;
     GetUsageMasks(last_usage_, src_stage_mask, src_access_mask);
@@ -282,12 +306,30 @@ void VulkanSharedMemory::Use(Usage usage,
       }
       last_usage_ = usage;
     }
-    command_processor_.PushBufferMemoryBarrier(
-        buffer_, offset, size, src_stage_mask, dst_stage_mask, src_access_mask,
-        dst_access_mask, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-        false);
+    bool barrier_inserted = command_processor_.PushBufferMemoryBarrier(
+        VulkanCommandProcessor::BarrierProducer::kSharedMemory, buffer_, offset,
+        size, src_stage_mask, dst_stage_mask, src_access_mask, dst_access_mask,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
+    if (barrier_inserted) {
+      command_processor_.NotePendingSharedMemoryBarrierTransition(
+          uint32_t(previous_usage), uint32_t(usage));
+    }
   }
   last_written_range_ = written_range;
+}
+
+bool VulkanSharedMemory::UseForInRenderPassFragmentWrite(
+    std::pair<uint32_t, uint32_t> written_range) {
+  if (last_usage_ != Usage::kRead &&
+      last_usage_ != Usage::kGuestDrawReadWrite) {
+    return false;
+  }
+  written_range.first = std::min(written_range.first, kBufferSize);
+  written_range.second =
+      std::min(written_range.second, kBufferSize - written_range.first);
+  last_usage_ = Usage::kGuestDrawReadWrite;
+  last_written_range_ = written_range;
+  return true;
 }
 
 bool VulkanSharedMemory::InitializeTraceSubmitDownloads() {
@@ -313,7 +355,8 @@ bool VulkanSharedMemory::InitializeTraceSubmitDownloads() {
   }
 
   Use(Usage::kRead);
-  command_processor_.SubmitBarriers(true);
+  command_processor_.SubmitBarriers(
+      true, VulkanCommandProcessor::BarrierSubmitSource::kSharedMemory);
   DeferredCommandBuffer& command_buffer =
       command_processor_.deferred_command_buffer();
 
@@ -332,6 +375,7 @@ bool VulkanSharedMemory::InitializeTraceSubmitDownloads() {
   }
 
   command_processor_.PushBufferMemoryBarrier(
+      VulkanCommandProcessor::BarrierProducer::kSharedMemory,
       trace_download_buffer_, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
       VK_ACCESS_HOST_READ_BIT);
@@ -383,6 +427,18 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(
   memory_allocate_info.allocationSize =
       length_allocations << host_gpu_memory_sparse_granularity_log2();
   memory_allocate_info.memoryTypeIndex = buffer_memory_type_;
+#if XE_PLATFORM_MAC
+  VkExportMetalObjectCreateInfoEXT memory_metal_export_create_info;
+  if (cvars::vulkan_native_metal_uploads &&
+      vulkan_device->extensions().ext_EXT_metal_objects) {
+    memory_allocate_info.pNext = &memory_metal_export_create_info;
+    memory_metal_export_create_info.sType =
+        VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
+    memory_metal_export_create_info.pNext = nullptr;
+    memory_metal_export_create_info.exportObjectType =
+        VK_EXPORT_METAL_OBJECT_TYPE_METAL_BUFFER_BIT_EXT;
+  }
+#endif
   VkDeviceMemory memory;
   if (dfn.vkAllocateMemory(device, &memory_allocate_info, nullptr, &memory) !=
       VK_SUCCESS) {
@@ -414,6 +470,7 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(
 bool VulkanSharedMemory::UploadRanges(
     const std::pair<uint32_t, uint32_t>* upload_page_ranges,
     uint32_t num_upload_ranges) {
+  XE_TRACE_SCOPED("gpu", "SharedMemory::UploadRanges");
   if (!num_upload_ranges) {
     return true;
   }
@@ -427,7 +484,8 @@ bool VulkanSharedMemory::UploadRanges(
       std::make_pair(range_front.first << page_size_log2(),
                      (range_back.first + range_back.second - range_front.first)
                          << page_size_log2()));
-  command_processor_.SubmitBarriers(true);
+  command_processor_.SubmitBarriers(
+      true, VulkanCommandProcessor::BarrierSubmitSource::kSharedMemory);
   DeferredCommandBuffer& command_buffer =
       command_processor_.deferred_command_buffer();
   uint64_t submission_current = command_processor_.GetCurrentSubmission();
@@ -537,8 +595,7 @@ bool VulkanSharedMemory::UploadRanges(
                     (upload_page_count << page_size_log2()) >> 10);
   COUNT_profile_add("gpu/vulkan/shared_memory/upload_chunks",
                     upload_chunk_count);
-  COUNT_profile_add("gpu/vulkan/shared_memory/copy_regions",
-                    copy_region_count);
+  COUNT_profile_add("gpu/vulkan/shared_memory/copy_regions", copy_region_count);
   COUNT_profile_add("gpu/vulkan/shared_memory/copy_commands",
                     copy_command_count);
   return successful;

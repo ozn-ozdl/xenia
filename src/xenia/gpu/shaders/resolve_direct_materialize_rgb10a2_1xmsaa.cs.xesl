@@ -1,0 +1,4 @@
+#define XE_RESOLVE_DIRECT_MATERIALIZE 1
+#define XE_RESOLVE_DIRECT_MATERIALIZE_RAW_UINT 1
+#define XE_RESOLVE_DIRECT_MATERIALIZE_FORMAT image_format_r32ui_xe
+#include "resolve_direct_full_32bpp_1xmsaa.cs.xesl"

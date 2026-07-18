@@ -18,6 +18,10 @@ namespace backend {
 
 struct MachineInfo {
   bool supports_extended_load_store;
+  // The backend has a lightweight external-call path that doesn't preserve
+  // allocated vector registers. Spill values live across CALL_EXTERN before
+  // register allocation reaches the call.
+  bool spill_vregs_across_extern_calls;
 
   struct RegisterSet {
     enum Types {

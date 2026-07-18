@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_PROCESSOR_H_
 #define XENIA_CPU_PROCESSOR_H_
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -248,6 +249,11 @@ class Processor {
                                          uint32_t current_pc);
 
   bool DemandFunction(Function* function);
+
+  // Cached module lookup to avoid repeated linear scans + lock acquisition.
+  // This is safe because modules rarely change and the module pointer remains
+  // valid for the lifetime of the processor.
+  std::atomic<Module*> cached_module_{nullptr};
 
   Memory* memory_ = nullptr;
   std::unique_ptr<StackWalker> stack_walker_;

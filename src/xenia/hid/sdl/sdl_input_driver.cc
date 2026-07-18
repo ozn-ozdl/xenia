@@ -872,8 +872,10 @@ X_INPUT_GAMEPAD SDLInputDriver::GetKeyboardGamepadState(
   if (is_down(ui::VirtualKey::kLeft)) buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
   if (is_down(ui::VirtualKey::kRight)) buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
 
-  if (is_down(ui::VirtualKey::kReturn)) buttons |= X_INPUT_GAMEPAD_START;
-  if (is_down(ui::VirtualKey::kBack)) buttons |= X_INPUT_GAMEPAD_BACK;
+  if (is_down(ui::VirtualKey::kReturn) || is_down(ui::VirtualKey::kK))
+    buttons |= X_INPUT_GAMEPAD_START;
+  if (is_down(ui::VirtualKey::kBack) || is_down(ui::VirtualKey::kL))
+    buttons |= X_INPUT_GAMEPAD_BACK;
   if (is_down(ui::VirtualKey::kF)) buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
   if (is_down(ui::VirtualKey::kH)) buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
   if (is_down(ui::VirtualKey::kQ)) buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;

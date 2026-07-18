@@ -35,6 +35,21 @@ DECLARE_int32(anisotropic_override);
 DECLARE_bool(disassemble_pm4);
 
 DECLARE_uint32(pm4_wait_reg_mem_yield_interval);
+DECLARE_bool(pm4_wait_reg_mem_event);
+DECLARE_uint32(pm4_wait_reg_mem_log_spins);
+DECLARE_uint32(pm4_wait_reg_mem_log_limit);
+DECLARE_uint32(pm4_memory_write_log_address);
+DECLARE_bool(vulkan_log_frame_counters);
+DECLARE_uint32(vulkan_log_frame_counters_interval);
+DECLARE_bool(vulkan_resolve_skip_redundant_edram_dumps);
+DECLARE_bool(vulkan_direct_fbo_resolves);
+DECLARE_bool(vulkan_direct_fbo_resolve_in_render_pass);
+DECLARE_bool(vulkan_direct_fbo_depth_resolves);
+DECLARE_bool(vulkan_direct_fbo_fast_4x_color_via_full);
+DECLARE_bool(vulkan_direct_fbo_texture_materialization);
+DECLARE_uint32(vulkan_direct_fbo_texture_materialization_rgb10a2_max_bytes);
+DECLARE_bool(vulkan_direct_fbo_resolve_log);
+DECLARE_uint32(vulkan_direct_fbo_resolve_log_limit);
 
 DECLARE_bool(no_discard_stencil_in_transfer_pipelines);
 

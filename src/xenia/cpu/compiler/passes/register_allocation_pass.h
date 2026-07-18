@@ -76,6 +76,7 @@ class RegisterAllocationPass : public CompilerPass {
     RegisterSetUsage* vec_set = nullptr;
     RegisterSetUsage* all_sets[3];
   } usage_sets_;
+  bool spill_vregs_across_extern_calls_ = false;
 };
 
 }  // namespace passes

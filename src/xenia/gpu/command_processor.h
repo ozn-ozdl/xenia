@@ -11,6 +11,7 @@
 #define XENIA_GPU_COMMAND_PROCESSOR_H_
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -19,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "xenia/base/frame_trace.h"
 #include "xenia/base/ring_buffer.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/trace_writer.h"
@@ -167,9 +169,11 @@ class CommandProcessor {
 
   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
 
-  // Eviction policy constants for readback buffer cache
-  static constexpr size_t kMaxReadbackBuffers = 64;
-  static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
+  // Eviction policy constants for the opt-in resolve readback cache.
+  static constexpr size_t kMaxReadbackBuffers = 16;
+  static constexpr uint64_t kReadbackBufferCacheSoftLimit =
+      128ull * 1024ull * 1024ull;
+  static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 6;
 
   // Progressive alignment for readback buffers to avoid wasting memory
   static inline uint32_t AlignReadbackBufferSize(uint32_t size) {
@@ -255,6 +259,9 @@ class CommandProcessor {
   virtual void MakeCoherent();
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
+  void ArmWaitMemoryWrite(uint32_t physical_address);
+  void DisarmWaitMemoryWrite();
+  bool WaitForWaitMemoryWrite(std::chrono::milliseconds timeout);
 
   virtual void OnPrimaryBufferEnd() {}
 
@@ -316,6 +323,12 @@ class CommandProcessor {
 
   std::unique_ptr<xe::threading::Event> write_ptr_index_event_;
   std::atomic<uint32_t> write_ptr_index_;
+  std::unique_ptr<xe::threading::Event> wait_memory_write_event_;
+  std::atomic<uint32_t> wait_memory_write_address_ = UINT32_MAX;
+  void* wait_memory_write_callback_handle_ = nullptr;
+  static std::pair<uint32_t, uint32_t> WaitMemoryWriteCallbackThunk(
+      void* context_ptr, uint32_t physical_address_start, uint32_t length,
+      bool exact_range);
 
   uint64_t bin_select_ = 0xFFFFFFFFull;
   uint64_t bin_mask_ = 0xFFFFFFFFull;

@@ -163,6 +163,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     // #414.
     XE_UI_VULKAN_STRUCT_PROMOTED_EXTENSION(KHR_maintenance4, 1, 3)
   }
+#if XE_PLATFORM_MAC
+  // #312. Lets MoltenVK expose the underlying Metal objects for guarded native
+  // Metal fast paths on Apple GPUs.
+  XE_UI_VULKAN_STRUCT_EXTENSION(EXT_metal_objects)
+#endif
 
   if (with_swapchain) {
     // #2.
@@ -771,6 +776,11 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (device->extensions_.ext_KHR_swapchain) {
 #include "xenia/ui/vulkan/functions/device_khr_swapchain.inc"
   }
+#if XE_PLATFORM_MAC
+  if (device->extensions_.ext_EXT_metal_objects) {
+#include "xenia/ui/vulkan/functions/device_ext_metal_objects.inc"
+  }
+#endif
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
 
 #undef XE_UI_VULKAN_FUNCTION

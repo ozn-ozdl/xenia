@@ -9,6 +9,9 @@
 
 #include "xenia/gpu/texture_cache.h"
 
+#include <algorithm>
+#include <vector>
+
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
@@ -125,7 +128,7 @@ TextureCache::TextureCache(const RegisterFile& register_file,
   assert_true(draw_resolution_scale_y >= 1);
   assert_true(draw_resolution_scale_y <= kMaxDrawResolutionScaleAlongAxis);
 
-  if (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) {
+  if (IsResolveTextureCacheEnabled()) {
     constexpr uint32_t kScaledResolvePageDwordCount =
         SharedMemory::kBufferSize / 4096 / 32;
     scaled_resolve_pages_ =
@@ -144,6 +147,10 @@ TextureCache::~TextureCache() {
   if (scaled_resolve_global_watch_handle_) {
     shared_memory().UnregisterGlobalWatch(scaled_resolve_global_watch_handle_);
   }
+}
+
+bool TextureCache::IsResolveTextureCacheEnabled() const {
+  return IsDrawResolutionScaled();
 }
 
 bool TextureCache::GetConfigDrawResolutionScale(uint32_t& x_out,
@@ -245,6 +252,7 @@ void TextureCache::CompletedSubmissionUpdated(
     assert_true(found_texture_it != textures_.end());
     if (found_texture_it != textures_.end()) {
       assert_true(found_texture_it->second.get() == texture);
+      UnindexExactResolveTextureCandidate(*texture);
       textures_.erase(found_texture_it);
       // `texture` is invalid now.
     }
@@ -261,6 +269,70 @@ void TextureCache::BeginSubmission(uint64_t new_submission_index) {
 }
 
 void TextureCache::BeginFrame() {
+  COUNT_profile_set("gpu/texture_cache/textures_uploaded_last_frame",
+                    texture_uploads_this_frame_);
+  static uint64_t frame_counter_log_index = 0;
+  ++frame_counter_log_index;
+  uint32_t frame_counter_log_interval =
+      cvars::vulkan_log_frame_counters_interval;
+  if (frame_counter_log_interval == 0) {
+    frame_counter_log_interval = 1;
+  }
+  if (cvars::vulkan_log_frame_counters &&
+      frame_counter_log_index % frame_counter_log_interval == 0) {
+    XELOGI(
+        "TextureFrameCounters[{}] uploads={} regular={} scaled_resolve={} "
+        "base_only={} mips_only={} base_and_mips={} base_bytes={} "
+        "mips_bytes={}",
+        frame_counter_log_index, texture_uploads_this_frame_,
+        texture_upload_regular_this_frame_,
+        texture_upload_scaled_resolve_this_frame_,
+        texture_upload_base_only_this_frame_,
+        texture_upload_mips_only_this_frame_,
+        texture_upload_base_and_mips_this_frame_,
+        texture_upload_base_bytes_this_frame_,
+        texture_upload_mips_bytes_this_frame_);
+    if (!texture_upload_key_stats_this_frame_.empty()) {
+      std::vector<const TextureUploadKeyStats*> sorted_key_stats;
+      sorted_key_stats.reserve(texture_upload_key_stats_this_frame_.size());
+      for (const auto& key_stats_pair : texture_upload_key_stats_this_frame_) {
+        sorted_key_stats.push_back(&key_stats_pair.second);
+      }
+      std::sort(sorted_key_stats.begin(), sorted_key_stats.end(),
+                [](const TextureUploadKeyStats* a,
+                   const TextureUploadKeyStats* b) {
+                  if (a->bytes != b->bytes) {
+                    return a->bytes > b->bytes;
+                  }
+                  return a->count > b->count;
+                });
+      uint32_t top_count =
+          std::min(uint32_t(sorted_key_stats.size()), UINT32_C(8));
+      for (uint32_t i = 0; i < top_count; ++i) {
+        const TextureUploadKeyStats& stats = *sorted_key_stats[i];
+        const TextureKey& key = stats.key;
+        XELOGI(
+            "TextureFrameCounters[{}] top{} count={} bytes={} "
+            "scaled_resolve={} base=0x{:08X} mips=0x{:08X} {} {}x{}x{} "
+            "format={} tiled={} packed_mips={} mip_max={}",
+            frame_counter_log_index, i, stats.count, stats.bytes,
+            key.scaled_resolve, key.base_page << 12, key.mip_page << 12,
+            TextureKey::GetLogDimensionName(key.dimension), key.GetWidth(),
+            key.GetHeight(), key.GetDepthOrArraySize(), uint32_t(key.format),
+            key.tiled, key.packed_mips, key.mip_max_level);
+      }
+    }
+  }
+  texture_uploads_this_frame_ = 0;
+  texture_upload_regular_this_frame_ = 0;
+  texture_upload_scaled_resolve_this_frame_ = 0;
+  texture_upload_base_only_this_frame_ = 0;
+  texture_upload_mips_only_this_frame_ = 0;
+  texture_upload_base_and_mips_this_frame_ = 0;
+  texture_upload_base_bytes_this_frame_ = 0;
+  texture_upload_mips_bytes_this_frame_ = 0;
+  texture_upload_key_stats_this_frame_.clear();
+
   // In case there was a failure to create something in the previous frame, make
   // sure bindings are reset so a new attempt will surely be made if the texture
   // is requested again.
@@ -275,7 +347,7 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
   start_unscaled &= 0x1FFFFFFF;
   length_unscaled = std::min(length_unscaled, 0x20000000 - start_unscaled);
 
-  if (IsDrawResolutionScaled()) {
+  if (IsResolveTextureCacheEnabled()) {
     uint32_t page_first = start_unscaled >> 12;
     uint32_t page_last = (start_unscaled + length_unscaled - 1) >> 12;
     uint32_t block_first = page_first >> 5;
@@ -596,12 +668,13 @@ void TextureCache::WatchCallback(const global_unique_lock_type& global_lock,
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
   textures_.clear();
+  exact_resolve_textures_by_base_page_.clear();
   COUNT_profile_set("gpu/texture_cache/textures", 0);
 }
 
 TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   // Check if the texture is a scaled resolve texture.
-  if (IsDrawResolutionScaled() && key.tiled &&
+  if (IsResolveTextureCacheEnabled() && key.tiled &&
       IsScaledResolveSupportedForFormat(key)) {
     texture_util::TextureGuestLayout scaled_resolve_guest_layout =
         key.GetGuestLayout();
@@ -656,6 +729,7 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
     assert_true(new_texture->key() == key);
     texture =
         textures_.emplace(key, std::move(new_texture)).first->second.get();
+    IndexExactResolveTextureCandidate(*texture);
   }
   COUNT_profile_add("gpu/texture_cache/textures_created", 1);
   COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
@@ -666,12 +740,117 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
 #endif
   return texture;
 }
+
+bool TextureCache::IsExactResolveTextureCandidate(const TextureKey& key) {
+  return key.is_valid && key.base_page != 0 &&
+         key.dimension == xenos::DataDimension::k2DOrStacked && key.tiled &&
+         key.GetDepthOrArraySize() == 1 && key.mip_max_level == 0 &&
+         !key.signed_separate && !key.scaled_resolve;
+}
+
+void TextureCache::IndexExactResolveTextureCandidate(Texture& texture) {
+  const TextureKey& key = texture.key();
+  if (!IsExactResolveTextureCandidate(key)) {
+    return;
+  }
+  exact_resolve_textures_by_base_page_.emplace(key.base_page, &texture);
+}
+
+void TextureCache::UnindexExactResolveTextureCandidate(Texture& texture) {
+  const TextureKey& key = texture.key();
+  if (!IsExactResolveTextureCandidate(key)) {
+    return;
+  }
+  auto bucket = exact_resolve_textures_by_base_page_.equal_range(key.base_page);
+  for (auto it = bucket.first; it != bucket.second; ++it) {
+    if (it->second == &texture) {
+      exact_resolve_textures_by_base_page_.erase(it);
+      return;
+    }
+  }
+  assert_always("Exact-resolve texture index entry missing");
+}
+
+TextureCache::Texture* TextureCache::FindExactResolveTexture(
+    uint32_t base_address, uint32_t width, uint32_t height,
+    uint32_t pitch_pixels, xenos::TextureFormat format,
+    xenos::Endian endianness, uint32_t guest_bytes) {
+  if ((base_address & 0xFFF) || !base_address) {
+    return nullptr;
+  }
+  Texture* selected_texture = nullptr;
+  auto bucket =
+      exact_resolve_textures_by_base_page_.equal_range(base_address >> 12);
+  for (auto it = bucket.first; it != bucket.second; ++it) {
+    Texture* candidate = it->second;
+    const TextureKey& key = candidate->key();
+    if (key.GetWidth() != width || key.GetHeight() != height ||
+        (key.pitch << 5) != pitch_pixels || key.format != format ||
+        key.endianness != endianness ||
+        candidate->GetGuestBaseSize() != guest_bytes) {
+      continue;
+    }
+    if (!selected_texture ||
+        candidate->last_usage_time() > selected_texture->last_usage_time()) {
+      selected_texture = candidate;
+    }
+  }
+  return selected_texture;
+}
+
+void TextureCache::MakeTextureUpToDateAndWatch(Texture& texture) {
+  auto global_lock = global_critical_region_.Acquire();
+  texture.MakeUpToDateAndWatch(global_lock);
+}
+
+void TextureCache::RecordTextureUpload(const Texture& texture,
+                                       bool base_outdated,
+                                       bool mips_outdated) {
+  ++texture_uploads_this_frame_;
+  const TextureKey& key = texture.key();
+  if (key.scaled_resolve) {
+    ++texture_upload_scaled_resolve_this_frame_;
+  } else {
+    ++texture_upload_regular_this_frame_;
+  }
+  if (base_outdated && mips_outdated) {
+    ++texture_upload_base_and_mips_this_frame_;
+  } else if (base_outdated) {
+    ++texture_upload_base_only_this_frame_;
+  } else if (mips_outdated) {
+    ++texture_upload_mips_only_this_frame_;
+  }
+  uint64_t upload_bytes = 0;
+  if (base_outdated) {
+    uint32_t base_bytes = texture.GetGuestBaseSize();
+    texture_upload_base_bytes_this_frame_ += base_bytes;
+    upload_bytes += base_bytes;
+  }
+  if (mips_outdated) {
+    uint32_t mips_bytes = texture.GetGuestMipsSize();
+    texture_upload_mips_bytes_this_frame_ += mips_bytes;
+    upload_bytes += mips_bytes;
+  }
+  if (cvars::vulkan_log_frame_counters) {
+    TextureUploadKeyStats& key_stats = texture_upload_key_stats_this_frame_[key];
+    key_stats.key = key;
+    ++key_stats.count;
+    key_stats.bytes += upload_bytes;
+  }
+  COUNT_profile_set("gpu/texture_cache/textures_uploaded_current_frame",
+                    texture_uploads_this_frame_);
+}
+
 void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
   assert_true(n_textures <= 64);
   if (n_textures < 2) {
     if (!n_textures) {
       return;
     } else {
+      Texture* texture = textures[0];
+      if (!texture) {
+        return;
+      }
       LoadTextureData(*textures[0]);
       return;
     }
@@ -718,6 +897,7 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     return;
   }
 
+  BeginTextureLoadBatch(nkept);
   for (uint32_t i = 0; i < n_textures; ++i) {
     Texture* p_texture = textures[i];
     if (!p_texture) {
@@ -778,8 +958,10 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
       continue;
     }
     COUNT_profile_add("gpu/texture_cache/textures_uploaded", 1);
+    RecordTextureUpload(texture, (index_base_outdated & (1ULL << i)) != 0,
+                        (index_mips_outdated & (1ULL << i)) != 0);
 
-    // reque for makeuptodatandwatch
+    // Requeue for MakeUpToDateAndWatch.
     textures[i] = &texture;
 #if XE_PLATFORM_MAC
     if (nkept > 1) {
@@ -787,6 +969,7 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     }
 #endif
   }
+  EndTextureLoadBatch();
   {
     auto crit = global_critical_region_.Acquire();
 
@@ -874,6 +1057,8 @@ bool TextureCache::LoadTextureData(Texture& texture) {
                                              mips_outdated)) {
     return false;
   }
+  COUNT_profile_add("gpu/texture_cache/textures_uploaded", 1);
+  RecordTextureUpload(texture, base_outdated, mips_outdated);
 
   // Mark the ranges as uploaded and watch them. This is needed for scaled
   // resolves as well to detect when the CPU wants to reuse the memory for a
@@ -1010,7 +1195,7 @@ void TextureCache::UpdateTexturesTotalHostMemoryUsage(uint64_t add,
 
 bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled,
                                          uint32_t length_unscaled) {
-  if (!IsDrawResolutionScaled()) {
+  if (!IsResolveTextureCacheEnabled()) {
     return false;
   }
 
@@ -1070,7 +1255,7 @@ void TextureCache::ScaledResolveGlobalWatchCallbackThunk(
 void TextureCache::ScaledResolveGlobalWatchCallback(
     const global_unique_lock_type& global_lock, uint32_t address_first,
     uint32_t address_last, bool invalidated_by_gpu) {
-  assert_true(IsDrawResolutionScaled());
+  assert_true(IsResolveTextureCacheEnabled());
   if (invalidated_by_gpu) {
     // Resolves themselves do exactly the opposite of what this should do.
     return;

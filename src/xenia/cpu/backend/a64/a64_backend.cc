@@ -9,6 +9,8 @@
 
 #include "xenia/cpu/backend/a64/a64_backend.h"
 
+#include "xenia/cpu/cpu_flags.h"
+
 #include <cstddef>
 #include <cstring>
 
@@ -49,6 +51,30 @@ DEFINE_bool(a64_enable_host_guest_stack_synchronization, true,
             "impact, but fixes crashes in games that use setjmp/longjmp.",
             "a64");
 
+#if XE_PLATFORM_MAC
+constexpr bool kA64ExternCallOptimizationsDefault = true;
+#else
+constexpr bool kA64ExternCallOptimizationsDefault = false;
+#endif
+
+DEFINE_bool(a64_extern_call_lightweight_thunk,
+            kA64ExternCallOptimizationsDefault,
+            "Spill vector values live across external calls and use an A64 "
+            "guest-to-host thunk that doesn't save every allocatable vector "
+            "register.",
+            "a64");
+
+DEFINE_bool(a64_extern_call_literal_constants,
+            kA64ExternCallOptimizationsDefault,
+            "Load A64 external-call target, argument and thunk pointers from "
+            "per-function literal pools instead of synthesizing each pointer "
+            "with multiple instructions.",
+            "a64");
+UPDATE_from_bool(a64_extern_call_lightweight_thunk, 2026, 7, 18, 9, false);
+UPDATE_from_bool(a64_extern_call_literal_constants, 2026, 7, 18, 10, false);
+
+DECLARE_uint32(a64_db16cyc_host_yield_interval);
+
 namespace xe {
 namespace cpu {
 namespace backend {
@@ -65,10 +91,12 @@ class A64HelperEmitter : public A64Emitter {
  public:
   A64HelperEmitter(A64Backend* backend, XbyakA64Allocator* allocator);
 
-  HostToGuestThunk EmitHostToGuestThunk();
-  GuestToHostThunk EmitGuestToHostThunk();
-  ResolveFunctionThunk EmitResolveFunctionThunk();
-  void* EmitGuestAndHostSynchronizeStackHelper();
+  HostToGuestThunk EmitHostToGuestThunk(size_t* out_code_size = nullptr);
+  GuestToHostThunk EmitGuestToHostThunk(size_t* out_code_size = nullptr);
+  GuestToHostThunk EmitGuestToHostThunkNoVRegs(size_t* out_code_size = nullptr);
+  ResolveFunctionThunk EmitResolveFunctionThunk(
+      size_t* out_code_size = nullptr);
+  void* EmitGuestAndHostSynchronizeStackHelper(size_t* out_code_size = nullptr);
 };
 
 A64HelperEmitter::A64HelperEmitter(A64Backend* backend,
@@ -89,7 +117,7 @@ A64HelperEmitter::A64HelperEmitter(A64Backend* backend,
 //
 // We save all callee-saved regs, set up context (x20) and membase (x21),
 // then call the target. On return, restore and return to host.
-HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
+HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk(size_t* out_code_size) {
   struct {
     size_t prolog;
     size_t prolog_stack_alloc;
@@ -182,6 +210,7 @@ HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
   func_info.lr_save_offset = 0x058;  // stp x29, x30, [sp, #0x50]
 
   void* fn = Emplace(func_info);
+  if (out_code_size) *out_code_size = func_info.code_size.total;
   return reinterpret_cast<HostToGuestThunk>(fn);
 }
 
@@ -195,7 +224,7 @@ HostToGuestThunk A64HelperEmitter::EmitHostToGuestThunk() {
 //
 // We save volatile guest registers that we need to preserve across the
 // host call, then call the host function with context as the first arg.
-GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk() {
+GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk(size_t* out_code_size) {
   struct {
     size_t prolog;
     size_t prolog_stack_alloc;
@@ -303,6 +332,68 @@ GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk() {
   func_info.lr_save_offset = 0x1C8;  // stp x29, x30, [sp, #0x1C0]
 
   void* fn = Emplace(func_info);
+  if (out_code_size) *out_code_size = func_info.code_size.total;
+  return reinterpret_cast<GuestToHostThunk>(fn);
+}
+
+// --------------------------------------------------------------------------
+// GuestToHostThunkNoVRegs
+// --------------------------------------------------------------------------
+// CALL_EXTERN sites using this thunk have had every allocated floating-point
+// and vector value live across the call spilled by register allocation. The
+// AAPCS64 callee preserves x19-x29, so only the thunk's return address needs a
+// stack slot. Native helpers that aren't represented by CALL_EXTERN continue
+// to use the fully preserving GuestToHostThunk above.
+GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunkNoVRegs(
+    size_t* out_code_size) {
+  struct {
+    size_t prolog;
+    size_t prolog_stack_alloc;
+    size_t body;
+    size_t epilog;
+    size_t tail;
+  } code_offsets = {};
+
+  code_offsets.prolog = getSize();
+
+  constexpr uint32_t kThunkStackSize = 16;
+  sub(sp, sp, kThunkStackSize);
+  code_offsets.prolog_stack_alloc = getSize();
+  stp(x29, x30, ptr(sp));
+
+  code_offsets.body = getSize();
+
+  mov(x9, x0);
+  mov(x0, x20);
+  blr(x9);
+
+  ldr(w11,
+      ptr(x19, static_cast<uint32_t>(offsetof(A64BackendContext, fpcr_fpu))));
+  msr(3, 3, 4, 4, 0, x11);
+
+  code_offsets.epilog = getSize();
+
+  ldp(x29, x30, ptr(sp));
+  add(sp, sp, kThunkStackSize);
+  ret();
+
+  code_offsets.tail = getSize();
+
+  EmitFunctionInfo func_info = {};
+  func_info.code_size.total = getSize();
+  func_info.code_size.prolog = code_offsets.body - code_offsets.prolog;
+  func_info.code_size.body = code_offsets.epilog - code_offsets.body;
+  func_info.code_size.epilog = code_offsets.tail - code_offsets.epilog;
+  func_info.code_size.tail = getSize() - code_offsets.tail;
+  func_info.prolog_stack_alloc_offset =
+      code_offsets.prolog_stack_alloc - code_offsets.prolog;
+  func_info.stack_size = kThunkStackSize;
+  func_info.lr_save_offset = 8;
+
+  void* fn = Emplace(func_info);
+  if (out_code_size) {
+    *out_code_size = func_info.code_size.total;
+  }
   return reinterpret_cast<GuestToHostThunk>(fn);
 }
 
@@ -317,7 +408,8 @@ GuestToHostThunk A64HelperEmitter::EmitGuestToHostThunk() {
 //   w16 = guest PPC address (loaded by the call sequence)
 //   x20 = context
 //   x30 = return address (from the BLR that got us here)
-ResolveFunctionThunk A64HelperEmitter::EmitResolveFunctionThunk() {
+ResolveFunctionThunk A64HelperEmitter::EmitResolveFunctionThunk(
+    size_t* out_code_size) {
   struct {
     size_t prolog;
     size_t prolog_stack_alloc;
@@ -373,6 +465,7 @@ ResolveFunctionThunk A64HelperEmitter::EmitResolveFunctionThunk() {
   func_info.lr_save_offset = 0x058;  // stp x29, x30, [sp, #0x50]
 
   void* fn = Emplace(func_info);
+  if (out_code_size) *out_code_size = func_info.code_size.total;
   return reinterpret_cast<ResolveFunctionThunk>(fn);
 }
 
@@ -388,7 +481,8 @@ ResolveFunctionThunk A64HelperEmitter::EmitResolveFunctionThunk() {
 //   x9  = caller's stack size (to subtract from restored SP)
 //   x19 = A64BackendContext*
 //   x20 = PPCContext*
-void* A64HelperEmitter::EmitGuestAndHostSynchronizeStackHelper() {
+void* A64HelperEmitter::EmitGuestAndHostSynchronizeStackHelper(
+    size_t* out_code_size) {
   using namespace Xbyak_aarch64;
   struct {
     size_t prolog;
@@ -480,7 +574,9 @@ void* A64HelperEmitter::EmitGuestAndHostSynchronizeStackHelper() {
       code_offsets.prolog_stack_alloc - code_offsets.prolog;
   func_info.stack_size = 0;
 
-  return Emplace(func_info);
+  void* fn = Emplace(func_info);
+  if (out_code_size) *out_code_size = func_info.code_size.total;
+  return fn;
 }
 
 // ==========================================================================
@@ -630,6 +726,14 @@ bool A64Backend::Initialize(Processor* processor) {
 
   // Set up machine info for the register allocator.
   machine_info_.supports_extended_load_store = true;
+  machine_info_.spill_vregs_across_extern_calls =
+      cvars::a64_extern_call_lightweight_thunk;
+  XELOGCPU(
+      "xenia.cpu.A64PerfOptions db16cyc_host_yield_interval={} "
+      "extern_call_lightweight_thunk={} extern_call_literal_constants={}",
+      cvars::a64_db16cyc_host_yield_interval,
+      cvars::a64_extern_call_lightweight_thunk,
+      cvars::a64_extern_call_literal_constants);
   // GPR set: x22-x28 (7 registers; x19=backend ctx, x20=context, x21=membase)
   auto& gpr_set = machine_info_.register_sets[0];
   gpr_set.id = 0;
@@ -648,19 +752,71 @@ bool A64Backend::Initialize(Processor* processor) {
   XbyakA64Allocator allocator;
   A64HelperEmitter thunk_emitter(this, &allocator);
 
-  host_to_guest_thunk_ = thunk_emitter.EmitHostToGuestThunk();
-  guest_to_host_thunk_ = thunk_emitter.EmitGuestToHostThunk();
-  resolve_function_thunk_ = thunk_emitter.EmitResolveFunctionThunk();
+  size_t host_to_guest_size = 0;
+  size_t guest_to_host_size = 0;
+  size_t guest_to_host_no_vregs_size = 0;
+  size_t resolve_size = 0;
+  host_to_guest_thunk_ =
+      thunk_emitter.EmitHostToGuestThunk(&host_to_guest_size);
+  guest_to_host_thunk_ =
+      thunk_emitter.EmitGuestToHostThunk(&guest_to_host_size);
+  if (cvars::a64_extern_call_lightweight_thunk) {
+    guest_to_host_thunk_no_vregs_ =
+        thunk_emitter.EmitGuestToHostThunkNoVRegs(&guest_to_host_no_vregs_size);
+  }
+  resolve_function_thunk_ =
+      thunk_emitter.EmitResolveFunctionThunk(&resolve_size);
 
   if (!host_to_guest_thunk_ || !guest_to_host_thunk_ ||
+      (cvars::a64_extern_call_lightweight_thunk &&
+       !guest_to_host_thunk_no_vregs_) ||
       !resolve_function_thunk_) {
     XELOGE("A64Backend: Failed to generate thunks");
     return false;
   }
 
   if (cvars::a64_enable_host_guest_stack_synchronization) {
+    size_t sync_size = 0;
     synchronize_guest_and_host_stack_helper_ =
-        thunk_emitter.EmitGuestAndHostSynchronizeStackHelper();
+        thunk_emitter.EmitGuestAndHostSynchronizeStackHelper(&sync_size);
+    if (cvars::jit_host_pc_map) {
+      uint64_t host_addr =
+          reinterpret_cast<uint64_t>(synchronize_guest_and_host_stack_helper_);
+      XELOGCPU(
+          "xenia.cpu.JitFunction guest=0x{:08X} guest_end=0x{:08X} "
+          "host=0x{:016X} size={} source_map=0 name={}",
+          0xFFFFFF03u, 0xFFFFFF03u, host_addr, sync_size,
+          "__a64_thunk_stack_sync");
+    }
+  }
+
+  if (cvars::jit_host_pc_map) {
+    XELOGCPU(
+        "xenia.cpu.JitFunction guest=0x{:08X} guest_end=0x{:08X} "
+        "host=0x{:016X} size={} source_map=0 name={}",
+        0xFFFFFF00u, 0xFFFFFF00u,
+        reinterpret_cast<uint64_t>(host_to_guest_thunk_), host_to_guest_size,
+        "__a64_thunk_host_to_guest");
+    XELOGCPU(
+        "xenia.cpu.JitFunction guest=0x{:08X} guest_end=0x{:08X} "
+        "host=0x{:016X} size={} source_map=0 name={}",
+        0xFFFFFF01u, 0xFFFFFF01u,
+        reinterpret_cast<uint64_t>(guest_to_host_thunk_), guest_to_host_size,
+        "__a64_thunk_guest_to_host");
+    if (guest_to_host_thunk_no_vregs_) {
+      XELOGCPU(
+          "xenia.cpu.JitFunction guest=0x{:08X} guest_end=0x{:08X} "
+          "host=0x{:016X} size={} source_map=0 name={}",
+          0xFFFFFF04u, 0xFFFFFF04u,
+          reinterpret_cast<uint64_t>(guest_to_host_thunk_no_vregs_),
+          guest_to_host_no_vregs_size, "__a64_thunk_guest_to_host_no_vregs");
+    }
+    XELOGCPU(
+        "xenia.cpu.JitFunction guest=0x{:08X} guest_end=0x{:08X} "
+        "host=0x{:016X} size={} source_map=0 name={}",
+        0xFFFFFF02u, 0xFFFFFF02u,
+        reinterpret_cast<uint64_t>(resolve_function_thunk_), resolve_size,
+        "__a64_thunk_resolve");
   }
 
   // Set the indirection table default to point at the resolve thunk.
@@ -756,6 +912,8 @@ void A64Backend::InitializeBackendContext(void* ctx) {
   a64_ctx->fpcr_vmx = DEFAULT_VMX_FPCR;
   a64_ctx->flags = (1U << kA64BackendNJMOn);  // NJM on by default
   a64_ctx->guest_tick_count = Clock::GetGuestTickCountPointer();
+  a64_ctx->db16cyc_host_yield_countdown =
+      cvars::a64_db16cyc_host_yield_interval;
 
   // Encoded indirection fields (used when fixed-address allocation failed).
   if (code_cache_->encoded_indirection()) {
@@ -814,16 +972,9 @@ uint32_t A64Backend::CreateGuestTrampoline(GuestTrampolineProc proc,
 
   {
     ScopedJitWriteProtectionDisable jit_write_scope;
-    const size_t page_size = xe::memory::page_size();
-    auto protect_address = reinterpret_cast<void*>(
-        reinterpret_cast<uintptr_t>(write_pos) & ~(uintptr_t(page_size) - 1));
-    xe::memory::Protect(protect_address, page_size,
-                        xe::memory::PageAccess::kReadWrite);
     BuildGuestTrampoline(write_pos, reinterpret_cast<void*>(proc), userdata1,
                          userdata2,
                          reinterpret_cast<void*>(guest_to_host_thunk_));
-    xe::memory::Protect(protect_address, page_size,
-                        xe::memory::PageAccess::kExecuteReadOnly);
   }
 
   // Flush instruction cache for the new trampoline code.

@@ -664,6 +664,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_XE_SWAP(uint32_t packet,
                                frontbuffer_height);
 
   ++counter_;
+
+  // Notify the frame tracer that a guest frame has closed. This drives the
+  // capture-burst countdown and the JSON auto-dump.
+  xe::trace::OnFrameClosed();
+
   return true;
 }
 
@@ -695,6 +700,17 @@ static bool MatchValueAndRef(uint32_t value, uint32_t ref, uint32_t wait_info) {
           (wait_info & 7)) &
          1;
 }
+
+static void LogPM4MemoryWriteIfRequested(const char* source, uint32_t address,
+                                         uint32_t value) {
+  uint32_t log_address = cvars::pm4_memory_write_log_address;
+  if (!log_address || ((address ^ log_address) & ~uint32_t(0x3))) {
+    return;
+  }
+  XELOGI("PM4 memory write {} addr=0x{:08X} value=0x{:08X}", source, address,
+         value);
+}
+
 XE_NOINLINE
 bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     uint32_t packet, uint32_t count) XE_RESTRICT {
@@ -715,10 +731,14 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
                 : register_file_->values[poll_reg_addr];
 
   bool matched = false;
+  uint32_t wait_poll_count = 0;
+  uint32_t last_value = 0;
 #if XE_PLATFORM_MAC
   uint32_t wait_spin_count = 0;
   const uint32_t wait_yield_interval =
       std::max(uint32_t(1), cvars::pm4_wait_reg_mem_yield_interval);
+  const bool use_memory_write_event =
+      is_memory && cvars::pm4_wait_reg_mem_event;
 #endif
 
   do {
@@ -734,9 +754,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
         value = value_ref;
       }
     }
+    last_value = value;
     matched = MatchValueAndRef(value & mask, ref, wait_info);
 
     if (!matched) {
+      ++wait_poll_count;
       COUNT_profile_add("gpu/pm4/wait_reg_mem_spins", 1);
 #if XE_PLATFORM_MAC
       ++wait_spin_count;
@@ -755,12 +777,30 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
         PrepareForWait();
         if (!cvars::vsync) {
           // User wants it fast and dangerous.
+#if XE_PLATFORM_MAC
+          if (use_memory_write_event) {
+            COMMAND_PROCESSOR::ArmWaitMemoryWrite(poll_reg_addr);
+            COMMAND_PROCESSOR::WaitForWaitMemoryWrite(
+                std::chrono::milliseconds(1));
+          } else {
+            xe::threading::MaybeYield();
+          }
+#else
           xe::threading::MaybeYield();
+#endif
         } else {
 #if XE_PLATFORM_MAC
           // MoltenVK/macOS: avoid nanosleep on the GPU command thread during
-          // register polling — it has caused multi-frame stalls. Yield only.
-          xe::threading::MaybeYield();
+          // register polling - it has caused multi-frame stalls. For memory
+          // waits, prefer the physical memory write callback so the command
+          // processor wakes when the guest CPU touches the watched page.
+          if (use_memory_write_event) {
+            COMMAND_PROCESSOR::ArmWaitMemoryWrite(poll_reg_addr);
+            COMMAND_PROCESSOR::WaitForWaitMemoryWrite(
+                std::chrono::milliseconds(1));
+          } else {
+            xe::threading::MaybeYield();
+          }
 #else
           xe::threading::Sleep(std::chrono::milliseconds(wait / 0x100));
 #endif
@@ -774,6 +814,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
 
         if (!worker_running_) {
           // Short-circuited exit.
+#if XE_PLATFORM_MAC
+          if (use_memory_write_event) {
+            COMMAND_PROCESSOR::DisarmWaitMemoryWrite();
+          }
+#endif
           return false;
         }
       } else {
@@ -790,6 +835,26 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
       }
     }
   } while (!matched);
+
+#if XE_PLATFORM_MAC
+  if (use_memory_write_event) {
+    COMMAND_PROCESSOR::DisarmWaitMemoryWrite();
+  }
+#endif
+
+  const uint32_t wait_log_spins = cvars::pm4_wait_reg_mem_log_spins;
+  if (wait_log_spins && wait_poll_count >= wait_log_spins) {
+    static uint32_t logged_waits = 0;
+    if (logged_waits < cvars::pm4_wait_reg_mem_log_limit) {
+      ++logged_waits;
+      XELOGI(
+          "PM4_WAIT_REG_MEM spun {} polls: target={} addr=0x{:08X} "
+          "ref=0x{:08X} mask=0x{:08X} wait=0x{:08X} info=0x{:08X} "
+          "last=0x{:08X}",
+          wait_poll_count, is_memory ? "memory" : "register", poll_reg_addr,
+          ref, mask, wait, wait_info, last_value);
+    }
+  }
 
   return true;
 }
@@ -837,6 +902,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_REG_TO_MEM(
   mem_addr &= ~0x3;
   reg_val = GpuSwap(reg_val, endianness);
   xe::store(memory_->TranslatePhysical(mem_addr), reg_val);
+  LogPM4MemoryWriteIfRequested("REG_TO_MEM", mem_addr, reg_val);
   trace_writer_.WriteMemoryWrite(CpuToGpu(mem_addr), 4);
 
   return true;
@@ -852,6 +918,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_MEM_WRITE(
     auto addr = write_addr & ~0x3;
     write_data = GpuSwap(write_data, endianness);
     xe::store(memory_->TranslatePhysical(addr), write_data);
+    LogPM4MemoryWriteIfRequested("MEM_WRITE", addr, write_data);
     trace_writer_.WriteMemoryWrite(CpuToGpu(addr), 4);
     write_addr += 4;
   }
@@ -891,6 +958,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_COND_WRITE(
       write_reg_addr &= ~0x3;
       write_data = GpuSwap(write_data, endianness);
       xe::store(memory_->TranslatePhysical(write_reg_addr), write_data);
+      LogPM4MemoryWriteIfRequested("COND_WRITE", write_reg_addr, write_data);
       trace_writer_.WriteMemoryWrite(CpuToGpu(write_reg_addr), 4);
     } else {
       // Register.
@@ -953,6 +1021,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(
     }
   }
   xe::store(write_destination, data_value);
+  LogPM4MemoryWriteIfRequested("EVENT_WRITE_SHD", address, data_value);
   trace_writer_.WriteMemoryWrite(CpuToGpu(address), 4);
   return true;
 }
@@ -989,6 +1058,8 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_EXT(
     destination[i] = extents[i];
   }
 
+  LogPM4MemoryWriteIfRequested("EVENT_WRITE_EXT", address,
+                               xe::load<uint32_t>(destination));
   trace_writer_.WriteMemoryWrite(CpuToGpu(address), sizeof(extents));
   return true;
 }

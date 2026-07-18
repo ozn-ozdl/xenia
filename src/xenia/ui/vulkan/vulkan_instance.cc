@@ -10,6 +10,7 @@
 #include "xenia/ui/vulkan/vulkan_instance.h"
 
 #include <cstdlib>
+#include <cstdint>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -35,6 +36,52 @@ DEFINE_bool(
     "Write Vulkan VK_EXT_debug_utils messages to the Xenia log, as opposed to "
     "the OS debug output.",
     "Vulkan");
+
+#if XE_PLATFORM_MAC
+DEFINE_int32(vulkan_moltenvk_synchronous_queue_submits, 0,
+             "macOS MoltenVK override for MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS "
+             "(-1 leaves the environment unchanged, 0 submits asynchronously, "
+             "1 submits synchronously).",
+             "Vulkan");
+
+DEFINE_int32(vulkan_moltenvk_fast_math_enabled, 1,
+             "macOS MoltenVK override for MVK_CONFIG_FAST_MATH_ENABLED "
+             "(-1 leaves the environment unchanged, 0 disables, 1 enables). "
+             "Defaults to 1 for reduced GPU math precision overhead.",
+             "Vulkan");
+
+DEFINE_int32(vulkan_moltenvk_prefill_metal_command_buffers, 1,
+             "macOS MoltenVK override for "
+             "MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS (-1 leaves the "
+             "environment unchanged, 0 disables, 1 enables). Defaults to 1 "
+             "on macOS to reduce per-encoder Metal command buffer "
+             "allocation overhead.",
+             "Vulkan");
+
+namespace {
+
+void SetMoltenVKBoolEnvironmentOverride(const char* name, int32_t value) {
+  if (value < 0) {
+    return;
+  }
+  const char* string_value = value ? "1" : "0";
+  setenv(name, string_value, 1);
+  XELOGI("MoltenVK configuration override: {}={}", name, string_value);
+}
+
+void ApplyMoltenVKEnvironmentOverrides() {
+  SetMoltenVKBoolEnvironmentOverride(
+      "MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS",
+      cvars::vulkan_moltenvk_synchronous_queue_submits);
+  SetMoltenVKBoolEnvironmentOverride("MVK_CONFIG_FAST_MATH_ENABLED",
+                                     cvars::vulkan_moltenvk_fast_math_enabled);
+  SetMoltenVKBoolEnvironmentOverride(
+      "MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS",
+      cvars::vulkan_moltenvk_prefill_metal_command_buffers);
+}
+
+}  // namespace
+#endif
 
 namespace xe {
 namespace ui {
@@ -79,6 +126,7 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(
   functions_loaded &= (ifn.name = PFN_##name(GetProcAddress( \
                            vulkan_instance->loader_, #name))) != nullptr;
 #elif XE_PLATFORM_MAC
+  ApplyMoltenVKEnvironmentOverrides();
   if (!std::getenv("VK_ICD_FILENAMES")) {
     constexpr const char* kHomebrewMoltenVKICD =
         "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json";

@@ -12,12 +12,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 #include "third_party/glslang/SPIRV/GLSL.std.450.h"
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/frame_trace.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
@@ -32,6 +35,8 @@
 #include "xenia/ui/vulkan/vulkan_util.h"
 
 constexpr const char* kDefaultVulkanRenderTargetPath = "";
+
+DECLARE_bool(vulkan_native_metal_resolves);
 
 DEFINE_string(
     render_target_path_vulkan, kDefaultVulkanRenderTargetPath,
@@ -58,8 +63,64 @@ namespace xe {
 namespace gpu {
 namespace vulkan {
 
+namespace {
+
+// Both the sampled-image and coordinate-local input attachment revisions have
+// produced resolve corruption on MoltenVK. Keep the experimental plumbing for
+// future investigation, but never select it even if the cvar is supplied.
+constexpr bool kDirectResolveInRenderPassSafe = false;
+
+enum DirectResolveDescriptorSet : uint32_t {
+  kDirectResolveDescriptorSetDest,
+  kDirectResolveDescriptorSetSource,
+
+  kDirectResolveDescriptorSetCount,
+  kDirectResolveDescriptorSetMaterializedTexture =
+      kDirectResolveDescriptorSetCount,
+  kDirectResolveMaterializeDescriptorSetCount,
+};
+
+struct DirectResolveFast32bppConstants {
+  draw_util::ResolveCopyShaderConstants copy;
+  uint32_t source_info;
+  uint32_t flags;
+  uint32_t source_sample;
+  uint32_t msaa_2x_sample_0;
+  uint32_t msaa_2x_sample_1;
+  uint32_t height;
+};
+
+constexpr uint32_t kDirectResolveInputFlagFast = 1u << 1;
+
+constexpr uint32_t kDirectResolveDepthFlagRoundDepth = 1u << 0;
+
+constexpr const char* kDirectResolveFallbackReasonNames[] = {
+    "draw_scaled",
+    "depth_disabled",
+    "depth_shader",
+    "fast_exp_bias",
+    "shader_32bpp",
+    "pipeline",
+    "msaa",
+    "color_format",
+    "dump_span",
+    "edram_wrap",
+    "multi_rt",
+    "missing_rt",
+    "depth_color_mismatch",
+    "source_depth",
+    "source_msaa",
+    "source_depth_format",
+    "source_format",
+    "source_wrap",
+    "source_pitch",
+};
+
+}  // namespace
+
 // Generated with `xb buildshaders`.
 namespace shaders {
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/fullscreen_cw_vs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/host_depth_store_1xmsaa_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/host_depth_store_2xmsaa_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/host_depth_store_4xmsaa_cs.h"
@@ -68,6 +129,17 @@ namespace shaders {
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_clear_32bpp_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_clear_64bpp_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_clear_64bpp_scaled_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_depth_fast_32bpp_1xmsaa_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_depth_fast_32bpp_4xmsaa_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_depth_fast_32bpp_msaa_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_fast_32bpp_1xmsaa_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_full_32bpp_1xmsaa_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_full_32bpp_2xmsaa_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_input_32bpp_1xmsaa_ps.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_materialize_rgb10a2_1xmsaa_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_materialize_rgb10a2_2xmsaa_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_materialize_rgba8_1xmsaa_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_materialize_rgba8_2xmsaa_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_fast_32bpp_1x2xmsaa_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_fast_32bpp_1x2xmsaa_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_fast_32bpp_4xmsaa_cs.h"
@@ -342,6 +414,19 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
     Shutdown();
     return false;
   }
+  descriptor_set_layout_create_info.bindingCount = 1;
+  descriptor_set_layout_bindings[0].descriptorType =
+      VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+  descriptor_set_layout_bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+  if (dfn.vkCreateDescriptorSetLayout(
+          device, &descriptor_set_layout_create_info, nullptr,
+          &descriptor_set_layout_input_attachment_) != VK_SUCCESS) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the input attachment "
+        "descriptor set layout");
+    Shutdown();
+    return false;
+  }
 
   // Descriptor set pools.
   // The pool sizes were chosen without a specific reason.
@@ -357,6 +442,12 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
       std::make_unique<ui::vulkan::SingleLayoutDescriptorSetPool>(
           vulkan_device, 256, 1, &descriptor_set_layout_size,
           descriptor_set_layout_sampled_image_x2_);
+  descriptor_set_layout_size.type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+  descriptor_set_layout_size.descriptorCount = 1;
+  descriptor_set_pool_input_attachment_ =
+      std::make_unique<ui::vulkan::SingleLayoutDescriptorSetPool>(
+          vulkan_device, 256, 1, &descriptor_set_layout_size,
+          descriptor_set_layout_input_attachment_);
 
   // EDRAM contents reinterpretation buffer.
   // 90 MB with 9x resolution scaling - within the minimum
@@ -515,6 +606,257 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
     vulkan_device->SetObjectName(VK_OBJECT_TYPE_PIPELINE, resolve_copy_pipeline,
                                  resolve_copy_shader_info.debug_name);
     resolve_copy_pipelines_[i] = resolve_copy_pipeline;
+  }
+
+  // Experimental direct FBO color resolve pipeline. It is gated by
+  // vulkan_direct_fbo_resolves and only handles a narrow fast path.
+  VkDescriptorSetLayout
+      resolve_direct_descriptor_set_layouts[kDirectResolveDescriptorSetCount] =
+          {};
+  resolve_direct_descriptor_set_layouts[kDirectResolveDescriptorSetDest] =
+      command_processor_.GetSingleTransientDescriptorLayout(
+          VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+              kStorageBufferCompute);
+  resolve_direct_descriptor_set_layouts[kDirectResolveDescriptorSetSource] =
+      descriptor_set_layout_sampled_image_;
+  VkPushConstantRange resolve_direct_push_constant_range;
+  resolve_direct_push_constant_range.stageFlags =
+      VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+  resolve_direct_push_constant_range.offset = 0;
+  resolve_direct_push_constant_range.size =
+      sizeof(DirectResolveFast32bppConstants);
+  VkPipelineLayoutCreateInfo resolve_direct_pipeline_layout_create_info;
+  resolve_direct_pipeline_layout_create_info.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+  resolve_direct_pipeline_layout_create_info.pNext = nullptr;
+  resolve_direct_pipeline_layout_create_info.flags = 0;
+  resolve_direct_pipeline_layout_create_info.setLayoutCount =
+      kDirectResolveDescriptorSetCount;
+  resolve_direct_pipeline_layout_create_info.pSetLayouts =
+      resolve_direct_descriptor_set_layouts;
+  resolve_direct_pipeline_layout_create_info.pushConstantRangeCount = 1;
+  resolve_direct_pipeline_layout_create_info.pPushConstantRanges =
+      &resolve_direct_push_constant_range;
+  if (dfn.vkCreatePipelineLayout(
+          device, &resolve_direct_pipeline_layout_create_info, nullptr,
+          &resolve_direct_pipeline_layout_) != VK_SUCCESS) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the direct FBO resolve "
+        "pipeline layout");
+    Shutdown();
+    return false;
+  }
+  VkDescriptorSetLayout resolve_direct_input_descriptor_set_layouts[] = {
+      resolve_direct_descriptor_set_layouts[kDirectResolveDescriptorSetDest],
+      descriptor_set_layout_input_attachment_,
+  };
+  resolve_direct_pipeline_layout_create_info.pSetLayouts =
+      resolve_direct_input_descriptor_set_layouts;
+  if (dfn.vkCreatePipelineLayout(
+          device, &resolve_direct_pipeline_layout_create_info, nullptr,
+          &resolve_direct_input_pipeline_layout_) != VK_SUCCESS) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the input attachment "
+        "resolve pipeline layout");
+    Shutdown();
+    return false;
+  }
+  resolve_direct_pipeline_layout_create_info.pSetLayouts =
+      resolve_direct_descriptor_set_layouts;
+  VkDescriptorSetLayout resolve_direct_materialize_descriptor_set_layouts
+      [kDirectResolveMaterializeDescriptorSetCount] = {};
+  resolve_direct_materialize_descriptor_set_layouts
+      [kDirectResolveDescriptorSetDest] = resolve_direct_descriptor_set_layouts
+          [kDirectResolveDescriptorSetDest];
+  resolve_direct_materialize_descriptor_set_layouts
+      [kDirectResolveDescriptorSetSource] =
+          resolve_direct_descriptor_set_layouts
+              [kDirectResolveDescriptorSetSource];
+  resolve_direct_materialize_descriptor_set_layouts
+      [kDirectResolveDescriptorSetMaterializedTexture] =
+          command_processor_.GetSingleTransientDescriptorLayout(
+              VulkanCommandProcessor::SingleTransientDescriptorLayout::
+                  kStorageImageCompute);
+  resolve_direct_pipeline_layout_create_info.setLayoutCount =
+      kDirectResolveMaterializeDescriptorSetCount;
+  resolve_direct_pipeline_layout_create_info.pSetLayouts =
+      resolve_direct_materialize_descriptor_set_layouts;
+  if (dfn.vkCreatePipelineLayout(
+          device, &resolve_direct_pipeline_layout_create_info, nullptr,
+          &resolve_direct_materialize_pipeline_layout_) != VK_SUCCESS) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the direct FBO texture "
+        "materialization pipeline layout");
+    Shutdown();
+    return false;
+  }
+  resolve_direct_pipeline_layout_create_info.setLayoutCount =
+      kDirectResolveDescriptorSetCount;
+  resolve_direct_pipeline_layout_create_info.pSetLayouts =
+      resolve_direct_descriptor_set_layouts;
+  resolve_direct_descriptor_set_layouts[kDirectResolveDescriptorSetSource] =
+      descriptor_set_layout_sampled_image_x2_;
+  if (dfn.vkCreatePipelineLayout(
+          device, &resolve_direct_pipeline_layout_create_info, nullptr,
+          &resolve_direct_depth_pipeline_layout_) != VK_SUCCESS) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the direct FBO depth "
+        "resolve pipeline layout");
+    Shutdown();
+    return false;
+  }
+  resolve_direct_fast_32bpp_1xmsaa_pipeline_ =
+      ui::vulkan::util::CreateComputePipeline(
+          vulkan_device, resolve_direct_pipeline_layout_,
+          shaders::resolve_direct_fast_32bpp_1xmsaa_cs,
+          sizeof(shaders::resolve_direct_fast_32bpp_1xmsaa_cs));
+  if (resolve_direct_fast_32bpp_1xmsaa_pipeline_ == VK_NULL_HANDLE) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the direct FBO resolve "
+        "pipeline");
+    Shutdown();
+    return false;
+  }
+  vulkan_device->SetObjectName(VK_OBJECT_TYPE_PIPELINE,
+                               resolve_direct_fast_32bpp_1xmsaa_pipeline_,
+                               "Direct FBO resolve fast 32bpp 1xMSAA");
+  resolve_direct_full_32bpp_1xmsaa_pipeline_ =
+      ui::vulkan::util::CreateComputePipeline(
+          vulkan_device, resolve_direct_pipeline_layout_,
+          shaders::resolve_direct_full_32bpp_1xmsaa_cs,
+          sizeof(shaders::resolve_direct_full_32bpp_1xmsaa_cs));
+  if (resolve_direct_full_32bpp_1xmsaa_pipeline_ == VK_NULL_HANDLE) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the direct FBO full 32bpp "
+        "resolve pipeline");
+    Shutdown();
+    return false;
+  }
+  vulkan_device->SetObjectName(VK_OBJECT_TYPE_PIPELINE,
+                               resolve_direct_full_32bpp_1xmsaa_pipeline_,
+                               "Direct FBO resolve full 32bpp 1xMSAA");
+  resolve_direct_full_32bpp_2xmsaa_pipeline_ =
+      ui::vulkan::util::CreateComputePipeline(
+          vulkan_device, resolve_direct_pipeline_layout_,
+          shaders::resolve_direct_full_32bpp_2xmsaa_cs,
+          sizeof(shaders::resolve_direct_full_32bpp_2xmsaa_cs));
+  if (resolve_direct_full_32bpp_2xmsaa_pipeline_ == VK_NULL_HANDLE) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the direct FBO full 32bpp "
+        "2xMSAA resolve pipeline");
+    Shutdown();
+    return false;
+  }
+  vulkan_device->SetObjectName(VK_OBJECT_TYPE_PIPELINE,
+                               resolve_direct_full_32bpp_2xmsaa_pipeline_,
+                               "Direct FBO resolve full 32bpp MSAA");
+  auto create_direct_materialize_pipeline =
+      [vulkan_device, this](VkPipeline& pipeline, const uint32_t* shader,
+                            size_t shader_size, const char* name) {
+        pipeline = ui::vulkan::util::CreateComputePipeline(
+            vulkan_device, resolve_direct_materialize_pipeline_layout_, shader,
+            shader_size);
+        if (pipeline == VK_NULL_HANDLE) {
+          XELOGE(
+              "VulkanRenderTargetCache: Failed to create direct FBO texture "
+              "materialization pipeline {}",
+              name);
+          return false;
+        }
+        vulkan_device->SetObjectName(VK_OBJECT_TYPE_PIPELINE, pipeline, name);
+        return true;
+      };
+  if (!create_direct_materialize_pipeline(
+          resolve_direct_materialize_full_32bpp_1xmsaa_pipeline_,
+          shaders::resolve_direct_materialize_rgba8_1xmsaa_cs,
+          sizeof(shaders::resolve_direct_materialize_rgba8_1xmsaa_cs),
+          "Direct FBO materialize RGBA8 1xMSAA") ||
+      !create_direct_materialize_pipeline(
+          resolve_direct_materialize_full_32bpp_2xmsaa_pipeline_,
+          shaders::resolve_direct_materialize_rgba8_2xmsaa_cs,
+          sizeof(shaders::resolve_direct_materialize_rgba8_2xmsaa_cs),
+          "Direct FBO materialize RGBA8 MSAA") ||
+      !create_direct_materialize_pipeline(
+          resolve_direct_materialize_rgb10a2_full_32bpp_1xmsaa_pipeline_,
+          shaders::resolve_direct_materialize_rgb10a2_1xmsaa_cs,
+          sizeof(shaders::resolve_direct_materialize_rgb10a2_1xmsaa_cs),
+          "Direct FBO materialize RGB10A2 1xMSAA") ||
+      !create_direct_materialize_pipeline(
+          resolve_direct_materialize_rgb10a2_full_32bpp_2xmsaa_pipeline_,
+          shaders::resolve_direct_materialize_rgb10a2_2xmsaa_cs,
+          sizeof(shaders::resolve_direct_materialize_rgb10a2_2xmsaa_cs),
+          "Direct FBO materialize RGB10A2 MSAA")) {
+    Shutdown();
+    return false;
+  }
+  resolve_direct_depth_fast_32bpp_1xmsaa_pipeline_ =
+      ui::vulkan::util::CreateComputePipeline(
+          vulkan_device, resolve_direct_depth_pipeline_layout_,
+          shaders::resolve_direct_depth_fast_32bpp_1xmsaa_cs,
+          sizeof(shaders::resolve_direct_depth_fast_32bpp_1xmsaa_cs));
+  if (resolve_direct_depth_fast_32bpp_1xmsaa_pipeline_ == VK_NULL_HANDLE) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the direct FBO depth "
+        "resolve pipeline");
+    Shutdown();
+    return false;
+  }
+  vulkan_device->SetObjectName(VK_OBJECT_TYPE_PIPELINE,
+                               resolve_direct_depth_fast_32bpp_1xmsaa_pipeline_,
+                               "Direct FBO resolve depth fast 32bpp 1xMSAA");
+  resolve_direct_depth_fast_32bpp_4xmsaa_pipeline_ =
+      ui::vulkan::util::CreateComputePipeline(
+          vulkan_device, resolve_direct_depth_pipeline_layout_,
+          shaders::resolve_direct_depth_fast_32bpp_4xmsaa_cs,
+          sizeof(shaders::resolve_direct_depth_fast_32bpp_4xmsaa_cs));
+  if (resolve_direct_depth_fast_32bpp_4xmsaa_pipeline_ == VK_NULL_HANDLE) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the direct FBO depth "
+        "resolve 4xMSAA pipeline");
+    Shutdown();
+    return false;
+  }
+  vulkan_device->SetObjectName(VK_OBJECT_TYPE_PIPELINE,
+                               resolve_direct_depth_fast_32bpp_4xmsaa_pipeline_,
+                               "Direct FBO resolve depth fast 32bpp 4xMSAA");
+  resolve_direct_depth_fast_32bpp_msaa_pipeline_ =
+      ui::vulkan::util::CreateComputePipeline(
+          vulkan_device, resolve_direct_depth_pipeline_layout_,
+          shaders::resolve_direct_depth_fast_32bpp_msaa_cs,
+          sizeof(shaders::resolve_direct_depth_fast_32bpp_msaa_cs));
+  if (resolve_direct_depth_fast_32bpp_msaa_pipeline_ == VK_NULL_HANDLE) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create the direct FBO depth "
+        "resolve MSAA pipeline");
+    Shutdown();
+    return false;
+  }
+  vulkan_device->SetObjectName(VK_OBJECT_TYPE_PIPELINE,
+                               resolve_direct_depth_fast_32bpp_msaa_pipeline_,
+                               "Direct FBO resolve depth fast 32bpp MSAA");
+
+  resolve_direct_render_vertex_shader_ = ui::vulkan::util::CreateShaderModule(
+      vulkan_device, shaders::fullscreen_cw_vs,
+      sizeof(shaders::fullscreen_cw_vs));
+  const std::pair<const uint32_t*, size_t> direct_resolve_render_shaders[] = {
+      {shaders::resolve_direct_input_32bpp_1xmsaa_ps,
+       sizeof(shaders::resolve_direct_input_32bpp_1xmsaa_ps)},
+  };
+  for (size_t i = 0; i < xe::countof(direct_resolve_render_shaders); ++i) {
+    resolve_direct_render_fragment_shaders_[i] =
+        ui::vulkan::util::CreateShaderModule(
+            vulkan_device, direct_resolve_render_shaders[i].first,
+            direct_resolve_render_shaders[i].second);
+  }
+  if (resolve_direct_render_vertex_shader_ == VK_NULL_HANDLE ||
+      std::find(std::begin(resolve_direct_render_fragment_shaders_),
+                std::end(resolve_direct_render_fragment_shaders_),
+                VK_NULL_HANDLE) !=
+          std::end(resolve_direct_render_fragment_shaders_)) {
+    XELOGE(
+        "VulkanRenderTargetCache: Failed to create in-render resolve shaders");
+    Shutdown();
+    return false;
   }
 
   // TODO(Triang3l): All paths (FSI).
@@ -951,6 +1293,14 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   }
   framebuffers_.clear();
 
+  for (const auto& pipeline_pair : resolve_direct_render_pipelines_) {
+    for (VkPipeline pipeline : pipeline_pair.second) {
+      if (pipeline != VK_NULL_HANDLE) {
+        dfn.vkDestroyPipeline(device, pipeline, nullptr);
+      }
+    }
+  }
+  resolve_direct_render_pipelines_.clear();
   last_update_render_pass_ = VK_NULL_HANDLE;
   for (const auto& render_pass_pair : render_passes_) {
     if (render_pass_pair.second != VK_NULL_HANDLE) {
@@ -965,6 +1315,51 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   }
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
                                          resolve_copy_pipeline_layout_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipeline, device,
+      resolve_direct_fast_32bpp_1xmsaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipeline, device,
+      resolve_direct_full_32bpp_1xmsaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipeline, device,
+      resolve_direct_full_32bpp_2xmsaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipeline, device,
+      resolve_direct_materialize_full_32bpp_1xmsaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipeline, device,
+      resolve_direct_materialize_full_32bpp_2xmsaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipeline, device,
+      resolve_direct_materialize_rgb10a2_full_32bpp_1xmsaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipeline, device,
+      resolve_direct_materialize_rgb10a2_full_32bpp_2xmsaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipeline, device,
+      resolve_direct_depth_fast_32bpp_1xmsaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipeline, device,
+      resolve_direct_depth_fast_32bpp_4xmsaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipeline, device,
+      resolve_direct_depth_fast_32bpp_msaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                         resolve_direct_depth_pipeline_layout_);
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyPipelineLayout, device,
+      resolve_direct_materialize_pipeline_layout_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                         resolve_direct_input_pipeline_layout_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                         resolve_direct_pipeline_layout_);
+  for (VkShaderModule& shader : resolve_direct_render_fragment_shaders_) {
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device,
+                                           shader);
+  }
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device,
+                                         resolve_direct_render_vertex_shader_);
 
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
                                          edram_storage_buffer_descriptor_pool_);
@@ -973,9 +1368,13 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
                                          edram_buffer_memory_);
 
+  descriptor_set_pool_input_attachment_.reset();
   descriptor_set_pool_sampled_image_x2_.reset();
   descriptor_set_pool_sampled_image_.reset();
 
+  ui::vulkan::util::DestroyAndNullHandle(
+      dfn.vkDestroyDescriptorSetLayout, device,
+      descriptor_set_layout_input_attachment_);
   ui::vulkan::util::DestroyAndNullHandle(
       dfn.vkDestroyDescriptorSetLayout, device,
       descriptor_set_layout_sampled_image_x2_);
@@ -1020,6 +1419,239 @@ void VulkanRenderTargetCache::CompletedSubmissionUpdated() {
     transfer_vertex_buffer_pool_->Reclaim(
         command_processor_.GetCompletedSubmission());
   }
+}
+
+void VulkanRenderTargetCache::BeginFrame() {
+  COUNT_profile_set("gpu/vulkan/rt/resolve_copy_dispatches_last_frame",
+                    resolve_copy_dispatches_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/resolve_copy_dispatch_groups_last_frame",
+                    resolve_copy_dispatch_groups_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/resolve_fsi_clear_dispatches_last_frame",
+                    resolve_fsi_clear_dispatches_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/resolve_fsi_clear_dispatch_groups_last_frame",
+      resolve_fsi_clear_dispatch_groups_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/host_depth_store_dispatches_last_frame",
+                    host_depth_store_dispatches_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/host_depth_store_dispatch_groups_last_frame",
+                    host_depth_store_dispatch_groups_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/dump_dispatches_last_frame",
+                    dump_dispatches_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/dump_dispatch_groups_last_frame",
+                    dump_dispatch_groups_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/dump_skips_last_frame",
+                    dump_skips_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/direct_resolve_candidates_last_frame",
+                    direct_resolve_candidates_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/direct_resolve_dispatches_last_frame",
+                    direct_resolve_dispatches_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/direct_resolve_fast_dispatches_last_frame",
+                    direct_resolve_fast_dispatches_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/direct_resolve_full_dispatches_last_frame",
+                    direct_resolve_full_dispatches_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_fast_4x_via_full_dispatches_last_frame",
+      direct_resolve_fast_4x_via_full_dispatches_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/direct_resolve_depth_dispatches_last_frame",
+                    direct_resolve_depth_dispatches_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_depth_4xmsaa_dispatches_last_frame",
+      direct_resolve_depth_4xmsaa_dispatches_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_no_clear_dispatches_last_frame",
+      direct_resolve_no_clear_dispatches_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_clear_depth_dispatches_last_frame",
+      direct_resolve_clear_depth_dispatches_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_clear_color_dispatches_last_frame",
+      direct_resolve_clear_color_dispatches_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_source_current_attachment_dispatches_last_"
+      "frame",
+      direct_resolve_source_current_attachment_dispatches_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_source_active_attachment_dispatches_last_"
+      "frame",
+      direct_resolve_source_active_attachment_dispatches_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_in_render_pass_dispatches_last_frame",
+      direct_resolve_in_render_pass_dispatches_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/direct_resolve_dispatch_groups_last_frame",
+                    direct_resolve_dispatch_groups_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/direct_resolve_fallbacks_last_frame",
+                    direct_resolve_fallbacks_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_materialization_attempts_last_frame",
+      direct_resolve_materialization_attempts_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/direct_resolve_materializations_last_frame",
+                    direct_resolve_materializations_this_frame_);
+  static uint64_t frame_counter_log_index = 0;
+  ++frame_counter_log_index;
+  uint32_t frame_counter_log_interval =
+      cvars::vulkan_log_frame_counters_interval;
+  if (frame_counter_log_interval == 0) {
+    frame_counter_log_interval = 1;
+  }
+  if (cvars::vulkan_log_frame_counters &&
+      frame_counter_log_index % frame_counter_log_interval == 0) {
+    XELOGI(
+        "VulkanFrameCounters[{}] rt resolve_copy_dispatches={} "
+        "resolve_copy_dispatch_groups={} resolve_fsi_clear_dispatches={} "
+        "resolve_fsi_clear_dispatch_groups={} host_depth_store_dispatches={} "
+        "host_depth_store_dispatch_groups={} dump_dispatches={} "
+        "dump_dispatch_groups={} dump_skips={} direct_candidates={} "
+        "direct_dispatches={} direct_fast_dispatches={} "
+        "direct_full_dispatches={} direct_fast_4x_via_full_dispatches={} "
+        "direct_depth_dispatches={} direct_depth_4xmsaa_dispatches={} "
+        "direct_no_clear_dispatches={} direct_clear_depth_dispatches={} "
+        "direct_clear_color_dispatches={} "
+        "direct_source_current_attachment_dispatches={} "
+        "direct_source_active_attachment_dispatches={} "
+        "direct_in_render_pass_dispatches={} "
+        "direct_dispatch_groups={} direct_resolve_consecutive={} "
+        "direct_fallbacks={} "
+        "direct_materialization_attempts={} direct_materializations={}",
+        frame_counter_log_index, resolve_copy_dispatches_this_frame_,
+        resolve_copy_dispatch_groups_this_frame_,
+        resolve_fsi_clear_dispatches_this_frame_,
+        resolve_fsi_clear_dispatch_groups_this_frame_,
+        host_depth_store_dispatches_this_frame_,
+        host_depth_store_dispatch_groups_this_frame_,
+        dump_dispatches_this_frame_, dump_dispatch_groups_this_frame_,
+        dump_skips_this_frame_, direct_resolve_candidates_this_frame_,
+        direct_resolve_dispatches_this_frame_,
+        direct_resolve_fast_dispatches_this_frame_,
+        direct_resolve_full_dispatches_this_frame_,
+        direct_resolve_fast_4x_via_full_dispatches_this_frame_,
+        direct_resolve_depth_dispatches_this_frame_,
+        direct_resolve_depth_4xmsaa_dispatches_this_frame_,
+        direct_resolve_no_clear_dispatches_this_frame_,
+        direct_resolve_clear_depth_dispatches_this_frame_,
+        direct_resolve_clear_color_dispatches_this_frame_,
+        direct_resolve_source_current_attachment_dispatches_this_frame_,
+        direct_resolve_source_active_attachment_dispatches_this_frame_,
+        direct_resolve_in_render_pass_dispatches_this_frame_,
+        direct_resolve_dispatch_groups_this_frame_,
+        direct_resolve_consecutive_batch_this_frame_,
+        direct_resolve_fallbacks_this_frame_,
+        direct_resolve_materialization_attempts_this_frame_,
+        direct_resolve_materializations_this_frame_);
+    if (!resolve_copy_dest_stats_this_frame_.empty()) {
+      std::vector<ResolveCopyDestFrameStats> resolve_copy_dest_stats_sorted =
+          resolve_copy_dest_stats_this_frame_;
+      std::sort(resolve_copy_dest_stats_sorted.begin(),
+                resolve_copy_dest_stats_sorted.end(),
+                [](const ResolveCopyDestFrameStats& a,
+                   const ResolveCopyDestFrameStats& b) {
+                  if (a.bytes != b.bytes) {
+                    return a.bytes > b.bytes;
+                  }
+                  if (a.count != b.count) {
+                    return a.count > b.count;
+                  }
+                  return a.dispatch_groups > b.dispatch_groups;
+                });
+      size_t resolve_copy_dest_top_count =
+          std::min<size_t>(8, resolve_copy_dest_stats_sorted.size());
+      for (size_t i = 0; i < resolve_copy_dest_top_count; ++i) {
+        const ResolveCopyDestFrameStats& stats =
+            resolve_copy_dest_stats_sorted[i];
+        XELOGI(
+            "VulkanFrameCounters[{}] resolve_top{} count={} bytes={} "
+            "groups={} base=0x{:08X} start=0x{:08X} length={} format={} "
+            "shader={} depth={}",
+            frame_counter_log_index, i + 1, stats.count, stats.bytes,
+            stats.dispatch_groups, stats.copy_dest_base,
+            stats.copy_dest_extent_start, stats.copy_dest_extent_length,
+            stats.copy_dest_format, stats.copy_shader, stats.copy_depth);
+      }
+    }
+    std::string direct_fallback_reason_summary;
+    for (size_t i = 0;
+         i < xe::countof(kDirectResolveFallbackReasonNames) &&
+         i < direct_resolve_fallback_reason_counts_this_frame_.size();
+         ++i) {
+      uint32_t count = direct_resolve_fallback_reason_counts_this_frame_[i];
+      if (!count) {
+        continue;
+      }
+      if (!direct_fallback_reason_summary.empty()) {
+        direct_fallback_reason_summary.push_back(' ');
+      }
+      direct_fallback_reason_summary.append(
+          kDirectResolveFallbackReasonNames[i]);
+      direct_fallback_reason_summary.push_back('=');
+      direct_fallback_reason_summary.append(std::to_string(count));
+    }
+    if (!direct_fallback_reason_summary.empty()) {
+      XELOGI("VulkanFrameCounters[{}] direct_fallback_reasons {}",
+             frame_counter_log_index, direct_fallback_reason_summary);
+    }
+  }
+  // RT-cache compute dispatch counts for the trace. Each dispatch is a Metal
+  // compute-encoder op; these are a major contributor to the per-frame
+  // encoder count alongside texture loads.
+  XE_TRACE_COUNTER("rt_resolve_copy_dispatches",
+                   resolve_copy_dispatches_this_frame_);
+  XE_TRACE_COUNTER("rt_resolve_fsi_clear_dispatches",
+                   resolve_fsi_clear_dispatches_this_frame_);
+  XE_TRACE_COUNTER("rt_host_depth_store_dispatches",
+                   host_depth_store_dispatches_this_frame_);
+  XE_TRACE_COUNTER("rt_dump_dispatches", dump_dispatches_this_frame_);
+  XE_TRACE_COUNTER("rt_dump_skips", dump_skips_this_frame_);
+  XE_TRACE_COUNTER("rt_direct_resolve_dispatches",
+                   direct_resolve_dispatches_this_frame_);
+  XE_TRACE_COUNTER("rt_direct_resolve_no_clear_dispatches",
+                   direct_resolve_no_clear_dispatches_this_frame_);
+  XE_TRACE_COUNTER("rt_direct_resolve_clear_depth_dispatches",
+                   direct_resolve_clear_depth_dispatches_this_frame_);
+  XE_TRACE_COUNTER("rt_direct_resolve_clear_color_dispatches",
+                   direct_resolve_clear_color_dispatches_this_frame_);
+  XE_TRACE_COUNTER(
+      "rt_direct_resolve_source_current_attachment_dispatches",
+      direct_resolve_source_current_attachment_dispatches_this_frame_);
+  XE_TRACE_COUNTER(
+      "rt_direct_resolve_source_active_attachment_dispatches",
+      direct_resolve_source_active_attachment_dispatches_this_frame_);
+  XE_TRACE_COUNTER("rt_direct_resolve_in_render_pass_dispatches",
+                   direct_resolve_in_render_pass_dispatches_this_frame_);
+  XE_TRACE_COUNTER("rt_direct_resolve_fallbacks",
+                   direct_resolve_fallbacks_this_frame_);
+  XE_TRACE_COUNTER("rt_direct_resolve_materializations",
+                   direct_resolve_materializations_this_frame_);
+  XE_TRACE_COUNTER("rt_direct_resolve_materialization_attempts",
+                   direct_resolve_materialization_attempts_this_frame_);
+  resolve_copy_dispatches_this_frame_ = 0;
+  resolve_copy_dispatch_groups_this_frame_ = 0;
+  resolve_fsi_clear_dispatches_this_frame_ = 0;
+  resolve_fsi_clear_dispatch_groups_this_frame_ = 0;
+  host_depth_store_dispatches_this_frame_ = 0;
+  host_depth_store_dispatch_groups_this_frame_ = 0;
+  dump_dispatches_this_frame_ = 0;
+  dump_dispatch_groups_this_frame_ = 0;
+  dump_skips_this_frame_ = 0;
+  direct_resolve_candidates_this_frame_ = 0;
+  direct_resolve_dispatches_this_frame_ = 0;
+  direct_resolve_consecutive_batch_this_frame_ = 0;
+  direct_resolve_fast_dispatches_this_frame_ = 0;
+  direct_resolve_full_dispatches_this_frame_ = 0;
+  direct_resolve_fast_4x_via_full_dispatches_this_frame_ = 0;
+  direct_resolve_depth_dispatches_this_frame_ = 0;
+  direct_resolve_depth_4xmsaa_dispatches_this_frame_ = 0;
+  direct_resolve_no_clear_dispatches_this_frame_ = 0;
+  direct_resolve_clear_depth_dispatches_this_frame_ = 0;
+  direct_resolve_clear_color_dispatches_this_frame_ = 0;
+  direct_resolve_source_current_attachment_dispatches_this_frame_ = 0;
+  direct_resolve_source_active_attachment_dispatches_this_frame_ = 0;
+  direct_resolve_in_render_pass_dispatches_this_frame_ = 0;
+  direct_resolve_dispatch_groups_this_frame_ = 0;
+  direct_resolve_fallbacks_this_frame_ = 0;
+  direct_resolve_materialization_attempts_this_frame_ = 0;
+  direct_resolve_materializations_this_frame_ = 0;
+  direct_resolve_fallback_reason_counts_this_frame_.fill(0);
+  resolve_copy_dest_stats_this_frame_.clear();
+  InvalidateDumpedEdramResolveRanges();
 }
 
 void VulkanRenderTargetCache::EndSubmission() {
@@ -1073,21 +1705,6 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
   // Copying.
   bool copied = false;
   if (resolve_info.copy_dest_extent_length) {
-    if (GetPath() == Path::kHostRenderTargets) {
-      // Dump the current contents of the render targets owning the affected
-      // range to edram_buffer_.
-      // TODO(Triang3l): Direct host render target -> shared memory resolve
-      // shaders for non-converting cases.
-      uint32_t dump_base;
-      uint32_t dump_row_length_used;
-      uint32_t dump_rows;
-      uint32_t dump_pitch;
-      resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used,
-                                        dump_rows, dump_pitch);
-      COUNT_profile_add("gpu/vulkan/resolve/fbo_edram_dumps", 1);
-      DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch);
-    }
-
     draw_util::ResolveCopyShaderConstants copy_shader_constants;
     uint32_t copy_group_count_x, copy_group_count_y;
     draw_util::ResolveCopyShaderIndex copy_shader = resolve_info.GetCopyShader(
@@ -1220,10 +1837,6 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
           // Submit the resolve.
           if (!scaled_buffer_ready) {
             // Regular unscaled - transition shared memory for write
-            shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite,
-                              std::pair<uint32_t, uint32_t>(
-                                  resolve_info.copy_dest_extent_start,
-                                  resolve_info.copy_dest_extent_length));
           } else {
             // Scaled - add barrier for the scaled resolve buffer
             // The buffer transitions from compute shader read (texture loading)
@@ -1249,58 +1862,111 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                   0, 0, nullptr, 1, &buffer_barrier, 0, nullptr);
             }
           }
-          UseEdramBuffer(EdramBufferUsage::kComputeRead);
-          command_processor_.BindExternalComputePipeline(
-              resolve_copy_pipelines_[size_t(copy_shader)]);
-          VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] = {};
-          descriptor_sets[kResolveCopyDescriptorSetEdram] =
-              edram_storage_buffer_descriptor_set_;
-          descriptor_sets[kResolveCopyDescriptorSetDest] = descriptor_set_dest;
-          command_buffer.CmdVkBindDescriptorSets(
-              VK_PIPELINE_BIND_POINT_COMPUTE, resolve_copy_pipeline_layout_, 0,
-              uint32_t(xe::countof(descriptor_sets)), descriptor_sets, 0,
-              nullptr);
-          if (draw_resolution_scaled) {
-            command_buffer.CmdVkPushConstants(
-                resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                sizeof(copy_shader_constants.dest_relative),
-                &copy_shader_constants.dest_relative);
-          } else {
-            // TODO(Triang3l): Proper dest_base in case of one 512 MB shared
-            // memory binding, or multiple shared memory bindings in case of
-            // splitting due to maxStorageBufferRange overflow.
-            copy_shader_constants.dest_base -=
-                uint32_t(write_descriptor_set_dest_buffer_info.offset);
-            command_buffer.CmdVkPushConstants(
-                resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                sizeof(copy_shader_constants), &copy_shader_constants);
-          }
-          command_processor_.SubmitBarriers(true);
-          COUNT_profile_add("gpu/vulkan/resolve/copy_dispatches", 1);
-          COUNT_profile_add("gpu/vulkan/resolve/copy_dispatch_groups",
-                            copy_group_count_x * copy_group_count_y);
-          command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y,
-                                       1);
 
-          // Add barrier after writing to scaled resolve buffer
-          if (scaled_buffer_ready) {
-            VkBuffer scaled_buffer =
-                texture_cache.GetCurrentScaledResolveBuffer();
-            if (scaled_buffer != VK_NULL_HANDLE) {
-              VkBufferMemoryBarrier buffer_barrier = {};
-              buffer_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-              buffer_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-              buffer_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-              buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-              buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-              buffer_barrier.buffer = scaled_buffer;
-              buffer_barrier.offset = 0;
-              buffer_barrier.size = VK_WHOLE_SIZE;
+          VulkanTextureCache::DirectResolveTextureTarget
+              direct_resolve_texture_target;
+          bool direct_resolve_done =
+              !scaled_buffer_ready &&
+              TryDirectFboResolve(
+                  resolve_info, copy_shader_constants, copy_shader,
+                  copy_group_count_x, copy_group_count_y, descriptor_set_dest,
+                  write_descriptor_set_dest_buffer_info, shared_memory,
+                  texture_cache, direct_resolve_texture_target);
+          if (!direct_resolve_done) {
+            if (!scaled_buffer_ready) {
+              shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite,
+                                std::pair<uint32_t, uint32_t>(
+                                    resolve_info.copy_dest_extent_start,
+                                    resolve_info.copy_dest_extent_length));
+            }
+            if (GetPath() == Path::kHostRenderTargets) {
+              // Dump the current contents of the render targets owning the
+              // affected range to edram_buffer_.
+              uint32_t dump_base;
+              uint32_t dump_row_length_used;
+              uint32_t dump_rows;
+              uint32_t dump_pitch;
+              resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used,
+                                                dump_rows, dump_pitch);
+              COUNT_profile_add("gpu/vulkan/resolve/fbo_edram_dumps", 1);
+              if (cvars::vulkan_resolve_skip_redundant_edram_dumps &&
+                  IsEdramResolveRangeDumped(dump_base, dump_row_length_used,
+                                            dump_rows, dump_pitch)) {
+                COUNT_profile_add("gpu/vulkan/resolve/fbo_edram_dump_skips", 1);
+                ++dump_skips_this_frame_;
+              } else {
+                DumpRenderTargets(dump_base, dump_row_length_used, dump_rows,
+                                  dump_pitch);
+              }
+            }
 
-              command_buffer.CmdVkPipelineBarrier(
-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1,
-                  &buffer_barrier, 0, nullptr);
+            UseEdramBuffer(EdramBufferUsage::kComputeRead);
+            command_processor_.BindExternalComputePipeline(
+                resolve_copy_pipelines_[size_t(copy_shader)]);
+            VkDescriptorSet descriptor_sets[kResolveCopyDescriptorSetCount] =
+                {};
+            descriptor_sets[kResolveCopyDescriptorSetEdram] =
+                edram_storage_buffer_descriptor_set_;
+            descriptor_sets[kResolveCopyDescriptorSetDest] =
+                descriptor_set_dest;
+            command_buffer.CmdVkBindDescriptorSets(
+                VK_PIPELINE_BIND_POINT_COMPUTE, resolve_copy_pipeline_layout_,
+                0, uint32_t(xe::countof(descriptor_sets)), descriptor_sets, 0,
+                nullptr);
+            if (draw_resolution_scaled) {
+              command_buffer.CmdVkPushConstants(
+                  resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                  sizeof(copy_shader_constants.dest_relative),
+                  &copy_shader_constants.dest_relative);
+            } else {
+              // TODO(Triang3l): Proper dest_base in case of one 512 MB shared
+              // memory binding, or multiple shared memory bindings in case of
+              // splitting due to maxStorageBufferRange overflow.
+              copy_shader_constants.dest_base -=
+                  uint32_t(write_descriptor_set_dest_buffer_info.offset);
+              command_buffer.CmdVkPushConstants(
+                  resolve_copy_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                  sizeof(copy_shader_constants), &copy_shader_constants);
+            }
+            command_processor_.SubmitBarriers(
+                true, VulkanCommandProcessor::BarrierSubmitSource::
+                          kRenderTargetCache);
+            COUNT_profile_add("gpu/vulkan/resolve/copy_dispatches", 1);
+            COUNT_profile_add("gpu/vulkan/resolve/copy_dispatch_groups",
+                              copy_group_count_x * copy_group_count_y);
+            ++resolve_copy_dispatches_this_frame_;
+            resolve_copy_dispatch_groups_this_frame_ +=
+                uint64_t(copy_group_count_x) * copy_group_count_y;
+            RecordResolveCopyDest(
+                resolve_info.copy_dest_base,
+                resolve_info.copy_dest_extent_start,
+                resolve_info.copy_dest_extent_length,
+                uint32_t(resolve_info.copy_dest_info.copy_dest_format),
+                uint32_t(copy_shader), resolve_info.IsCopyingDepth(),
+                uint64_t(copy_group_count_x) * copy_group_count_y);
+            command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y,
+                                         1);
+
+            // Add barrier after writing to scaled resolve buffer
+            if (scaled_buffer_ready) {
+              VkBuffer scaled_buffer =
+                  texture_cache.GetCurrentScaledResolveBuffer();
+              if (scaled_buffer != VK_NULL_HANDLE) {
+                VkBufferMemoryBarrier buffer_barrier = {};
+                buffer_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                buffer_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                buffer_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                buffer_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                buffer_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                buffer_barrier.buffer = scaled_buffer;
+                buffer_barrier.offset = 0;
+                buffer_barrier.size = VK_WHOLE_SIZE;
+
+                command_buffer.CmdVkPipelineBarrier(
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1,
+                    &buffer_barrier, 0, nullptr);
+              }
             }
           }
 
@@ -1308,6 +1974,8 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
           texture_cache.MarkRangeAsResolved(
               resolve_info.copy_dest_extent_start,
               resolve_info.copy_dest_extent_length);
+          texture_cache.CommitDirectResolveTexture(
+              direct_resolve_texture_target);
           written_address_out = resolve_info.copy_dest_extent_start;
           written_length_out = resolve_info.copy_dest_extent_length;
           copied = true;
@@ -1341,6 +2009,7 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
           PerformTransfersAndResolveClears(2, clear_render_targets,
                                            clear_transfers_, clear_values,
                                            &clear_rectangle);
+          InvalidateDumpedEdramResolveRanges();
         }
         cleared = true;
       } break;
@@ -1366,8 +2035,13 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
           command_buffer.CmdVkPushConstants(
               resolve_fsi_clear_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
               0, sizeof(depth_clear_constants), &depth_clear_constants);
-          command_processor_.SubmitBarriers(true);
+          command_processor_.SubmitBarriers(
+              true,
+              VulkanCommandProcessor::BarrierSubmitSource::kRenderTargetCache);
           COUNT_profile_add("gpu/vulkan/resolve/fsi_clear_dispatches", 1);
+          ++resolve_fsi_clear_dispatches_this_frame_;
+          resolve_fsi_clear_dispatch_groups_this_frame_ +=
+              uint64_t(clear_group_count.first) * clear_group_count.second;
           command_buffer.CmdVkDispatch(clear_group_count.first,
                                        clear_group_count.second, 1);
         }
@@ -1391,8 +2065,13 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                 resolve_fsi_clear_pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
                 0, sizeof(color_clear_constants), &color_clear_constants);
           }
-          command_processor_.SubmitBarriers(true);
+          command_processor_.SubmitBarriers(
+              true,
+              VulkanCommandProcessor::BarrierSubmitSource::kRenderTargetCache);
           COUNT_profile_add("gpu/vulkan/resolve/fsi_clear_dispatches", 1);
+          ++resolve_fsi_clear_dispatches_this_frame_;
+          resolve_fsi_clear_dispatch_groups_this_frame_ +=
+              uint64_t(clear_group_count.first) * clear_group_count.second;
           command_buffer.CmdVkDispatch(clear_group_count.first,
                                        clear_group_count.second, 1);
         }
@@ -1412,11 +2091,14 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
 bool VulkanRenderTargetCache::Update(
     bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask, const Shader& vertex_shader) {
+  XE_TRACE_SCOPED("gpu", "RTCache::Update");
   if (!RenderTargetCache::Update(is_rasterization_done,
                                  normalized_depth_control,
                                  normalized_color_mask, vertex_shader)) {
     return false;
   }
+
+  ++resolve_batch_id_;
 
   auto rb_surface_info = register_file().Get<reg::RB_SURFACE_INFO>();
   if (cvars::vulkan_debug_force_1x_msaa) {
@@ -1430,6 +2112,9 @@ bool VulkanRenderTargetCache::Update(
 
   switch (GetPath()) {
     case Path::kHostRenderTargets: {
+      render_pass_key.direct_resolve_subpass =
+          kDirectResolveInRenderPassSafe &&
+          cvars::vulkan_direct_fbo_resolve_in_render_pass;
       RenderTarget* const* depth_and_color_render_targets =
           last_update_accumulated_render_targets();
 
@@ -1509,6 +2194,9 @@ bool VulkanRenderTargetCache::Update(
       last_update_framebuffer_ = framebuffer;
 
       // Transition the used render targets.
+      if (render_pass_key.depth_and_color_used) {
+        InvalidateDumpedEdramResolveRanges();
+      }
       for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
         RenderTarget* rt = depth_and_color_render_targets[i];
         if (!rt) {
@@ -1521,6 +2209,7 @@ bool VulkanRenderTargetCache::Update(
         VulkanRenderTarget::GetDrawUsage(i == 0, &rt_dst_stage_mask,
                                          &rt_dst_access_mask, &rt_new_layout);
         command_processor_.PushImageMemoryBarrier(
+            VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
             vulkan_rt.image(),
             ui::vulkan::util::InitializeSubresourceRange(
                 i ? VK_IMAGE_ASPECT_COLOR_BIT
@@ -1636,19 +2325,42 @@ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(
       (key.depth_and_color_used & 0b1) ? 0 : VK_ATTACHMENT_UNUSED;
   depth_stencil_attachment.layout = VulkanRenderTarget::kDepthDrawLayout;
 
-  VkSubpassDescription subpass;
-  subpass.flags = 0;
-  subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-  subpass.inputAttachmentCount = 0;
-  subpass.pInputAttachments = nullptr;
-  subpass.colorAttachmentCount =
+  VkSubpassDescription subpasses[2] = {};
+  VkSubpassDescription& draw_subpass = subpasses[0];
+  draw_subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+  draw_subpass.colorAttachmentCount =
       32 - xe::lzcnt(uint32_t(key.depth_and_color_used >> 1));
-  subpass.pColorAttachments = color_attachments;
-  subpass.pResolveAttachments = nullptr;
-  subpass.pDepthStencilAttachment =
+  draw_subpass.pColorAttachments = color_attachments;
+  draw_subpass.pDepthStencilAttachment =
       (key.depth_and_color_used & 0b1) ? &depth_stencil_attachment : nullptr;
-  subpass.preserveAttachmentCount = 0;
-  subpass.pPreserveAttachments = nullptr;
+
+  VkAttachmentReference
+      resolve_input_attachments[xenos::kMaxColorRenderTargets];
+  uint32_t resolve_input_attachment_count = 0;
+  uint32_t resolve_preserve_attachments[1 + xenos::kMaxColorRenderTargets];
+  uint32_t resolve_preserve_attachment_count = 0;
+  if (key.direct_resolve_subpass) {
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      if (color_attachments[i].attachment == VK_ATTACHMENT_UNUSED) {
+        continue;
+      }
+      resolve_input_attachments[resolve_input_attachment_count].attachment =
+          color_attachments[i].attachment;
+      resolve_input_attachments[resolve_input_attachment_count].layout =
+          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      ++resolve_input_attachment_count;
+    }
+    if (depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED) {
+      resolve_preserve_attachments[resolve_preserve_attachment_count++] =
+          depth_stencil_attachment.attachment;
+    }
+    VkSubpassDescription& resolve_subpass = subpasses[1];
+    resolve_subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    resolve_subpass.inputAttachmentCount = resolve_input_attachment_count;
+    resolve_subpass.pInputAttachments = resolve_input_attachments;
+    resolve_subpass.preserveAttachmentCount = resolve_preserve_attachment_count;
+    resolve_subpass.pPreserveAttachments = resolve_preserve_attachments;
+  }
 
   VkPipelineStageFlags dependency_stage_mask = 0;
   VkAccessFlags dependency_access_mask = 0;
@@ -1660,7 +2372,7 @@ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(
     dependency_stage_mask |= VulkanRenderTarget::kColorDrawStageMask;
     dependency_access_mask |= VulkanRenderTarget::kColorDrawAccessMask;
   }
-  VkSubpassDependency subpass_dependencies[2];
+  VkSubpassDependency subpass_dependencies[3] = {};
   subpass_dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
   subpass_dependencies[0].dstSubpass = 0;
   subpass_dependencies[0].srcStageMask = dependency_stage_mask;
@@ -1669,12 +2381,38 @@ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(
   subpass_dependencies[0].dstAccessMask = dependency_access_mask;
   subpass_dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
   subpass_dependencies[1].srcSubpass = 0;
-  subpass_dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-  subpass_dependencies[1].srcStageMask = dependency_stage_mask;
-  subpass_dependencies[1].dstStageMask = dependency_stage_mask;
-  subpass_dependencies[1].srcAccessMask = dependency_access_mask;
-  subpass_dependencies[1].dstAccessMask = dependency_access_mask;
+  subpass_dependencies[1].dstSubpass =
+      key.direct_resolve_subpass ? 1 : VK_SUBPASS_EXTERNAL;
+  subpass_dependencies[1].srcStageMask =
+      dependency_stage_mask |
+      (key.direct_resolve_subpass ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0);
+  subpass_dependencies[1].dstStageMask =
+      key.direct_resolve_subpass ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                                 : dependency_stage_mask;
+  subpass_dependencies[1].srcAccessMask =
+      dependency_access_mask |
+      (key.direct_resolve_subpass
+           ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+           : 0);
+  subpass_dependencies[1].dstAccessMask =
+      key.direct_resolve_subpass
+          ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+          : dependency_access_mask;
   subpass_dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+  if (key.direct_resolve_subpass) {
+    subpass_dependencies[2].srcSubpass = 1;
+    subpass_dependencies[2].dstSubpass = VK_SUBPASS_EXTERNAL;
+    subpass_dependencies[2].srcStageMask =
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    subpass_dependencies[2].dstStageMask =
+        dependency_stage_mask | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    subpass_dependencies[2].srcAccessMask =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    subpass_dependencies[2].dstAccessMask = dependency_access_mask |
+                                            VK_ACCESS_SHADER_READ_BIT |
+                                            VK_ACCESS_SHADER_WRITE_BIT;
+    subpass_dependencies[2].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+  }
 
   VkRenderPassCreateInfo render_pass_create_info;
   render_pass_create_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -1683,11 +2421,10 @@ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(
   render_pass_create_info.attachmentCount =
       xe::bit_count(key.depth_and_color_used);
   render_pass_create_info.pAttachments = attachments;
-  render_pass_create_info.subpassCount = 1;
-  render_pass_create_info.pSubpasses = &subpass;
+  render_pass_create_info.subpassCount = key.direct_resolve_subpass ? 2 : 1;
+  render_pass_create_info.pSubpasses = subpasses;
   render_pass_create_info.dependencyCount =
-      key.depth_and_color_used ? uint32_t(xe::countof(subpass_dependencies))
-                               : 0;
+      key.depth_and_color_used ? (key.direct_resolve_subpass ? 3 : 2) : 0;
   render_pass_create_info.pDependencies = subpass_dependencies;
 
   const ui::vulkan::VulkanDevice* const vulkan_device =
@@ -1792,6 +2529,10 @@ VulkanRenderTargetCache::VulkanRenderTarget::~VulkanRenderTarget() {
           ? *render_target_cache_.descriptor_set_pool_sampled_image_x2_
           : *render_target_cache_.descriptor_set_pool_sampled_image_;
   descriptor_set_pool.Free(descriptor_set_index_transfer_source_);
+  if (descriptor_set_index_input_attachment_ != SIZE_MAX) {
+    render_target_cache_.descriptor_set_pool_input_attachment_->Free(
+        descriptor_set_index_input_attachment_);
+  }
   if (view_color_transfer_separate_ != VK_NULL_HANDLE) {
     dfn.vkDestroyImageView(device, view_color_transfer_separate_, nullptr);
   }
@@ -1877,11 +2618,19 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(
            key.is_depth ? "depth" : "color", key.resource_format);
     return nullptr;
   }
+  const bool export_metal_texture =
+#if XE_PLATFORM_MAC
+      cvars::vulkan_native_metal_resolves &&
+      vulkan_device->extensions().ext_EXT_metal_objects;
+#else
+      false;
+#endif
   VkImage image;
   VkDeviceMemory memory;
   if (!ui::vulkan::util::CreateDedicatedAllocationImage(
           vulkan_device, image_create_info,
-          ui::vulkan::util::MemoryPurpose::kDeviceLocal, image, memory)) {
+          ui::vulkan::util::MemoryPurpose::kDeviceLocal, image, memory, nullptr,
+          nullptr, export_metal_texture)) {
     XELOGE(
         "VulkanRenderTarget: Failed to create a {}x{} {}xMSAA {} render target "
         "image",
@@ -2029,10 +2778,43 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(
   dfn.vkUpdateDescriptorSets(device, key.is_depth ? 2 : 1, descriptor_set_write,
                              0, nullptr);
 
+  size_t descriptor_set_index_input_attachment = SIZE_MAX;
+  if (!key.is_depth) {
+    descriptor_set_index_input_attachment =
+        descriptor_set_pool_input_attachment_->Allocate();
+    if (descriptor_set_index_input_attachment == SIZE_MAX) {
+      XELOGE(
+          "VulkanRenderTargetCache: Failed to allocate an input attachment "
+          "descriptor for a color render target");
+      descriptor_set_pool.Free(descriptor_set_index_transfer_source);
+      if (view_color_transfer_separate != VK_NULL_HANDLE) {
+        dfn.vkDestroyImageView(device, view_color_transfer_separate, nullptr);
+      }
+      dfn.vkDestroyImageView(device, view_depth_color, nullptr);
+      dfn.vkDestroyImage(device, image, nullptr);
+      dfn.vkFreeMemory(device, memory, nullptr);
+      return nullptr;
+    }
+    VkDescriptorImageInfo input_attachment_info = {};
+    input_attachment_info.imageView = view_depth_color;
+    input_attachment_info.imageLayout =
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet input_attachment_write = {};
+    input_attachment_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    input_attachment_write.dstSet = descriptor_set_pool_input_attachment_->Get(
+        descriptor_set_index_input_attachment);
+    input_attachment_write.dstBinding = 0;
+    input_attachment_write.descriptorCount = 1;
+    input_attachment_write.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    input_attachment_write.pImageInfo = &input_attachment_info;
+    dfn.vkUpdateDescriptorSets(device, 1, &input_attachment_write, 0, nullptr);
+  }
+
   return new VulkanRenderTarget(key, *this, image, memory, view_depth_color,
                                 view_depth_stencil, view_stencil,
                                 view_color_transfer_separate,
-                                descriptor_set_index_transfer_source);
+                                descriptor_set_index_transfer_source,
+                                descriptor_set_index_input_attachment);
 }
 
 bool VulkanRenderTargetCache::IsHostDepthEncodingDifferent(
@@ -2096,6 +2878,7 @@ void VulkanRenderTargetCache::UseEdramBuffer(EdramBufferUsage new_usage) {
                            src_access_mask);
   GetEdramBufferUsageMasks(new_usage, dst_stage_mask, dst_access_mask);
   if (command_processor_.PushBufferMemoryBarrier(
+          VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
           edram_buffer_, 0, VK_WHOLE_SIZE, src_stage_mask, dst_stage_mask,
           src_access_mask, dst_access_mask)) {
     // Resetting edram_buffer_modification_status_ only if the barrier has been
@@ -2145,6 +2928,7 @@ void VulkanRenderTargetCache::CommitEdramBufferShaderWrites(
   GetEdramBufferUsageMasks(edram_buffer_usage_, stage_mask, access_mask);
   assert_not_zero(access_mask & VK_ACCESS_SHADER_WRITE_BIT);
   command_processor_.PushBufferMemoryBarrier(
+      VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
       edram_buffer_, 0, VK_WHOLE_SIZE, stage_mask, stage_mask, access_mask,
       access_mask, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
   edram_buffer_modification_status_ =
@@ -4595,6 +5379,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
     const std::vector<Transfer>* render_target_transfers,
     const uint64_t* render_target_resolve_clear_values,
     const Transfer::Rectangle* resolve_clear_rectangle) {
+  XE_TRACE_SCOPED("gpu", "RTTransfersAndResolveClears");
   assert_true(GetPath() == Path::kHostRenderTargets);
 
   const ui::vulkan::VulkanDevice* const vulkan_device =
@@ -4673,6 +5458,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         // Always transitioning both depth and stencil, not storing separate
         // usage flags for depth and stencil.
         command_processor_.PushImageMemoryBarrier(
+            VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
             dest_vulkan_rt.image(),
             ui::vulkan::util::InitializeSubresourceRange(
                 VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT),
@@ -4694,7 +5480,9 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           resolve_clear_rectangle);
       assert_not_zero(transfer_rectangle_count);
       if (!host_depth_store_barriers_submitted) {
-        command_processor_.SubmitBarriers(true);
+        command_processor_.SubmitBarriers(
+            true,
+            VulkanCommandProcessor::BarrierSubmitSource::kRenderTargetCache);
         host_depth_store_barriers_submitted = true;
       }
       HostDepthStoreRectangleConstant host_depth_store_rectangle_constant;
@@ -4708,6 +5496,9 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
             uint32_t(offsetof(HostDepthStoreConstants, rectangle)),
             sizeof(host_depth_store_rectangle_constant),
             &host_depth_store_rectangle_constant);
+        ++host_depth_store_dispatches_this_frame_;
+        host_depth_store_dispatch_groups_this_frame_ +=
+            uint64_t(group_count_x) * group_count_y;
         command_buffer.CmdVkDispatch(group_count_x, group_count_y, 1);
         MarkEdramBufferModified();
       }
@@ -4757,6 +5548,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       dest_vulkan_rt.GetDrawUsage(&dest_dst_stage_mask, &dest_dst_access_mask,
                                   &dest_new_layout);
       command_processor_.PushImageMemoryBarrier(
+          VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
           dest_vulkan_rt.image(),
           ui::vulkan::util::InitializeSubresourceRange(
               dest_vulkan_rt.key().is_depth
@@ -4789,6 +5581,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         auto& source_vulkan_rt =
             *static_cast<VulkanRenderTarget*>(transfer.source);
         command_processor_.PushImageMemoryBarrier(
+            VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
             source_vulkan_rt.image(),
             ui::vulkan::util::InitializeSubresourceRange(
                 source_vulkan_rt.key().is_depth
@@ -4807,6 +5600,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         auto& host_depth_source_vulkan_rt =
             *static_cast<VulkanRenderTarget*>(transfer.host_depth_source);
         command_processor_.PushImageMemoryBarrier(
+            VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
             host_depth_source_vulkan_rt.image(),
             ui::vulkan::util::InitializeSubresourceRange(
                 VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT),
@@ -4860,6 +5654,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       dest_vulkan_rt.GetDrawUsage(&dest_dst_stage_mask, &dest_dst_access_mask,
                                   &dest_new_layout);
       command_processor_.PushImageMemoryBarrier(
+          VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
           dest_vulkan_rt.image(),
           ui::vulkan::util::InitializeSubresourceRange(
               dest_rt_key.is_depth
@@ -5022,6 +5817,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         auto& source_vulkan_rt =
             *static_cast<VulkanRenderTarget*>(it->transfer.source);
         command_processor_.PushImageMemoryBarrier(
+            VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
             source_vulkan_rt.image(),
             ui::vulkan::util::InitializeSubresourceRange(
                 source_vulkan_rt.key().is_depth
@@ -5045,6 +5841,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           } else {
             // Reading host depth from the texture.
             command_processor_.PushImageMemoryBarrier(
+                VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
                 host_depth_source_vulkan_rt->image(),
                 ui::vulkan::util::InitializeSubresourceRange(
                     VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT),
@@ -6052,6 +6849,587 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
   return pipeline;
 }
 
+VkPipeline VulkanRenderTargetCache::GetDirectResolveRenderPipeline(
+    RenderPassKey render_pass_key, DirectResolveRenderPipeline pipeline_index) {
+  if (!render_pass_key.direct_resolve_subpass) {
+    return VK_NULL_HANDLE;
+  }
+  auto [it, inserted] = resolve_direct_render_pipelines_.try_emplace(
+      render_pass_key,
+      std::array<VkPipeline, size_t(DirectResolveRenderPipeline::kCount)>{});
+  VkPipeline& pipeline = it->second[size_t(pipeline_index)];
+  if (pipeline != VK_NULL_HANDLE) {
+    return pipeline;
+  }
+  VkRenderPass render_pass = GetHostRenderTargetsRenderPass(render_pass_key);
+  if (render_pass == VK_NULL_HANDLE) {
+    return VK_NULL_HANDLE;
+  }
+
+  VkPipelineShaderStageCreateInfo stages[2] = {};
+  stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+  stages[0].module = resolve_direct_render_vertex_shader_;
+  stages[0].pName = "main";
+  stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+  stages[1].module =
+      resolve_direct_render_fragment_shaders_[size_t(pipeline_index)];
+  stages[1].pName = "main";
+  VkPipelineVertexInputStateCreateInfo vertex_input = {};
+  vertex_input.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+  VkPipelineInputAssemblyStateCreateInfo input_assembly = {};
+  input_assembly.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+  input_assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  VkPipelineViewportStateCreateInfo viewport = {};
+  viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+  viewport.viewportCount = 1;
+  viewport.scissorCount = 1;
+  VkPipelineRasterizationStateCreateInfo rasterization = {};
+  rasterization.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+  rasterization.polygonMode = VK_POLYGON_MODE_FILL;
+  rasterization.cullMode = VK_CULL_MODE_NONE;
+  rasterization.frontFace = VK_FRONT_FACE_CLOCKWISE;
+  rasterization.lineWidth = 1.0f;
+  VkPipelineMultisampleStateCreateInfo multisample = {};
+  multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+  multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+  VkPipelineDepthStencilStateCreateInfo depth_stencil = {};
+  depth_stencil.sType =
+      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+  VkPipelineColorBlendStateCreateInfo color_blend = {};
+  color_blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+  VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT,
+                                     VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo dynamic = {};
+  dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+  dynamic.dynamicStateCount = uint32_t(xe::countof(dynamic_states));
+  dynamic.pDynamicStates = dynamic_states;
+  VkGraphicsPipelineCreateInfo create_info = {};
+  create_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+  create_info.stageCount = uint32_t(xe::countof(stages));
+  create_info.pStages = stages;
+  create_info.pVertexInputState = &vertex_input;
+  create_info.pInputAssemblyState = &input_assembly;
+  create_info.pViewportState = &viewport;
+  create_info.pRasterizationState = &rasterization;
+  create_info.pMultisampleState = &multisample;
+  create_info.pDepthStencilState = &depth_stencil;
+  create_info.pColorBlendState = &color_blend;
+  create_info.pDynamicState = &dynamic;
+  create_info.layout = resolve_direct_input_pipeline_layout_;
+  create_info.renderPass = render_pass;
+  create_info.subpass = 1;
+  const ui::vulkan::VulkanDevice* vulkan_device =
+      command_processor_.GetVulkanDevice();
+  if (vulkan_device->functions().vkCreateGraphicsPipelines(
+          vulkan_device->device(), VK_NULL_HANDLE, 1, &create_info, nullptr,
+          &pipeline) != VK_SUCCESS) {
+    pipeline = VK_NULL_HANDLE;
+  }
+  return pipeline;
+}
+
+bool VulkanRenderTargetCache::TryDirectFboResolve(
+    const draw_util::ResolveInfo& resolve_info,
+    const draw_util::ResolveCopyShaderConstants& copy_shader_constants,
+    draw_util::ResolveCopyShaderIndex copy_shader, uint32_t group_count_x,
+    uint32_t group_count_y, VkDescriptorSet descriptor_set_dest,
+    const VkDescriptorBufferInfo& write_descriptor_set_dest_buffer_info,
+    VulkanSharedMemory& shared_memory, VulkanTextureCache& texture_cache,
+    VulkanTextureCache::DirectResolveTextureTarget& texture_target_out) {
+  texture_target_out = VulkanTextureCache::DirectResolveTextureTarget();
+  if (!cvars::vulkan_direct_fbo_resolves ||
+      GetPath() != Path::kHostRenderTargets) {
+    return false;
+  }
+
+  ++direct_resolve_candidates_this_frame_;
+  auto should_log_direct_resolve = [this]() {
+    if (!cvars::vulkan_direct_fbo_resolve_log) {
+      return false;
+    }
+    uint32_t log_limit = cvars::vulkan_direct_fbo_resolve_log_limit;
+    if (log_limit && direct_resolve_log_entries_ >= log_limit) {
+      return false;
+    }
+    ++direct_resolve_log_entries_;
+    return true;
+  };
+  auto fallback = [this, &should_log_direct_resolve](
+                      DirectResolveFallbackReason reason_id,
+                      const char* reason) {
+    ++direct_resolve_fallbacks_this_frame_;
+    size_t reason_index = size_t(reason_id);
+    if (reason_index <
+        direct_resolve_fallback_reason_counts_this_frame_.size()) {
+      ++direct_resolve_fallback_reason_counts_this_frame_[reason_index];
+    }
+    if (should_log_direct_resolve()) {
+      XELOGI("Direct FBO resolve fallback: {}", reason);
+    }
+    return false;
+  };
+
+  if (IsDrawResolutionScaled()) {
+    return fallback(DirectResolveFallbackReason::kDrawResolutionScaled,
+                    "draw resolution scaled");
+  }
+  const bool is_depth = resolve_info.IsCopyingDepth();
+  const draw_util::ResolveEdramInfo& source_edram_info =
+      is_depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
+  VkPipeline direct_pipeline = VK_NULL_HANDLE;
+  VkPipelineLayout direct_pipeline_layout = resolve_direct_pipeline_layout_;
+  const char* direct_pipeline_name = nullptr;
+  bool direct_fast_4x_via_full = false;
+  if (is_depth) {
+    if (!cvars::vulkan_direct_fbo_depth_resolves) {
+      return fallback(DirectResolveFallbackReason::kDepthDirectDisabled,
+                      "depth direct disabled");
+    }
+    switch (copy_shader) {
+      case draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA:
+        direct_pipeline =
+            source_edram_info.msaa_samples == xenos::MsaaSamples::k1X
+                ? resolve_direct_depth_fast_32bpp_1xmsaa_pipeline_
+                : resolve_direct_depth_fast_32bpp_msaa_pipeline_;
+        direct_pipeline_layout = resolve_direct_depth_pipeline_layout_;
+        direct_pipeline_name =
+            source_edram_info.msaa_samples == xenos::MsaaSamples::k1X
+                ? "depth32_1x"
+                : "depth32_msaa";
+        break;
+      case draw_util::ResolveCopyShaderIndex::kFast32bpp4xMSAA:
+        direct_pipeline = resolve_direct_depth_fast_32bpp_msaa_pipeline_;
+        direct_pipeline_layout = resolve_direct_depth_pipeline_layout_;
+        direct_pipeline_name = "depth32_msaa";
+        break;
+      default:
+        return fallback(DirectResolveFallbackReason::kUnsupportedDepthShader,
+                        "not direct depth shader");
+    }
+  } else {
+    switch (copy_shader) {
+      case draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA:
+        direct_pipeline = resolve_direct_fast_32bpp_1xmsaa_pipeline_;
+        direct_pipeline_name = "fast32";
+        if (resolve_info.copy_dest_info.copy_dest_exp_bias != 0) {
+          return fallback(
+              DirectResolveFallbackReason::kFastCopyDestExponentBias,
+              "fast copy dest exponent bias");
+        }
+        break;
+      case draw_util::ResolveCopyShaderIndex::kFast32bpp4xMSAA:
+        if (!cvars::vulkan_direct_fbo_fast_4x_color_via_full) {
+          return fallback(DirectResolveFallbackReason::kUnsupported32bppShader,
+                          "fast 4x color direct disabled");
+        }
+        direct_pipeline = resolve_direct_full_32bpp_2xmsaa_pipeline_;
+        direct_pipeline_name = "fast32_4x_via_full";
+        direct_fast_4x_via_full = true;
+        break;
+      case draw_util::ResolveCopyShaderIndex::kFull32bpp:
+        if (source_edram_info.msaa_samples == xenos::MsaaSamples::k2X ||
+            source_edram_info.msaa_samples == xenos::MsaaSamples::k4X) {
+          direct_pipeline = resolve_direct_full_32bpp_2xmsaa_pipeline_;
+          direct_pipeline_name = "full32_msaa";
+        } else {
+          direct_pipeline = resolve_direct_full_32bpp_1xmsaa_pipeline_;
+          direct_pipeline_name = "full32";
+        }
+        break;
+      default:
+        return fallback(DirectResolveFallbackReason::kUnsupported32bppShader,
+                        "not direct 32bpp shader");
+    }
+  }
+  if (direct_pipeline == VK_NULL_HANDLE) {
+    return fallback(DirectResolveFallbackReason::kPipelineUnavailable,
+                    "pipeline unavailable");
+  }
+  if (!is_depth && source_edram_info.msaa_samples != xenos::MsaaSamples::k1X &&
+      !(copy_shader == draw_util::ResolveCopyShaderIndex::kFast32bpp4xMSAA &&
+        direct_fast_4x_via_full &&
+        source_edram_info.msaa_samples == xenos::MsaaSamples::k4X) &&
+      !(copy_shader == draw_util::ResolveCopyShaderIndex::kFull32bpp &&
+        (source_edram_info.msaa_samples == xenos::MsaaSamples::k2X ||
+         source_edram_info.msaa_samples == xenos::MsaaSamples::k4X))) {
+    return fallback(DirectResolveFallbackReason::kUnsupportedMsaa,
+                    "unsupported MSAA");
+  }
+
+  if (!is_depth) {
+    xenos::ColorRenderTargetFormat source_format =
+        xenos::ColorRenderTargetFormat(source_edram_info.format);
+    if (copy_shader == draw_util::ResolveCopyShaderIndex::kFull32bpp ||
+        direct_fast_4x_via_full) {
+      switch (source_format) {
+        case xenos::ColorRenderTargetFormat::k_8_8_8_8:
+        case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+        case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+        case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+        case xenos::ColorRenderTargetFormat::k_16_16:
+        case xenos::ColorRenderTargetFormat::k_16_16_FLOAT:
+        case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
+        case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
+        case xenos::ColorRenderTargetFormat::k_32_FLOAT:
+          break;
+        default:
+          return fallback(DirectResolveFallbackReason::kUnsupportedColorFormat,
+                          "unsupported color format");
+      }
+    } else {
+      switch (source_format) {
+        case xenos::ColorRenderTargetFormat::k_8_8_8_8:
+        case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+        case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+        case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
+          break;
+        default:
+          return fallback(DirectResolveFallbackReason::kUnsupportedColorFormat,
+                          "unsupported color format");
+      }
+    }
+  }
+
+  uint32_t dump_base;
+  uint32_t dump_row_length_used;
+  uint32_t dump_rows;
+  uint32_t dump_pitch;
+  resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows,
+                                    dump_pitch);
+  if (!dump_row_length_used || !dump_rows ||
+      dump_row_length_used > dump_pitch) {
+    return fallback(DirectResolveFallbackReason::kInvalidDumpSpan,
+                    "empty or invalid dump span");
+  }
+  uint64_t dump_end = uint64_t(dump_base) +
+                      uint64_t(dump_rows - 1) * dump_pitch +
+                      dump_row_length_used;
+  if (dump_end > xenos::kEdramTileCount) {
+    return fallback(DirectResolveFallbackReason::kEdramWrap, "edram wrap");
+  }
+
+  GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows,
+                                 dump_pitch, dump_rectangles_);
+  if (dump_rectangles_.size() != 1) {
+    return fallback(DirectResolveFallbackReason::kMultipleSourceRenderTargets,
+                    "multiple source render targets");
+  }
+  const ResolveCopyDumpRectangle& rectangle = dump_rectangles_.front();
+  if (!rectangle.render_target) {
+    return fallback(DirectResolveFallbackReason::kMissingSourceRenderTarget,
+                    "missing source render target");
+  }
+  auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
+  RenderTargetKey rt_key = vulkan_rt.key();
+  if (rt_key.is_depth != is_depth) {
+    return fallback(DirectResolveFallbackReason::kSourceDepthColorMismatch,
+                    "source depth/color mismatch");
+  }
+  if (!is_depth && rt_key.is_depth) {
+    return fallback(DirectResolveFallbackReason::kSourceIsDepth,
+                    "source is depth");
+  }
+  if (rt_key.msaa_samples != source_edram_info.msaa_samples) {
+    return fallback(DirectResolveFallbackReason::kSourceUnsupportedMsaa,
+                    "source render target MSAA mismatch");
+  }
+  if (is_depth) {
+    if (uint32_t(rt_key.GetDepthFormat()) != source_edram_info.format) {
+      return fallback(DirectResolveFallbackReason::kSourceDepthFormatMismatch,
+                      "source depth format mismatch");
+    }
+  } else if (uint32_t(rt_key.GetColorFormat()) != source_edram_info.format) {
+    return fallback(DirectResolveFallbackReason::kSourceFormatMismatch,
+                    "source format mismatch");
+  }
+  if (dump_base < rt_key.base_tiles) {
+    return fallback(DirectResolveFallbackReason::kSourceWrapsBeforeDumpSpan,
+                    "source render target wraps before dump span");
+  }
+  uint32_t source_pitch_tiles = rt_key.GetPitchTiles();
+  if (!source_pitch_tiles || source_pitch_tiles >= (1u << 10)) {
+    return fallback(DirectResolveFallbackReason::kInvalidSourcePitch,
+                    "invalid source pitch");
+  }
+
+  // Sample second-subpass eligibility before queuing and submitting the source
+  // image transition below, as that submission necessarily ends the render
+  // pass whose reuse is being measured.
+  bool source_is_current_attachment = false;
+  for (const RenderTarget* const* current_attachment_storage :
+       last_update_framebuffer_attachments_) {
+    if (reinterpret_cast<const RenderTarget*>(current_attachment_storage) ==
+        rectangle.render_target) {
+      source_is_current_attachment = true;
+      break;
+    }
+  }
+  if (source_is_current_attachment) {
+    ++direct_resolve_source_current_attachment_dispatches_this_frame_;
+    if (command_processor_.IsRenderTargetCacheRenderPassOpen(
+            last_update_render_pass_, last_update_framebuffer_)) {
+      ++direct_resolve_source_active_attachment_dispatches_this_frame_;
+    }
+  }
+  bool source_is_input_attachment_zero = false;
+  for (uint32_t i = 1; i <= xenos::kMaxColorRenderTargets; ++i) {
+    const RenderTarget* first_color_attachment =
+        reinterpret_cast<const RenderTarget*>(
+            last_update_framebuffer_attachments_[i]);
+    if (!first_color_attachment) {
+      continue;
+    }
+    source_is_input_attachment_zero =
+        first_color_attachment == rectangle.render_target;
+    break;
+  }
+
+  if (cvars::vulkan_direct_fbo_texture_materialization && !is_depth &&
+      (copy_shader == draw_util::ResolveCopyShaderIndex::kFull32bpp ||
+       direct_fast_4x_via_full)) {
+    ++direct_resolve_materialization_attempts_this_frame_;
+    if (!resolve_info.copy_dest_info.copy_dest_array &&
+        resolve_info.copy_dest_coordinate_info.offset_x_div_8 == 0 &&
+        resolve_info.copy_dest_coordinate_info.offset_y_div_8 == 0 &&
+        resolve_info.copy_dest_base == resolve_info.copy_dest_extent_start &&
+        (resolve_info.copy_dest_base & 0xFFF) == 0) {
+      uint32_t resolve_width = resolve_info.coordinate_info.width_div_8
+                               << xenos::kResolveAlignmentPixelsLog2;
+      uint32_t resolve_height = resolve_info.height_div_8
+                                << xenos::kResolveAlignmentPixelsLog2;
+      uint32_t resolve_pitch =
+          resolve_info.copy_dest_coordinate_info.pitch_aligned_div_32 << 5;
+      texture_target_out = texture_cache.PrepareDirectResolveTexture(
+          resolve_info.copy_dest_base, resolve_width, resolve_height,
+          resolve_pitch,
+          xenos::TextureFormat(resolve_info.copy_dest_info.copy_dest_format),
+          xenos::Endian(resolve_info.copy_dest_info.copy_dest_endian),
+          resolve_info.copy_dest_extent_length);
+      if (texture_target_out) {
+        bool materialize_rgb10a2 =
+            texture_target_out.format ==
+            VulkanTextureCache::DirectResolveTextureFormat::kRGB10A2;
+        if (source_edram_info.msaa_samples == xenos::MsaaSamples::k1X) {
+          direct_pipeline =
+              materialize_rgb10a2
+                  ? resolve_direct_materialize_rgb10a2_full_32bpp_1xmsaa_pipeline_
+                  : resolve_direct_materialize_full_32bpp_1xmsaa_pipeline_;
+        } else {
+          direct_pipeline =
+              materialize_rgb10a2
+                  ? resolve_direct_materialize_rgb10a2_full_32bpp_2xmsaa_pipeline_
+                  : resolve_direct_materialize_full_32bpp_2xmsaa_pipeline_;
+        }
+        direct_pipeline_layout = resolve_direct_materialize_pipeline_layout_;
+        direct_pipeline_name =
+            materialize_rgb10a2 ? "materialize_rgb10a2" : "materialize_rgba8";
+      }
+    }
+  }
+
+  DirectResolveFast32bppConstants direct_constants;
+  direct_constants.copy = copy_shader_constants;
+  direct_constants.copy.dest_base -=
+      uint32_t(write_descriptor_set_dest_buffer_info.offset);
+  direct_constants.source_info =
+      rt_key.base_tiles | (source_pitch_tiles << xenos::kEdramBaseTilesBits);
+  direct_constants.flags = 0;
+  if (is_depth && depth_float24_round()) {
+    direct_constants.flags |= kDirectResolveDepthFlagRoundDepth;
+  }
+  // 4x MSAA depth needs to pick a specific source sample, taken from the
+  // destination's copy_sample_select. For 1x MSAA this is unused and zeroed.
+  direct_constants.source_sample =
+      is_depth && source_edram_info.msaa_samples == xenos::MsaaSamples::k4X
+          ? (uint32_t(
+                 resolve_info.copy_dest_coordinate_info.copy_sample_select) &
+             0x3u)
+          : 0u;
+  direct_constants.msaa_2x_sample_0 =
+      draw_util::GetD3D10SampleIndexForGuest2xMSAA(
+          0, msaa_2x_attachments_supported_);
+  direct_constants.msaa_2x_sample_1 =
+      draw_util::GetD3D10SampleIndexForGuest2xMSAA(
+          1, msaa_2x_attachments_supported_);
+  uint32_t direct_group_count_x = group_count_x;
+  uint32_t direct_group_count_y = group_count_y;
+  if (direct_fast_4x_via_full) {
+    // The old fast 4x shader writes 8 pixels per invocation, but the full
+    // direct 32bpp shader writes 4.
+    uint32_t width = resolve_info.coordinate_info.width_div_8
+                     << xenos::kResolveAlignmentPixelsLog2;
+    direct_group_count_x = (width + ((1u << 5) - 1u)) >> 5;
+    direct_group_count_y = resolve_info.height_div_8;
+  }
+  direct_constants.height = direct_group_count_y * 8;
+
+  DeferredCommandBuffer& command_buffer =
+      command_processor_.deferred_command_buffer();
+  VkDescriptorSet descriptor_sets[kDirectResolveMaterializeDescriptorSetCount] =
+      {};
+  descriptor_sets[kDirectResolveDescriptorSetDest] = descriptor_set_dest;
+  descriptor_sets[kDirectResolveDescriptorSetSource] =
+      vulkan_rt.GetDescriptorSetTransferSource();
+  uint32_t descriptor_set_count = kDirectResolveDescriptorSetCount;
+  if (texture_target_out) {
+    descriptor_sets[kDirectResolveDescriptorSetMaterializedTexture] =
+        texture_target_out.descriptor_set;
+    descriptor_set_count = kDirectResolveMaterializeDescriptorSetCount;
+  }
+  bool resolved_in_render_pass = false;
+  if (kDirectResolveInRenderPassSafe &&
+      cvars::vulkan_direct_fbo_resolve_in_render_pass && !is_depth &&
+      !texture_target_out && source_is_current_attachment &&
+      source_is_input_attachment_zero &&
+      source_edram_info.msaa_samples == xenos::MsaaSamples::k1X &&
+      command_processor_.IsRenderTargetCacheRenderPassOpen(
+          last_update_render_pass_, last_update_framebuffer_)) {
+    bool render_pipeline_supported = false;
+    if (copy_shader == draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA &&
+        source_edram_info.msaa_samples == xenos::MsaaSamples::k1X) {
+      direct_constants.flags |= kDirectResolveInputFlagFast;
+      render_pipeline_supported = true;
+      direct_pipeline_name = "in_render_fast32_1x";
+    } else if (copy_shader == draw_util::ResolveCopyShaderIndex::kFull32bpp &&
+               source_edram_info.msaa_samples == xenos::MsaaSamples::k1X) {
+      render_pipeline_supported = true;
+      direct_pipeline_name = "in_render_full32_1x";
+    }
+    VkPipeline render_pipeline =
+        render_pipeline_supported ? GetDirectResolveRenderPipeline(
+                                        last_update_render_pass_key_,
+                                        DirectResolveRenderPipeline::kInput1x)
+                                  : VK_NULL_HANDLE;
+    if (render_pipeline != VK_NULL_HANDLE &&
+        shared_memory.UseForInRenderPassFragmentWrite(
+            {resolve_info.copy_dest_extent_start,
+             resolve_info.copy_dest_extent_length}) &&
+        command_processor_.EnterDirectResolveSubpass()) {
+      resolved_in_render_pass = true;
+      ++direct_resolve_in_render_pass_dispatches_this_frame_;
+      command_processor_.BindExternalGraphicsPipeline(render_pipeline);
+      descriptor_sets[kDirectResolveDescriptorSetSource] =
+          vulkan_rt.GetDescriptorSetInputAttachment();
+      command_buffer.CmdVkBindDescriptorSets(
+          VK_PIPELINE_BIND_POINT_GRAPHICS,
+          resolve_direct_input_pipeline_layout_, 0,
+          kDirectResolveDescriptorSetCount, descriptor_sets, 0, nullptr);
+      command_buffer.CmdVkPushConstants(
+          resolve_direct_input_pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+          0, sizeof(direct_constants), &direct_constants);
+      const VkExtent2D& framebuffer_extent =
+          last_update_framebuffer_->host_extent;
+      VkViewport viewport = {0.0f,
+                             0.0f,
+                             float(framebuffer_extent.width),
+                             float(framebuffer_extent.height),
+                             0.0f,
+                             1.0f};
+      command_processor_.SetViewport(viewport);
+      VkRect2D scissor = {{0, 0}, framebuffer_extent};
+      command_processor_.SetScissor(scissor);
+    }
+  }
+  if (!resolved_in_render_pass) {
+    shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite,
+                      {resolve_info.copy_dest_extent_start,
+                       resolve_info.copy_dest_extent_length});
+    command_processor_.PushImageMemoryBarrier(
+        VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
+        vulkan_rt.image(),
+        ui::vulkan::util::InitializeSubresourceRange(
+            is_depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+                     : VK_IMAGE_ASPECT_COLOR_BIT),
+        vulkan_rt.current_stage_mask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        vulkan_rt.current_access_mask(), VK_ACCESS_SHADER_READ_BIT,
+        vulkan_rt.current_layout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    vulkan_rt.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_SHADER_READ_BIT,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    command_processor_.BindExternalComputePipeline(direct_pipeline);
+    command_buffer.CmdVkBindDescriptorSets(
+        VK_PIPELINE_BIND_POINT_COMPUTE, direct_pipeline_layout, 0,
+        descriptor_set_count, descriptor_sets, 0, nullptr);
+    command_buffer.CmdVkPushConstants(
+        direct_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+        sizeof(direct_constants), &direct_constants);
+    command_processor_.SubmitBarriers(
+        true, VulkanCommandProcessor::BarrierSubmitSource::kRenderTargetCache);
+  }
+
+  COUNT_profile_add("gpu/vulkan/resolve/direct_fbo_dispatches", 1);
+  COUNT_profile_add("gpu/vulkan/resolve/direct_fbo_dispatch_groups",
+                    direct_group_count_x * direct_group_count_y);
+  ++direct_resolve_dispatches_this_frame_;
+  if (last_successful_direct_resolve_batch_id_ == resolve_batch_id_) {
+    ++direct_resolve_consecutive_batch_this_frame_;
+  }
+  last_successful_direct_resolve_batch_id_ = resolve_batch_id_;
+  switch (copy_shader) {
+    case draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA:
+      ++direct_resolve_fast_dispatches_this_frame_;
+      break;
+    case draw_util::ResolveCopyShaderIndex::kFast32bpp4xMSAA:
+      ++direct_resolve_fast_4x_via_full_dispatches_this_frame_;
+      break;
+    case draw_util::ResolveCopyShaderIndex::kFull32bpp:
+      ++direct_resolve_full_dispatches_this_frame_;
+      break;
+    default:
+      break;
+  }
+  if (is_depth) {
+    ++direct_resolve_depth_dispatches_this_frame_;
+    if (copy_shader == draw_util::ResolveCopyShaderIndex::kFast32bpp4xMSAA) {
+      ++direct_resolve_depth_4xmsaa_dispatches_this_frame_;
+    }
+  }
+  const bool clears_depth = resolve_info.IsClearingDepth();
+  const bool clears_color = resolve_info.IsClearingColor();
+  if (!clears_depth && !clears_color) {
+    ++direct_resolve_no_clear_dispatches_this_frame_;
+  }
+  if (clears_depth) {
+    ++direct_resolve_clear_depth_dispatches_this_frame_;
+  }
+  if (clears_color) {
+    ++direct_resolve_clear_color_dispatches_this_frame_;
+  }
+  if (texture_target_out) {
+    ++direct_resolve_materializations_this_frame_;
+  }
+  direct_resolve_dispatch_groups_this_frame_ +=
+      uint64_t(direct_group_count_x) * direct_group_count_y;
+  if (should_log_direct_resolve()) {
+    XELOGI(
+        "Direct FBO resolve dispatch base=0x{:08X} start=0x{:08X} "
+        "length={} pipeline={} source_base_tiles={} source_pitch_tiles={} "
+        "format={} dest_format={} dest_endian={} dest_swap={} exp_bias={} "
+        "groups={}x{} height={} materialized={}",
+        resolve_info.copy_dest_base, resolve_info.copy_dest_extent_start,
+        resolve_info.copy_dest_extent_length, direct_pipeline_name,
+        rt_key.base_tiles, source_pitch_tiles, source_edram_info.format,
+        uint32_t(resolve_info.copy_dest_info.copy_dest_format),
+        uint32_t(resolve_info.copy_dest_info.copy_dest_endian),
+        bool(resolve_info.copy_dest_info.copy_dest_swap),
+        int32_t(resolve_info.copy_dest_info.copy_dest_exp_bias),
+        direct_group_count_x, direct_group_count_y, direct_constants.height,
+        bool(texture_target_out));
+  }
+  if (resolved_in_render_pass) {
+    command_buffer.CmdVkDraw(3, 1, 0, 0);
+    command_processor_.EndRenderPass();
+  } else {
+    command_buffer.CmdVkDispatch(direct_group_count_x, direct_group_count_y, 1);
+  }
+  return true;
+}
+
 void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
                                                 uint32_t dump_row_length_used,
                                                 uint32_t dump_rows,
@@ -6085,6 +7463,7 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
         *static_cast<VulkanRenderTarget*>(rectangle.render_target);
     RenderTargetKey rt_key = vulkan_rt.key();
     command_processor_.PushImageMemoryBarrier(
+        VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
         vulkan_rt.image(),
         ui::vulkan::util::InitializeSubresourceRange(
             rt_key.is_depth
@@ -6112,7 +7491,8 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
   // Dump the render targets.
   DeferredCommandBuffer& command_buffer =
       command_processor_.deferred_command_buffer();
-  command_processor_.SubmitBarriers(true);
+  command_processor_.SubmitBarriers(
+      true, VulkanCommandProcessor::BarrierSubmitSource::kRenderTargetCache);
   bool edram_buffer_bound = false;
   VkDescriptorSet last_source_descriptor_set = VK_NULL_HANDLE;
   DumpPitches last_pitches;
@@ -6188,20 +7568,135 @@ void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,
             sizeof(uint32_t) * kDumpPushConstantOffsets, sizeof(last_offsets),
             &last_offsets);
       }
-      command_buffer.CmdVkDispatch(
+      uint32_t group_count_x =
           (draw_resolution_scale_x() *
                (xenos::kEdramTileWidthSamples >> uint32_t(rt_key.Is64bpp())) *
                dispatch.width_tiles +
            (kDumpSamplesPerGroupX - 1)) /
-              kDumpSamplesPerGroupX,
+          kDumpSamplesPerGroupX;
+      uint32_t group_count_y =
           (draw_resolution_scale_y() * xenos::kEdramTileHeightSamples *
                dispatch.height_tiles +
            (kDumpSamplesPerGroupY - 1)) /
-              kDumpSamplesPerGroupY,
-          1);
+          kDumpSamplesPerGroupY;
+      ++dump_dispatches_this_frame_;
+      dump_dispatch_groups_this_frame_ +=
+          uint64_t(group_count_x) * group_count_y;
+      command_buffer.CmdVkDispatch(group_count_x, group_count_y, 1);
     }
     MarkEdramBufferModified();
   }
+  MarkEdramResolveRangeDumped(dump_base, dump_row_length_used, dump_rows,
+                              dump_pitch);
+}
+
+void VulkanRenderTargetCache::InvalidateDumpedEdramResolveRanges() {
+  dumped_edram_resolve_ranges_.clear();
+}
+
+void VulkanRenderTargetCache::AppendDumpedEdramResolveRangeIntervals(
+    uint32_t base, uint32_t row_length_used, uint32_t rows, uint32_t pitch,
+    std::vector<VulkanRenderTargetCache::DumpedEdramResolveRange>& ranges_out) {
+  row_length_used = std::min(row_length_used, pitch);
+  if (!row_length_used || !rows) {
+    return;
+  }
+  constexpr uint32_t kEdramTileCount = xenos::kEdramTileCount;
+  for (uint32_t row = 0; row < rows; ++row) {
+    uint32_t row_start = (base + row * pitch) & (kEdramTileCount - 1);
+    uint32_t row_end = row_start + row_length_used;
+    if (row_end <= kEdramTileCount) {
+      ranges_out.push_back({row_start, row_end});
+    } else {
+      ranges_out.push_back({row_start, kEdramTileCount});
+      ranges_out.push_back({0, row_end & (kEdramTileCount - 1)});
+    }
+  }
+}
+
+bool VulkanRenderTargetCache::IsEdramResolveRangeDumped(
+    uint32_t base, uint32_t row_length_used, uint32_t rows,
+    uint32_t pitch) const {
+  std::vector<DumpedEdramResolveRange> requested_ranges;
+  AppendDumpedEdramResolveRangeIntervals(base, row_length_used, rows, pitch,
+                                         requested_ranges);
+  for (const DumpedEdramResolveRange& requested_range : requested_ranges) {
+    uint32_t covered_until = requested_range.start;
+    while (covered_until < requested_range.end) {
+      uint32_t next_covered_until = covered_until;
+      for (const DumpedEdramResolveRange& dumped_range :
+           dumped_edram_resolve_ranges_) {
+        if (dumped_range.start <= covered_until &&
+            dumped_range.end > covered_until) {
+          next_covered_until = std::max(next_covered_until, dumped_range.end);
+          if (next_covered_until >= requested_range.end) {
+            break;
+          }
+        }
+      }
+      if (next_covered_until == covered_until) {
+        return false;
+      }
+      covered_until = next_covered_until;
+    }
+  }
+  return true;
+}
+
+void VulkanRenderTargetCache::MarkEdramResolveRangeDumped(
+    uint32_t base, uint32_t row_length_used, uint32_t rows, uint32_t pitch) {
+  if (!cvars::vulkan_resolve_skip_redundant_edram_dumps) {
+    return;
+  }
+  AppendDumpedEdramResolveRangeIntervals(base, row_length_used, rows, pitch,
+                                         dumped_edram_resolve_ranges_);
+  if (dumped_edram_resolve_ranges_.size() <= 1) {
+    return;
+  }
+  std::sort(
+      dumped_edram_resolve_ranges_.begin(), dumped_edram_resolve_ranges_.end(),
+      [](const DumpedEdramResolveRange& a, const DumpedEdramResolveRange& b) {
+        return a.start != b.start ? a.start < b.start : a.end < b.end;
+      });
+  size_t merged_count = 0;
+  for (const DumpedEdramResolveRange& range : dumped_edram_resolve_ranges_) {
+    if (range.start >= range.end) {
+      continue;
+    }
+    if (!merged_count ||
+        dumped_edram_resolve_ranges_[merged_count - 1].end < range.start) {
+      dumped_edram_resolve_ranges_[merged_count++] = range;
+    } else {
+      dumped_edram_resolve_ranges_[merged_count - 1].end = std::max(
+          dumped_edram_resolve_ranges_[merged_count - 1].end, range.end);
+    }
+  }
+  dumped_edram_resolve_ranges_.resize(merged_count);
+}
+
+void VulkanRenderTargetCache::RecordResolveCopyDest(
+    uint32_t copy_dest_base, uint32_t copy_dest_extent_start,
+    uint32_t copy_dest_extent_length, uint32_t copy_dest_format,
+    uint32_t copy_shader, bool copy_depth, uint64_t dispatch_groups) {
+  if (!cvars::vulkan_log_frame_counters || !copy_dest_extent_length) {
+    return;
+  }
+  for (ResolveCopyDestFrameStats& stats : resolve_copy_dest_stats_this_frame_) {
+    if (stats.copy_dest_base == copy_dest_base &&
+        stats.copy_dest_extent_start == copy_dest_extent_start &&
+        stats.copy_dest_extent_length == copy_dest_extent_length &&
+        stats.copy_dest_format == copy_dest_format &&
+        stats.copy_shader == copy_shader && stats.copy_depth == copy_depth) {
+      ++stats.count;
+      stats.bytes += copy_dest_extent_length;
+      stats.dispatch_groups += dispatch_groups;
+      return;
+    }
+  }
+  resolve_copy_dest_stats_this_frame_.push_back(ResolveCopyDestFrameStats{
+      copy_dest_base, copy_dest_extent_start, copy_dest_extent_length,
+      copy_dest_format, copy_shader, copy_depth, 1, copy_dest_extent_length,
+      dispatch_groups});
 }
 
 }  // namespace vulkan

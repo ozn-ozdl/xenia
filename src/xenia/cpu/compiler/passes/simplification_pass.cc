@@ -1249,9 +1249,13 @@ bool SimplificationPass::SimplifyAddArith(hir::Instr* i,
 
 bool SimplificationPass::SimplifySubArith(hir::Instr* i,
                                           hir::HIRBuilder* builder) {
-  /*
-  todo: handle expressions like (x*8) - (x*5) == (x*3)...if these can even
-  happen of course */
+  // sub x, x = 0 (very common PPC idiom: subf rD, rA, rA)
+  if (!i->flags && i->src1.value == i->src2.value &&
+      !i->dest->MaybeFloaty()) {
+    i->Replace(&OPCODE_ASSIGN_info, 0);
+    i->set_src1(builder->LoadZero(i->dest->type));
+    return true;
+  }
   return false;
 }
 bool SimplificationPass::SimplifySHLArith(hir::Instr* i,
@@ -1315,6 +1319,31 @@ bool SimplificationPass::SimplifyBasicArith(hir::Instr* i,
     }
     case OPCODE_SHL: {
       return SimplifySHLArith(i, builder);
+    }
+    case OPCODE_MUL: {
+      // MUL by power of 2 -> SHL (common PPC mulli pattern)
+      if (i->flags == ARITHMETIC_UNSIGNED && i->dest->type != VEC128_TYPE) {
+        auto [constant_val, var_val] = i->BinaryValueArrangeAsConstAndVar();
+        if (constant_val && var_val->type <= INT64_TYPE) {
+          uint64_t c = constant_val->AsUint64();
+          if (c > 0 && (c & (c - 1)) == 0) {
+            // c is a power of 2, convert to shift
+            uint32_t shift_amount = 0;
+            uint64_t tmp = c;
+            while (tmp > 1) {
+              tmp >>= 1;
+              shift_amount++;
+            }
+            auto shift_const = builder->LoadConstantUint8(
+                static_cast<uint8_t>(shift_amount));
+            i->Replace(&OPCODE_SHL_info, 0);
+            i->set_src1(var_val);
+            i->set_src2(shift_const);
+            return true;
+          }
+        }
+      }
+      break;
     }
   }
   return false;

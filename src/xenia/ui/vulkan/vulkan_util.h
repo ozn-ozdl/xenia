@@ -138,7 +138,8 @@ bool CreateDedicatedAllocationBuffer(const VulkanDevice* vulkan_device,
                                      VkBuffer& buffer_out,
                                      VkDeviceMemory& memory_out,
                                      uint32_t* memory_type_out = nullptr,
-                                     VkDeviceSize* memory_size_out = nullptr);
+                                     VkDeviceSize* memory_size_out = nullptr,
+                                     bool export_metal_buffer = false);
 
 bool CreateDedicatedAllocationImage(const VulkanDevice* vulkan_device,
                                     const VkImageCreateInfo& create_info,
@@ -146,7 +147,8 @@ bool CreateDedicatedAllocationImage(const VulkanDevice* vulkan_device,
                                     VkImage& image_out,
                                     VkDeviceMemory& memory_out,
                                     uint32_t* memory_type_out = nullptr,
-                                    VkDeviceSize* memory_size_out = nullptr);
+                                    VkDeviceSize* memory_size_out = nullptr,
+                                    bool export_metal_texture = false);
 
 // Explicitly accepting const uint32_t* to make sure attention is paid to the
 // alignment where this is called for safety on different host architectures.

@@ -292,6 +292,11 @@ class DeferredCommandBuffer {
   }
 
   void CmdVkEndRenderPass() { WriteCommand(Command::kVkEndRenderPass, 0); }
+  void CmdVkNextSubpass(VkSubpassContents contents) {
+    auto& args = *reinterpret_cast<ArgsVkNextSubpass*>(
+        WriteCommand(Command::kVkNextSubpass, sizeof(ArgsVkNextSubpass)));
+    args.contents = contents;
+  }
 
   // pNext of all barriers must be null.
   void CmdVkPipelineBarrier(VkPipelineStageFlags src_stage_mask,
@@ -402,6 +407,7 @@ class DeferredCommandBuffer {
     kVkDraw,
     kVkDrawIndexed,
     kVkEndRenderPass,
+    kVkNextSubpass,
     kVkPipelineBarrier,
     kVkPushConstants,
     kVkSetBlendConstants,
@@ -416,6 +422,9 @@ class DeferredCommandBuffer {
   struct CommandHeader {
     Command command;
     uint32_t arguments_size_elements;
+  };
+  struct ArgsVkNextSubpass {
+    VkSubpassContents contents;
   };
   static constexpr size_t kCommandHeaderSizeElements =
       (sizeof(CommandHeader) + sizeof(uintmax_t) - 1) / sizeof(uintmax_t);

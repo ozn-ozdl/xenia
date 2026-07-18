@@ -1967,26 +1967,22 @@ struct SHL_V128 : Sequence<SHL_V128, I<OPCODE_SHL, V128Op, V128Op, I8Op>> {
     int s = SrcVReg(e, i.src1, 0);
     int d = i.dest.reg().getIdx();
     // PPC 128-bit SHL operates on PPC byte order which is word-reversed
-    // relative to NEON bit significance. Always use the C helper which
-    // correctly handles the byte-swap within 32-bit words (like x64 does).
-    if (i.src2.is_constant) {
-      uint8_t sh = i.src2.constant() & 0x7;
-      if (sh == 0) {
-        if (d != s) e.orr(VReg(d).b16, VReg(s).b16, VReg(s).b16);
-        return;
-      }
-      e.str(QReg(s),
-            ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-      e.mov(e.w0, static_cast<uint32_t>(sh));
-      e.strb(e.w0,
-             ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH + 16)));
-    } else {
-      e.str(QReg(s),
-            ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-      e.mov(e.w0, WReg(i.src2.reg().getIdx()));
-      e.strb(e.w0,
-             ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH + 16)));
+    // relative to NEON bit significance. Non-zero shifts use the C helper
+    // which correctly handles the byte-swap within 32-bit words (like x64
+    // does). A constant zero shift is the identity, so skip the helper.
+    if (i.src2.is_constant && (i.src2.constant() & 0x7) == 0) {
+      if (d != s) e.orr(VReg(d).b16, VReg(s).b16, VReg(s).b16);
+      return;
     }
+    e.str(QReg(s),
+          ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
+    if (i.src2.is_constant) {
+      e.mov(e.w0, static_cast<uint32_t>(i.src2.constant() & 0x7));
+    } else {
+      e.mov(e.w0, WReg(i.src2.reg().getIdx()));
+    }
+    e.strb(e.w0,
+           ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH + 16)));
     e.add(e.x1, e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH));
     e.CallNativeSafe(reinterpret_cast<void*>(EmulateShlV128));
     e.ldr(QReg(d),
@@ -2108,26 +2104,22 @@ struct SHR_V128 : Sequence<SHR_V128, I<OPCODE_SHR, V128Op, V128Op, I8Op>> {
     int s = SrcVReg(e, i.src1, 0);
     int d = i.dest.reg().getIdx();
     // PPC 128-bit SHR operates on PPC byte order which is word-reversed
-    // relative to NEON bit significance. Always use the C helper which
-    // correctly handles the byte-swap within 32-bit words (like x64 does).
-    if (i.src2.is_constant) {
-      uint8_t sh = i.src2.constant() & 0x7;
-      if (sh == 0) {
-        if (d != s) e.orr(VReg(d).b16, VReg(s).b16, VReg(s).b16);
-        return;
-      }
-      e.str(QReg(s),
-            ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-      e.mov(e.w0, static_cast<uint32_t>(sh));
-      e.strb(e.w0,
-             ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH + 16)));
-    } else {
-      e.str(QReg(s),
-            ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-      e.mov(e.w0, WReg(i.src2.reg().getIdx()));
-      e.strb(e.w0,
-             ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH + 16)));
+    // relative to NEON bit significance. Non-zero shifts use the C helper
+    // which correctly handles the byte-swap within 32-bit words (like x64
+    // does). A constant zero shift is the identity, so skip the helper.
+    if (i.src2.is_constant && (i.src2.constant() & 0x7) == 0) {
+      if (d != s) e.orr(VReg(d).b16, VReg(s).b16, VReg(s).b16);
+      return;
     }
+    e.str(QReg(s),
+          ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
+    if (i.src2.is_constant) {
+      e.mov(e.w0, static_cast<uint32_t>(i.src2.constant() & 0x7));
+    } else {
+      e.mov(e.w0, WReg(i.src2.reg().getIdx()));
+    }
+    e.strb(e.w0,
+           ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH + 16)));
     e.add(e.x1, e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH));
     e.CallNativeSafe(reinterpret_cast<void*>(EmulateShrV128));
     e.ldr(QReg(d),
@@ -2459,9 +2451,48 @@ EMITTER_OPCODE_TABLE(OPCODE_CNTLZ, CNTLZ_I8, CNTLZ_I16, CNTLZ_I32, CNTLZ_I64);
 // For I8/I16/I32 the dest is I8Op (WReg).
 // For constants, load into scratch first.
 
+// Returns true when host NZCV already holds the result of comparing this
+// instruction's source values: a previous integer COMPARE with identical
+// source values was emitted with only flag-preserving instructions in
+// between. This matches the UpdateCR pattern from the PPC frontend, which
+// emits COMPARE + STORE_CONTEXT triples (lt/gt/eq) for one guest compare or
+// Rc instruction. STORE_CONTEXT lowers to mov/str(b/h) forms that never
+// modify NZCV, so the second and third compares only need a cset.
+static bool CanReuseCompareFlags(const hir::Instr* instr) {
+  const hir::Instr* prev = instr->prev;
+  while (prev && prev->GetOpcodeNum() == hir::OPCODE_STORE_CONTEXT) {
+    prev = prev->prev;
+  }
+  if (!prev || prev->src1.value != instr->src1.value ||
+      prev->src2.value != instr->src2.value) {
+    return false;
+  }
+  switch (prev->GetOpcodeNum()) {
+    case hir::OPCODE_COMPARE_EQ:
+    case hir::OPCODE_COMPARE_NE:
+    case hir::OPCODE_COMPARE_SLT:
+    case hir::OPCODE_COMPARE_SLE:
+    case hir::OPCODE_COMPARE_SGT:
+    case hir::OPCODE_COMPARE_SGE:
+    case hir::OPCODE_COMPARE_ULT:
+    case hir::OPCODE_COMPARE_ULE:
+    case hir::OPCODE_COMPARE_UGT:
+    case hir::OPCODE_COMPARE_UGE:
+      // Identical source Value pointers imply identical types, so the
+      // previous compare emitted the exact cmp/fcmp this one would.
+      return true;
+    default:
+      return false;
+  }
+}
+
 #define DEFINE_COMPARE_XX(NAME, COND)                                          \
   struct NAME##_I8 : Sequence<NAME##_I8, I<OPCODE_##NAME, I8Op, I8Op, I8Op>> { \
     static void Emit(A64Emitter& e, const EmitArgType& i) {                    \
+      if (CanReuseCompareFlags(i.instr)) {                                     \
+        e.cset(i.dest, Xbyak_aarch64::COND);                                   \
+        return;                                                                \
+      }                                                                        \
       if (i.src1.is_constant) {                                                \
         e.mov(e.w0, static_cast<uint64_t>(i.src1.constant() & 0xFF));          \
         if (i.src2.is_constant) {                                              \
@@ -2487,6 +2518,10 @@ EMITTER_OPCODE_TABLE(OPCODE_CNTLZ, CNTLZ_I8, CNTLZ_I16, CNTLZ_I32, CNTLZ_I64);
   struct NAME##_I16                                                            \
       : Sequence<NAME##_I16, I<OPCODE_##NAME, I8Op, I16Op, I16Op>> {           \
     static void Emit(A64Emitter& e, const EmitArgType& i) {                    \
+      if (CanReuseCompareFlags(i.instr)) {                                     \
+        e.cset(i.dest, Xbyak_aarch64::COND);                                   \
+        return;                                                                \
+      }                                                                        \
       if (i.src1.is_constant) {                                                \
         e.mov(e.w0, static_cast<uint64_t>(i.src1.constant() & 0xFFFF));        \
         if (i.src2.is_constant) {                                              \
@@ -2512,6 +2547,10 @@ EMITTER_OPCODE_TABLE(OPCODE_CNTLZ, CNTLZ_I8, CNTLZ_I16, CNTLZ_I32, CNTLZ_I64);
   struct NAME##_I32                                                            \
       : Sequence<NAME##_I32, I<OPCODE_##NAME, I8Op, I32Op, I32Op>> {           \
     static void Emit(A64Emitter& e, const EmitArgType& i) {                    \
+      if (CanReuseCompareFlags(i.instr)) {                                     \
+        e.cset(i.dest, Xbyak_aarch64::COND);                                   \
+        return;                                                                \
+      }                                                                        \
       if (i.src1.is_constant) {                                                \
         e.mov(e.w0, static_cast<uint64_t>(                                     \
                         static_cast<uint32_t>(i.src1.constant())));            \
@@ -2539,6 +2578,10 @@ EMITTER_OPCODE_TABLE(OPCODE_CNTLZ, CNTLZ_I8, CNTLZ_I16, CNTLZ_I32, CNTLZ_I64);
   struct NAME##_I64                                                            \
       : Sequence<NAME##_I64, I<OPCODE_##NAME, I8Op, I64Op, I64Op>> {           \
     static void Emit(A64Emitter& e, const EmitArgType& i) {                    \
+      if (CanReuseCompareFlags(i.instr)) {                                     \
+        e.cset(i.dest, Xbyak_aarch64::COND);                                   \
+        return;                                                                \
+      }                                                                        \
       if (i.src1.is_constant) {                                                \
         e.mov(e.x0, static_cast<uint64_t>(i.src1.constant()));                 \
         if (i.src2.is_constant) {                                              \
@@ -2571,6 +2614,10 @@ DEFINE_COMPARE_XX(COMPARE_NE, NE);
 #define DEFINE_SIGNED_COMPARE_XX(NAME, COND)                                   \
   struct NAME##_I8 : Sequence<NAME##_I8, I<OPCODE_##NAME, I8Op, I8Op, I8Op>> { \
     static void Emit(A64Emitter& e, const EmitArgType& i) {                    \
+      if (CanReuseCompareFlags(i.instr)) {                                     \
+        e.cset(i.dest, Xbyak_aarch64::COND);                                   \
+        return;                                                                \
+      }                                                                        \
       if (i.src1.is_constant) {                                                \
         e.mov(e.w0, static_cast<uint64_t>(i.src1.constant() & 0xFF));          \
       } else {                                                                 \
@@ -2591,6 +2638,10 @@ DEFINE_COMPARE_XX(COMPARE_NE, NE);
   struct NAME##_I16                                                            \
       : Sequence<NAME##_I16, I<OPCODE_##NAME, I8Op, I16Op, I16Op>> {           \
     static void Emit(A64Emitter& e, const EmitArgType& i) {                    \
+      if (CanReuseCompareFlags(i.instr)) {                                     \
+        e.cset(i.dest, Xbyak_aarch64::COND);                                   \
+        return;                                                                \
+      }                                                                        \
       if (i.src1.is_constant) {                                                \
         e.mov(e.w0, static_cast<uint64_t>(i.src1.constant() & 0xFFFF));        \
       } else {                                                                 \
@@ -2611,6 +2662,10 @@ DEFINE_COMPARE_XX(COMPARE_NE, NE);
   struct NAME##_I32                                                            \
       : Sequence<NAME##_I32, I<OPCODE_##NAME, I8Op, I32Op, I32Op>> {           \
     static void Emit(A64Emitter& e, const EmitArgType& i) {                    \
+      if (CanReuseCompareFlags(i.instr)) {                                     \
+        e.cset(i.dest, Xbyak_aarch64::COND);                                   \
+        return;                                                                \
+      }                                                                        \
       if (i.src1.is_constant) {                                                \
         e.mov(e.w0, static_cast<uint64_t>(                                     \
                         static_cast<uint32_t>(i.src1.constant())));            \
@@ -2638,6 +2693,10 @@ DEFINE_COMPARE_XX(COMPARE_NE, NE);
   struct NAME##_I64                                                            \
       : Sequence<NAME##_I64, I<OPCODE_##NAME, I8Op, I64Op, I64Op>> {           \
     static void Emit(A64Emitter& e, const EmitArgType& i) {                    \
+      if (CanReuseCompareFlags(i.instr)) {                                     \
+        e.cset(i.dest, Xbyak_aarch64::COND);                                   \
+        return;                                                                \
+      }                                                                        \
       if (i.src1.is_constant) {                                                \
         e.mov(e.x0, static_cast<uint64_t>(i.src1.constant()));                 \
         if (i.src2.is_constant) {                                              \

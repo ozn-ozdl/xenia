@@ -1,0 +1,171 @@
+/**
+ ******************************************************************************
+ * Xenia : Xbox 360 Emulator Research Project                                 *
+ ******************************************************************************
+ * Copyright 2026. Released under the BSD license - see LICENSE in the root.  *
+ ******************************************************************************
+ */
+
+#include "endian.xesli"
+#include "pixel_formats.xesli"
+#include "texture_address.xesli"
+
+#if SHADING_LANGUAGE_GLSL_XE
+  #define texture_2d_ms_depth_stencil_uint_xe utexture2DMS
+#elif SHADING_LANGUAGE_HLSL_XE
+  #define texture_2d_ms_depth_stencil_uint_xe Texture2DMS<uint4_xe>
+#elif SHADING_LANGUAGE_MSL_XE
+  #define texture_2d_ms_depth_stencil_uint_xe texture2d_ms<uint>
+#else
+  #error Depth stencil multisampled texture type not defined for the target language.
+#endif
+
+#define XE_RESOLVE_DIRECT_DEPTH_FLAG_ROUND_DEPTH (1u << 0u)
+
+push_const_begin_xe(b0, space0)
+  // xe::gpu::draw_util::ResolveEdramInfo.
+  uint xe_resolve_direct_edram_info;
+  // xe::gpu::draw_util::ResolveCoordinateInfo.
+  uint xe_resolve_direct_coordinate_info;
+  // Sanitized RB_COPY_DEST_INFO.
+  uint xe_resolve_direct_dest_info;
+  // xe::gpu::draw_util::ResolveCopyDestCoordinateInfo.
+  uint xe_resolve_direct_dest_coordinate_info;
+  uint xe_resolve_direct_dest_base;
+  // Bits 0..10: source base tiles. Bits 11..20: source pitch tiles.
+  uint xe_resolve_direct_source_info;
+  uint xe_resolve_direct_flags;
+  // Bits 0..2: source sample index to read (from copy_sample_select).
+  uint xe_resolve_direct_source_sample;
+push_const_end_xe
+
+byte_buffer_align16_wo_declare_xe(xe_resolve_direct_dest, set=0, binding=0,
+                                  u0, space0)
+
+#define LOCAL_SIZE_X_XE 8
+#define LOCAL_SIZE_Y_XE 8
+#define LOCAL_SIZE_Z_XE 1
+entry_bindings_begin_compute_xe
+  push_const_binding_xe(buffer(0))
+  entry_binding_next_xe
+  byte_buffer_wo_binding_xe(xe_resolve_direct_dest, buffer(1))
+  entry_binding_next_xe
+  texture_xe(texture_2d_ms_xe, xe_resolve_direct_source, set=1, binding=0, t0,
+             space0, texture(0))
+  entry_binding_next_xe
+  texture_xe(texture_2d_ms_depth_stencil_uint_xe, xe_resolve_direct_stencil,
+             set=1, binding=1, t1, space0, texture(1))
+entry_bindings_end_inputs_begin_compute_xe
+  entry_in_global_thread_id_xe
+entry_inputs_end_code_begin_compute_xe
+{
+  uint edram_info = push_const_xe(xe_resolve_direct_edram_info);
+  uint coordinate_info = push_const_xe(xe_resolve_direct_coordinate_info);
+  uint dest_info = push_const_xe(xe_resolve_direct_dest_info);
+  uint dest_coordinate_info =
+      push_const_xe(xe_resolve_direct_dest_coordinate_info);
+  uint source_info = push_const_xe(xe_resolve_direct_source_info);
+  uint flags = push_const_xe(xe_resolve_direct_flags);
+  uint source_sample = push_const_xe(xe_resolve_direct_source_sample);
+
+  uint width_div_8 =
+      (coordinate_info >> 5u) & ((1u << 11u) - 1u);
+  dont_flatten_xe
+  if (in_global_thread_id_xe.x >= width_div_8) {
+    return;
+  }
+
+  uint2_xe pixel_index = in_global_thread_id_xe.xy << uint2_xe(3u, 0u);
+  uint2_xe edram_offset =
+      (((uint_x2_xe(coordinate_info) >> uint2_xe(0u, 4u)) &
+        ((uint_x2_xe(1u) << uint2_xe(4u, 1u)) - 1u)) <<
+       3u);
+  uint2_xe source_edram_sample = pixel_index + edram_offset;
+
+  uint edram_pitch_tiles = edram_info & ((1u << 10u) - 1u);
+  uint edram_base_tiles = (edram_info >> 13u) & ((1u << 11u) - 1u);
+  uint source_base_tiles = source_info & ((1u << 11u) - 1u);
+  uint source_pitch_tiles = (source_info >> 11u) & ((1u << 10u) - 1u);
+
+  const uint2_xe tile_size_samples = uint2_xe(80u, 16u);
+  uint2_xe tile_offset_xy = source_edram_sample / tile_size_samples;
+  uint source_tile =
+      edram_base_tiles + tile_offset_xy.y * edram_pitch_tiles +
+      tile_offset_xy.x;
+  uint source_local_tile = source_tile - source_base_tiles;
+  uint2_xe source_tile_xy =
+      uint2_xe(source_local_tile % source_pitch_tiles,
+               source_local_tile / source_pitch_tiles);
+  uint2_xe source_in_tile =
+      source_edram_sample - tile_offset_xy * tile_size_samples;
+  uint2_xe source_pixel_base =
+      source_tile_xy * tile_size_samples + source_in_tile;
+
+  uint depth_format = (edram_info >> 24u) & ((1u << 4u) - 1u);
+  bool round_depth =
+      (flags & XE_RESOLVE_DIRECT_DEPTH_FLAG_ROUND_DEPTH) != 0u;
+  uint4_xe pixels_0123;
+  uint4_xe pixels_4567;
+  for (uint i = 0u; i < 8u; ++i) {
+    uint2_xe source_pixel = source_pixel_base + uint2_xe(i, 0u);
+    float depth =
+        texel_fetch_2d_ms_xe(xe_resolve_direct_source, source_pixel,
+                             source_sample).r;
+    uint stencil =
+        texel_fetch_2d_ms_xe(xe_resolve_direct_stencil, source_pixel,
+                             source_sample).r &
+        0xFFu;
+    uint depth24;
+    if (depth_format == kXenosDepthRenderTargetFormat_D24FS8) {
+      depth24 = XeFloat32To20e4(float_bits_to_uint_xe(depth * 2.0f),
+                                round_depth);
+    } else {
+      float depth_f = min(max(depth, 0.0f), 1.0f) * 16777215.0f;
+      float floor_value = floor(depth_f);
+      float frac = depth_f - floor_value;
+      depth24 = uint(floor_value);
+      if (frac > 0.5f || (frac == 0.5f && ((depth24 & 1u) != 0u))) {
+        depth24 += 1u;
+      }
+    }
+    if (i < 4u) {
+      pixels_0123[i] = (depth24 << 8u) | stencil;
+    } else {
+      pixels_4567[i - 4u] = (depth24 << 8u) | stencil;
+    }
+  }
+
+  uint dest_endian_128 = dest_info & ((1u << 3u) - 1u);
+  bool dest_is_array = (dest_info & (1u << 3u)) != 0u;
+  uint dest_slice = (dest_info >> 4u) & ((1u << 3u) - 1u);
+  uint dest_row_pitch_macro_tiles =
+      dest_coordinate_info & ((1u << 10u) - 1u);
+  uint dest_slice_pitch_3d_macro_tiles =
+      ((dest_coordinate_info >> 10u) & ((1u << 10u) - 1u)) <<
+      (5 - XENOS_TEXTURE_MACRO_TILE_HEIGHT_3D_LOG2);
+  uint2_xe dest_xy_offset =
+      (((uint_x2_xe(dest_coordinate_info) >> uint2_xe(20u, 24u)) &
+        ((1u << 4u) - 1u)) <<
+       3u);
+  uint2_xe dest_position = pixel_index + dest_xy_offset;
+  uint dest_address;
+  dont_flatten_xe
+  if (dest_is_array) {
+    dest_address = uint(XenosTextureTiledAddress3D(
+        int3_xe(uint3_xe(dest_position, dest_slice)),
+        dest_row_pitch_macro_tiles, dest_slice_pitch_3d_macro_tiles, 2u));
+  } else {
+    dest_address = uint(XenosTextureTiledAddress2D(
+        int2_xe(dest_position), dest_row_pitch_macro_tiles, 2u));
+  }
+  dest_address += push_const_xe(xe_resolve_direct_dest_base);
+
+  byte_buffer_align16_store16_xe(
+      xe_resolve_direct_dest, dest_address,
+      XeEndianSwap32(pixels_0123, dest_endian_128));
+  dest_address += uint(XenosTextureTiledAddressXInMacroXor(int(4), 2u));
+  byte_buffer_align16_store16_xe(
+      xe_resolve_direct_dest, dest_address,
+      XeEndianSwap32(pixels_4567, dest_endian_128));
+}
+entry_code_end_compute_xe

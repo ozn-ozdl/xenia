@@ -9,9 +9,13 @@
 
 #include "xenia/ui/vulkan/vulkan_upload_buffer_pool.h"
 
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/platform.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
+
+DECLARE_bool(vulkan_native_metal_uploads);
 
 namespace xe {
 namespace ui {
@@ -150,6 +154,20 @@ VulkanUploadBufferPool::CreatePageImplementation() {
     memory_dedicated_allocate_info.image = VK_NULL_HANDLE;
     memory_dedicated_allocate_info.buffer = buffer;
   }
+#if XE_PLATFORM_MAC
+  VkExportMetalObjectCreateInfoEXT memory_metal_export_create_info;
+  if (cvars::vulkan_native_metal_uploads &&
+      vulkan_device_->extensions().ext_EXT_metal_objects) {
+    memory_allocate_info_last->pNext = &memory_metal_export_create_info;
+    memory_allocate_info_last = reinterpret_cast<VkMemoryAllocateInfo*>(
+        &memory_metal_export_create_info);
+    memory_metal_export_create_info.sType =
+        VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
+    memory_metal_export_create_info.pNext = nullptr;
+    memory_metal_export_create_info.exportObjectType =
+        VK_EXPORT_METAL_OBJECT_TYPE_METAL_BUFFER_BIT_EXT;
+  }
+#endif
   VkDeviceMemory memory;
   if (dfn.vkAllocateMemory(device, &memory_allocate_info, nullptr, &memory) !=
       VK_SUCCESS) {

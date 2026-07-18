@@ -11,12 +11,52 @@ tree:
 | Cvar | Suggested value | Notes |
 |------|-----------------|-------|
 | `vsync` | `true` | Keeps guest vblank pacing; PM4 `WAIT_REG_MEM` uses yield (not sleep) on Mac when vsync is on. |
-| `framerate_limit` | `0` with vsync, or `60` | With vsync enabled and limit `0`, the frame limiter uses 60 Hz. |
+| `framerate_limit` | Generic: `0` with vsync; Forza: `120` | With vsync enabled and limit `0`, the frame limiter uses 60 Hz (playable cap 30 FPS). Set to 2× the desired FPS cap: `120` enables up to 60 FPS. Present mode is IMMEDIATE regardless; `vsync` does not affect Vulkan present-mode selection. |
 | `xma_context_sync_wait_ms` | `0` (default on Mac) | Async XMA context kick — guest threads do not block on FFmpeg. Try `1`–`2` if audio crackles. |
 | `use_dedicated_xma_thread` | `true` | Keep XMA decode off guest threads. |
 | `async_shader_compilation` | `true` | Pipelines compile in the background; blocking waits only for draws that need a ready pipeline. |
 | `vulkan_pipeline_creation_threads` | `-1` | Auto (about 75% of logical cores). Set `0` only when debugging pipeline issues. |
 | `pm4_wait_reg_mem_yield_interval` | `8` | macOS-only PM4 polling backoff. `1` restores yield-on-every-miss behavior; higher values reduce scheduler churn at the cost of short active polling bursts. |
+
+### Forza Horizon validated configuration (4D5309C9)
+
+In addition to the defaults above, the following per-title flags are validated
+for Forza Horizon (confirmed by isolated HUD A/B, 2026-07-17). These are stored
+in `~/Library/Application Support/Xenia/4D5309C9/xenia.config.toml`.
+
+**GPU pipeline:**
+
+| Cvar | Value | Impact |
+|------|-------|--------|
+| `vulkan_direct_fbo_resolves` | `true` | Direct FBO color resolves; CB GPU 37.5→31.9 ms (−14.8%) |
+| `vulkan_direct_fbo_depth_resolves` | `true` | Direct depth resolves; further encoder reduction |
+| `vulkan_direct_fbo_fast_4x_color_via_full` | `true` | Route fast 4× MSAA through full shader |
+| `vulkan_direct_fbo_texture_materialization` | `true` | Write resolved targets into cached textures; CB GPU −13.7%, blit encoders −42% |
+| `vulkan_direct_fbo_texture_materialization_rgb10a2_max_bytes` | `4194304` | 4 MiB per-target RGB10A2 materialization limit |
+
+**CPU / JIT:**
+
+| Cvar | Value | Impact |
+|------|-------|--------|
+| `a64_db16cyc_host_yield_interval` | `128` | Adaptive yield on guest delay groups; eliminates startup poll-stall |
+| `a64_extern_call_lightweight_thunk` | `true` | Lightweight extern-call thunk; −2.4% on hottest guest thread |
+| `a64_extern_call_literal_constants` | `true` | PC-relative extern-call constant loads |
+
+**Code-level (always-on, no flag):**
+
+| Change | Impact |
+|--------|--------|
+| Exact-resolve texture lookup index | `FindExactResolveTexture` 0.5–0.9 s → noise on GPU Commands thread |
+| Eliminated redundant `mprotect` in guest trampolines | Two dead kernel calls per trampoline; `pthread_jit_write_protect_np` already handles W^X |
+
+### Rejected experiments (kept flagged-off, do not repeat)
+
+| Cvar | Reason |
+|------|--------|
+| `vulkan_dynamic_uniform_constants` | Host descriptor-write reduction real but added per-draw bind cost in command stream; pacing regressed, user-observed stutters |
+| `vulkan_direct_fbo_resolve_in_render_pass` | MoltenVK input-attachment reads visually corrupt |
+| `vulkan_resolve_skip_redundant_edram_dumps` | Covered-interval skip produced 0 skips in Forza |
+| `a64_inline_guest_saverest_hir` | Duplicated register spills into 32K+ call sites with no measurable CPU win |
 
 ## Profile counters to watch
 

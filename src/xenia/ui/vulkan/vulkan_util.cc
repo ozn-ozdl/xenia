@@ -13,6 +13,7 @@
 
 #include "xenia/base/assert.h"
 #include "xenia/base/math.h"
+#include "xenia/base/platform.h"
 #include "xenia/ui/vulkan/vulkan_device.h"
 
 namespace xe {
@@ -55,7 +56,8 @@ bool CreateDedicatedAllocationBuffer(
     const VulkanDevice* const vulkan_device, const VkDeviceSize size,
     const VkBufferUsageFlags usage, const MemoryPurpose memory_purpose,
     VkBuffer& buffer_out, VkDeviceMemory& memory_out,
-    uint32_t* const memory_type_out, VkDeviceSize* const memory_size_out) {
+    uint32_t* const memory_type_out, VkDeviceSize* const memory_size_out,
+    bool export_metal_buffer) {
   const VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
 
@@ -85,20 +87,36 @@ bool CreateDedicatedAllocationBuffer(
   }
 
   VkMemoryAllocateInfo memory_allocate_info;
+  VkMemoryAllocateInfo* memory_allocate_info_last = &memory_allocate_info;
   memory_allocate_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
   memory_allocate_info.pNext = nullptr;
   memory_allocate_info.allocationSize = memory_requirements.size;
   memory_allocate_info.memoryTypeIndex = memory_type;
   VkMemoryDedicatedAllocateInfo memory_dedicated_allocate_info;
   if (vulkan_device->extensions().ext_1_1_KHR_dedicated_allocation) {
-    memory_dedicated_allocate_info.pNext = memory_allocate_info.pNext;
-    memory_allocate_info.pNext = &memory_dedicated_allocate_info;
+    memory_allocate_info_last->pNext = &memory_dedicated_allocate_info;
+    memory_allocate_info_last = reinterpret_cast<VkMemoryAllocateInfo*>(
+        &memory_dedicated_allocate_info);
     memory_dedicated_allocate_info.sType =
         VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
     memory_dedicated_allocate_info.pNext = nullptr;
     memory_dedicated_allocate_info.image = VK_NULL_HANDLE;
     memory_dedicated_allocate_info.buffer = buffer;
   }
+#if XE_PLATFORM_MAC
+  VkExportMetalObjectCreateInfoEXT export_metal_object_create_info;
+  if (export_metal_buffer &&
+      vulkan_device->extensions().ext_EXT_metal_objects) {
+    memory_allocate_info_last->pNext = &export_metal_object_create_info;
+    export_metal_object_create_info.sType =
+        VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
+    export_metal_object_create_info.pNext = nullptr;
+    export_metal_object_create_info.exportObjectType =
+        VK_EXPORT_METAL_OBJECT_TYPE_METAL_BUFFER_BIT_EXT;
+  }
+#else
+  (void)export_metal_buffer;
+#endif
   VkDeviceMemory memory;
   if (dfn.vkAllocateMemory(device, &memory_allocate_info, nullptr, &memory) !=
       VK_SUCCESS) {
@@ -129,12 +147,30 @@ bool CreateDedicatedAllocationImage(const VulkanDevice* const vulkan_device,
                                     VkImage& image_out,
                                     VkDeviceMemory& memory_out,
                                     uint32_t* const memory_type_out,
-                                    VkDeviceSize* const memory_size_out) {
+                                    VkDeviceSize* const memory_size_out,
+                                    bool export_metal_texture) {
   const VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
 
+  VkImageCreateInfo image_create_info = create_info;
+#if XE_PLATFORM_MAC
+  VkExportMetalObjectCreateInfoEXT export_metal_object_create_info;
+  if (export_metal_texture &&
+      vulkan_device->extensions().ext_EXT_metal_objects) {
+    export_metal_object_create_info.sType =
+        VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
+    export_metal_object_create_info.pNext = image_create_info.pNext;
+    export_metal_object_create_info.exportObjectType =
+        VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT;
+    image_create_info.pNext = &export_metal_object_create_info;
+  }
+#else
+  (void)export_metal_texture;
+#endif
+
   VkImage image;
-  if (dfn.vkCreateImage(device, &create_info, nullptr, &image) != VK_SUCCESS) {
+  if (dfn.vkCreateImage(device, &image_create_info, nullptr, &image) !=
+      VK_SUCCESS) {
     return false;
   }
 

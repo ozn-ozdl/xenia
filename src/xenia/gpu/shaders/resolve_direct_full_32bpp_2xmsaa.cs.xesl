@@ -1,0 +1,372 @@
+/**
+ ******************************************************************************
+ * Xenia : Xbox 360 Emulator Research Project                                 *
+ ******************************************************************************
+ * Copyright 2026. Released under the BSD license - see LICENSE in the root.  *
+ ******************************************************************************
+ */
+
+#include "endian.xesli"
+#include "pixel_formats.xesli"
+#include "texture_address.xesli"
+
+#define kXenosCopySampleSelect_0 0u
+#define kXenosCopySampleSelect_1 1u
+#define kXenosCopySampleSelect_2 2u
+#define kXenosCopySampleSelect_3 3u
+#define kXenosCopySampleSelect_01 4u
+#define kXenosCopySampleSelect_23 5u
+#define kXenosCopySampleSelect_0123 6u
+
+#define kXenosMsaaSamples_2X 1u
+#define kXenosMsaaSamples_4X 2u
+
+push_const_begin_xe(b0, space0)
+  // xe::gpu::draw_util::ResolveEdramInfo.
+  uint xe_resolve_direct_edram_info;
+  // xe::gpu::draw_util::ResolveCoordinateInfo.
+  uint xe_resolve_direct_coordinate_info;
+  // Sanitized RB_COPY_DEST_INFO.
+  uint xe_resolve_direct_dest_info;
+  // xe::gpu::draw_util::ResolveCopyDestCoordinateInfo.
+  uint xe_resolve_direct_dest_coordinate_info;
+  uint xe_resolve_direct_dest_base;
+  // Bits 0..10: source base tiles. Bits 11..20: source pitch tiles.
+  uint xe_resolve_direct_source_info;
+  uint xe_resolve_direct_flags;
+  // Kept for layout compatibility with the direct resolve push constants.
+  uint xe_resolve_direct_source_sample;
+  uint xe_resolve_direct_msaa_2x_sample_0;
+  uint xe_resolve_direct_msaa_2x_sample_1;
+push_const_end_xe
+
+byte_buffer_align16_wo_declare_xe(xe_resolve_direct_dest, set=0, binding=0,
+                                  u0, space0)
+
+float4_xe XeResolveDirectFull32bppPrepareSource(float4_xe pixel,
+                                                uint edram_format) {
+  switch (edram_format) {
+    case kXenosColorRenderTargetFormat_16_16:
+    case kXenosColorRenderTargetFormat_16_16_FLOAT:
+      return float4_xe(pixel.xy, 0.0f, 0.0f);
+    case kXenosColorRenderTargetFormat_32_FLOAT:
+      return float4_xe(pixel.x, 0.0f, 0.0f, 0.0f);
+    default:
+      return pixel;
+  }
+}
+
+uint XeResolveDirectFull32bpp2xSampleId(uint source_texel_y) {
+  return ((source_texel_y & 1u) != 0u)
+             ? push_const_xe(xe_resolve_direct_msaa_2x_sample_1)
+             : push_const_xe(xe_resolve_direct_msaa_2x_sample_0);
+}
+
+uint2_xe XeResolveDirectFull32bppSampleOffsetForIndex(uint sample_index) {
+  return (uint_x2_xe(sample_index) >> uint2_xe(1u, 0u)) & 1u;
+}
+
+#define XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(source_texel, msaa_samples,        \
+                                            edram_format)                     \
+  XeResolveDirectFull32bppPrepareSource(                                      \
+      texel_fetch_2d_ms_xe(                                                   \
+          xe_resolve_direct_source,                                           \
+          (msaa_samples) >= kXenosMsaaSamples_4X                              \
+              ? int2_xe((source_texel).x >> 1u, (source_texel).y >> 1u)       \
+              : int2_xe((source_texel).x, (source_texel).y >> 1u),            \
+          int((msaa_samples) >= kXenosMsaaSamples_4X                          \
+                  ? (((source_texel).x & 1u) | (((source_texel).y & 1u) << 1u)) \
+                  : XeResolveDirectFull32bpp2xSampleId((source_texel).y))),   \
+      edram_format)
+
+#ifdef XE_RESOLVE_DIRECT_FRAGMENT
+entry_outputs_begin_xe
+entry_outputs_end_stage_inputs_begin_xe
+entry_stage_inputs_end_bindings_begin_pixel_xe
+#else
+  #define LOCAL_SIZE_X_XE 8
+  #define LOCAL_SIZE_Y_XE 8
+  #define LOCAL_SIZE_Z_XE 1
+entry_bindings_begin_compute_xe
+#endif
+  push_const_binding_xe(buffer(0))
+  entry_binding_next_xe
+  byte_buffer_wo_binding_xe(xe_resolve_direct_dest, buffer(1))
+  entry_binding_next_xe
+  texture_xe(texture_2d_ms_xe, xe_resolve_direct_source, set=1, binding=0, t0,
+             space0, texture(0))
+#ifdef XE_RESOLVE_DIRECT_MATERIALIZE
+  entry_binding_next_xe
+#ifdef XE_RESOLVE_DIRECT_MATERIALIZE_RAW_UINT
+  image_wo_xe(image_2d_uint_xe, XE_RESOLVE_DIRECT_MATERIALIZE_FORMAT,
+              xe_resolve_direct_texture, set=2, binding=0, u0, space0,
+              texture(1))
+#else
+  image_wo_xe(image_2d_xe, XE_RESOLVE_DIRECT_MATERIALIZE_FORMAT,
+              xe_resolve_direct_texture, set=2, binding=0, u0, space0,
+              texture(1))
+#endif
+#endif
+#ifdef XE_RESOLVE_DIRECT_FRAGMENT
+entry_bindings_end_inputs_begin_xe
+  entry_in_pixel_coord_xe
+entry_inputs_end_code_begin_xe
+#undef in_global_thread_id_xe
+#define in_global_thread_id_xe xe_resolve_direct_fragment_thread_id
+  uint3_xe xe_resolve_direct_fragment_thread_id =
+      uint3_xe(uint2_xe(in_pixel_coord_xe.xy), 0u);
+#else
+entry_bindings_end_inputs_begin_compute_xe
+  entry_in_global_thread_id_xe
+entry_inputs_end_code_begin_compute_xe
+#endif
+{
+  uint edram_info = push_const_xe(xe_resolve_direct_edram_info);
+  uint coordinate_info = push_const_xe(xe_resolve_direct_coordinate_info);
+  uint dest_info = push_const_xe(xe_resolve_direct_dest_info);
+  uint dest_coordinate_info =
+      push_const_xe(xe_resolve_direct_dest_coordinate_info);
+  uint source_info = push_const_xe(xe_resolve_direct_source_info);
+
+  uint width_div_8 =
+      (coordinate_info >> 5u) & ((1u << 11u) - 1u);
+  uint2_xe pixel_index = in_global_thread_id_xe.xy << uint2_xe(2u, 0u);
+  dont_flatten_xe
+  if (pixel_index.x >= (width_div_8 << 3u)) {
+    return;
+  }
+
+  uint2_xe edram_offset =
+      (((uint_x2_xe(coordinate_info) >> uint2_xe(0u, 4u)) &
+        ((uint_x2_xe(1u) << uint2_xe(4u, 1u)) - 1u)) <<
+       3u);
+
+  uint msaa_samples = (edram_info >> 10u) & ((1u << 2u) - 1u);
+  uint sample_select = (dest_coordinate_info >> 28u) & ((1u << 3u) - 1u);
+  uint sample_index;
+  if (sample_select <= kXenosCopySampleSelect_3) {
+    sample_index = sample_select;
+  } else if (sample_select == kXenosCopySampleSelect_23) {
+    sample_index = 2u;
+  } else {
+    sample_index = 0u;
+  }
+  uint2_xe sample_offset =
+      XeResolveDirectFull32bppSampleOffsetForIndex(sample_index);
+  uint2_xe source_pixel = pixel_index + edram_offset;
+  uint2_xe source_edram_sample =
+      msaa_samples >= kXenosMsaaSamples_4X
+          ? ((source_pixel << uint_x2_xe(1u)) + sample_offset)
+          : ((source_pixel << uint2_xe(0u, 1u)) + sample_offset);
+
+  uint edram_pitch_tiles = edram_info & ((1u << 10u) - 1u);
+  uint edram_base_tiles = (edram_info >> 13u) & ((1u << 11u) - 1u);
+  uint source_base_tiles = source_info & ((1u << 11u) - 1u);
+  uint source_pitch_tiles = (source_info >> 11u) & ((1u << 10u) - 1u);
+
+  const uint2_xe tile_size_samples = uint2_xe(80u, 16u);
+  uint2_xe tile_offset_xy = source_edram_sample / tile_size_samples;
+  uint source_tile =
+      edram_base_tiles + tile_offset_xy.y * edram_pitch_tiles +
+      tile_offset_xy.x;
+  uint source_local_tile = source_tile - source_base_tiles;
+  uint2_xe source_tile_xy =
+      uint2_xe(source_local_tile % source_pitch_tiles,
+               source_local_tile / source_pitch_tiles);
+  uint2_xe source_in_tile =
+      source_edram_sample - tile_offset_xy * tile_size_samples;
+  uint2_xe source_pixel_base =
+      source_tile_xy * tile_size_samples + source_in_tile;
+
+  uint edram_format = (edram_info >> 24u) & ((1u << 4u) - 1u);
+  float4_xe pixel_0 =
+      XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(source_pixel_base, msaa_samples,
+                                          edram_format);
+  float4_xe pixel_1 =
+      XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base + uint2_xe(msaa_samples >= kXenosMsaaSamples_4X
+                                           ? 2u
+                                           : 1u,
+                                       0u),
+          msaa_samples, edram_format);
+  float4_xe pixel_2 =
+      XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base + uint2_xe(msaa_samples >= kXenosMsaaSamples_4X
+                                           ? 4u
+                                           : 2u,
+                                       0u),
+          msaa_samples, edram_format);
+  float4_xe pixel_3 =
+      XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base + uint2_xe(msaa_samples >= kXenosMsaaSamples_4X
+                                           ? 6u
+                                           : 3u,
+                                       0u),
+          msaa_samples, edram_format);
+
+  float dest_exp_bias_factor = int_bits_to_float_xe(
+      (int(dest_info) << (32 - (16 + 6)) >> (32 - 6) << 23) +
+      float_bits_to_int_xe(1.0f));
+  dont_flatten_xe
+  if (sample_select >= kXenosCopySampleSelect_01) {
+    uint resolve_second_sample_index =
+        sample_select == kXenosCopySampleSelect_23 ? 3u : 1u;
+    uint2_xe resolve_sample_offset =
+        XeResolveDirectFull32bppSampleOffsetForIndex(resolve_second_sample_index);
+    uint2_xe source_pixel_base_1 =
+        source_pixel_base - sample_offset + resolve_sample_offset;
+    pixel_0 += XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+        source_pixel_base_1, msaa_samples, edram_format);
+    pixel_1 +=
+        XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+            source_pixel_base_1 + uint2_xe(msaa_samples >= kXenosMsaaSamples_4X
+                                               ? 2u
+                                               : 1u,
+                                           0u),
+            msaa_samples, edram_format);
+    pixel_2 +=
+        XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+            source_pixel_base_1 + uint2_xe(msaa_samples >= kXenosMsaaSamples_4X
+                                               ? 4u
+                                               : 2u,
+                                           0u),
+            msaa_samples, edram_format);
+    pixel_3 +=
+        XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+            source_pixel_base_1 + uint2_xe(msaa_samples >= kXenosMsaaSamples_4X
+                                               ? 6u
+                                               : 3u,
+                                           0u),
+            msaa_samples, edram_format);
+    dest_exp_bias_factor *= 0.5f;
+    dont_flatten_xe
+    if (sample_select >= kXenosCopySampleSelect_0123) {
+      uint2_xe source_pixel_base_2 =
+          source_pixel_base - sample_offset +
+          XeResolveDirectFull32bppSampleOffsetForIndex(2u);
+      uint2_xe source_pixel_base_3 =
+          source_pixel_base - sample_offset +
+          XeResolveDirectFull32bppSampleOffsetForIndex(3u);
+      pixel_0 += XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base_2, msaa_samples, edram_format);
+      pixel_1 += XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base_2 +
+              uint2_xe(msaa_samples >= kXenosMsaaSamples_4X ? 2u : 1u, 0u),
+          msaa_samples, edram_format);
+      pixel_2 += XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base_2 +
+              uint2_xe(msaa_samples >= kXenosMsaaSamples_4X ? 4u : 2u, 0u),
+          msaa_samples, edram_format);
+      pixel_3 += XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base_2 +
+              uint2_xe(msaa_samples >= kXenosMsaaSamples_4X ? 6u : 3u, 0u),
+          msaa_samples, edram_format);
+      pixel_0 += XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base_3, msaa_samples, edram_format);
+      pixel_1 += XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base_3 +
+              uint2_xe(msaa_samples >= kXenosMsaaSamples_4X ? 2u : 1u, 0u),
+          msaa_samples, edram_format);
+      pixel_2 += XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base_3 +
+              uint2_xe(msaa_samples >= kXenosMsaaSamples_4X ? 4u : 2u, 0u),
+          msaa_samples, edram_format);
+      pixel_3 += XE_RESOLVE_DIRECT_FULL32_FETCH_MSAA(
+          source_pixel_base_3 +
+              uint2_xe(msaa_samples >= kXenosMsaaSamples_4X ? 6u : 3u, 0u),
+          msaa_samples, edram_format);
+      dest_exp_bias_factor *= 0.5f;
+    }
+  }
+
+  uint dest_format = (dest_info >> 7u) & ((1u << 6u) - 1u);
+  if ((edram_format == kXenosColorRenderTargetFormat_2_10_10_10_FLOAT ||
+       edram_format ==
+           kXenosColorRenderTargetFormat_2_10_10_10_FLOAT_AS_16_16_16_16) &&
+      dest_format != kXenosFormat_16_16_16_16_FLOAT &&
+      dest_format != kXenosFormat_32_32_32_32_FLOAT) {
+    pixel_0.xyz *= dest_exp_bias_factor;
+    pixel_1.xyz *= dest_exp_bias_factor;
+    pixel_2.xyz *= dest_exp_bias_factor;
+    pixel_3.xyz *= dest_exp_bias_factor;
+  } else {
+    pixel_0 *= dest_exp_bias_factor;
+    pixel_1 *= dest_exp_bias_factor;
+    pixel_2 *= dest_exp_bias_factor;
+    pixel_3 *= dest_exp_bias_factor;
+  }
+
+  bool dest_swap = (dest_info & (1u << 24u)) != 0u;
+  dont_flatten_xe
+  if (dest_swap) {
+    pixel_0 = pixel_0.bgra;
+    pixel_1 = pixel_1.bgra;
+    pixel_2 = pixel_2.bgra;
+    pixel_3 = pixel_3.bgra;
+  }
+
+  uint4_xe packed =
+      XePack32bpp4Pixels(pixel_0, pixel_1, pixel_2, pixel_3, dest_format);
+
+  uint dest_endian_128 = dest_info & ((1u << 3u) - 1u);
+  bool dest_is_array = (dest_info & (1u << 3u)) != 0u;
+  uint dest_slice = (dest_info >> 4u) & ((1u << 3u) - 1u);
+  uint dest_row_pitch_macro_tiles =
+      dest_coordinate_info & ((1u << 10u) - 1u);
+  uint dest_slice_pitch_3d_macro_tiles =
+      ((dest_coordinate_info >> 10u) & ((1u << 10u) - 1u)) <<
+      (5 - XENOS_TEXTURE_MACRO_TILE_HEIGHT_3D_LOG2);
+  uint2_xe dest_xy_offset =
+      (((uint_x2_xe(dest_coordinate_info) >> uint2_xe(20u, 24u)) &
+        ((1u << 4u) - 1u)) <<
+       3u);
+  uint2_xe dest_position = pixel_index + dest_xy_offset;
+  uint dest_address;
+  dont_flatten_xe
+  if (dest_is_array) {
+    dest_address = uint(XenosTextureTiledAddress3D(
+        int3_xe(uint3_xe(dest_position, dest_slice)),
+        dest_row_pitch_macro_tiles, dest_slice_pitch_3d_macro_tiles, 2u));
+  } else {
+    dest_address = uint(XenosTextureTiledAddress2D(
+        int2_xe(dest_position), dest_row_pitch_macro_tiles, 2u));
+  }
+  dest_address += push_const_xe(xe_resolve_direct_dest_base);
+
+  uint4_xe packed_endian = XeEndianSwap32(packed, dest_endian_128);
+  byte_buffer_align16_store16_xe(xe_resolve_direct_dest, dest_address,
+                                 packed_endian);
+#ifdef XE_RESOLVE_DIRECT_MATERIALIZE
+#ifdef XE_RESOLVE_DIRECT_MATERIALIZE_RAW_UINT
+  image_store_2d_r32ui_xe(xe_resolve_direct_texture, dest_position,
+                           packed.x);
+  image_store_2d_r32ui_xe(
+      xe_resolve_direct_texture, dest_position + uint2_xe(1u, 0u),
+      packed.y);
+  image_store_2d_r32ui_xe(
+      xe_resolve_direct_texture, dest_position + uint2_xe(2u, 0u),
+      packed.z);
+  image_store_2d_r32ui_xe(
+      xe_resolve_direct_texture, dest_position + uint2_xe(3u, 0u),
+      packed.w);
+#else
+  image_store_2d_rgba_xe(
+      xe_resolve_direct_texture, dest_position,
+      XE_RESOLVE_DIRECT_MATERIALIZE_UNPACK(packed.x));
+  image_store_2d_rgba_xe(
+      xe_resolve_direct_texture, dest_position + uint2_xe(1u, 0u),
+      XE_RESOLVE_DIRECT_MATERIALIZE_UNPACK(packed.y));
+  image_store_2d_rgba_xe(
+      xe_resolve_direct_texture, dest_position + uint2_xe(2u, 0u),
+      XE_RESOLVE_DIRECT_MATERIALIZE_UNPACK(packed.z));
+  image_store_2d_rgba_xe(
+      xe_resolve_direct_texture, dest_position + uint2_xe(3u, 0u),
+      XE_RESOLVE_DIRECT_MATERIALIZE_UNPACK(packed.w));
+#endif
+#endif
+}
+#ifdef XE_RESOLVE_DIRECT_FRAGMENT
+entry_code_end_xe
+#else
+entry_code_end_compute_xe
+#endif

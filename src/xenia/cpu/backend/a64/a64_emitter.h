@@ -120,6 +120,7 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   void CallExtern(const hir::Instr* instr, const Function* function);
   void CallNative(void* fn);
   void CallNativeSafe(void* fn);
+  void LoadConstant64FromTail(const Xbyak_aarch64::XReg& dest, uint64_t value);
   void SetReturnAddress(uint64_t value);
 
   // Backend context register = x19.
@@ -208,6 +209,7 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   static const uint32_t vec_reg_map_[VEC_COUNT];
 
   std::vector<TailEmitter> tail_code_;
+  std::unordered_map<uint64_t, size_t> tail_constant_labels_;
   std::vector<Xbyak_aarch64::Label*> label_cache_;
 
   // Map from HIR label IDs to xbyak_aarch64 Labels.

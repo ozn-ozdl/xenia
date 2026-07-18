@@ -39,6 +39,7 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/ui/vulkan/linked_type_descriptor_set_allocator.h"
 #include "xenia/ui/vulkan/vulkan_gpu_completion_timeline.h"
+#include "xenia/ui/vulkan/vulkan_metal_interop.h"
 #include "xenia/ui/vulkan/vulkan_presenter.h"
 #include "xenia/ui/vulkan/vulkan_provider.h"
 #include "xenia/ui/vulkan/vulkan_upload_buffer_pool.h"
@@ -56,6 +57,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Single-descriptor layouts for use within a single frame.
   enum class SingleTransientDescriptorLayout {
     kStorageBufferCompute,
+    kStorageImageCompute,
     kCount,
   };
 
@@ -171,7 +173,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   uint64_t GetCompletedSubmission() const {
     return completion_timeline_.GetCompletedSubmissionFromLastUpdate();
   }
-  uint64_t GetCurrentTransientSubmission() const { return GetCurrentSubmission(); }
+  uint64_t GetCurrentTransientSubmission() const {
+    return GetCurrentSubmission();
+  }
   uint64_t GetCompletedTransientSubmission() const {
     return GetCompletedSubmission();
   }
@@ -189,6 +193,31 @@ class VulkanCommandProcessor final : public CommandProcessor {
   uint64_t GetCurrentFrame() const { return frame_current_; }
   uint64_t GetCompletedFrame() const { return frame_completed_; }
 
+  enum class BarrierSubmitSource : uint32_t {
+    kCommandProcessor,
+    kRenderTargetCache,
+    kTextureCache,
+    kSharedMemory,
+    kCount,
+  };
+
+  // The subsystem that requested a pending barrier. This is tracked
+  // separately from BarrierSubmitSource because barriers may be accumulated by
+  // one subsystem and flushed later by another one before guest drawing.
+  enum class BarrierProducer : uint32_t {
+    kCommandProcessor,
+    kPrimitiveProcessor,
+    kRenderTargetCache,
+    kTextureCache,
+    kSharedMemory,
+    kCount,
+  };
+  static constexpr size_t kBarrierProducerMaskCount =
+      size_t(1) << size_t(BarrierProducer::kCount);
+  static constexpr size_t kSharedMemoryUsageCount = 4;
+  static constexpr size_t kSharedMemoryUsageTransitionCount =
+      kSharedMemoryUsageCount * kSharedMemoryUsageCount;
+
   // Submission must be open to insert barriers. If no pipeline stages access
   // the resource in a synchronization scope, the stage masks should be 0 (top /
   // bottom of pipe should be specified only if explicitly needed). Returning
@@ -199,6 +228,19 @@ class VulkanCommandProcessor final : public CommandProcessor {
       VkAccessFlags src_access_mask, VkAccessFlags dst_access_mask,
       uint32_t src_queue_family_index = VK_QUEUE_FAMILY_IGNORED,
       uint32_t dst_queue_family_index = VK_QUEUE_FAMILY_IGNORED,
+      bool skip_if_equal = true) {
+    return PushBufferMemoryBarrier(
+        BarrierProducer::kCommandProcessor, buffer, offset, size,
+        src_stage_mask, dst_stage_mask, src_access_mask, dst_access_mask,
+        src_queue_family_index, dst_queue_family_index, skip_if_equal);
+  }
+  bool PushBufferMemoryBarrier(
+      BarrierProducer producer, VkBuffer buffer, VkDeviceSize offset,
+      VkDeviceSize size, VkPipelineStageFlags src_stage_mask,
+      VkPipelineStageFlags dst_stage_mask, VkAccessFlags src_access_mask,
+      VkAccessFlags dst_access_mask,
+      uint32_t src_queue_family_index = VK_QUEUE_FAMILY_IGNORED,
+      uint32_t dst_queue_family_index = VK_QUEUE_FAMILY_IGNORED,
       bool skip_if_equal = true);
   bool PushImageMemoryBarrier(
       VkImage image, const VkImageSubresourceRange& subresource_range,
@@ -207,16 +249,47 @@ class VulkanCommandProcessor final : public CommandProcessor {
       VkImageLayout old_layout, VkImageLayout new_layout,
       uint32_t src_queue_family_index = VK_QUEUE_FAMILY_IGNORED,
       uint32_t dst_queue_family_index = VK_QUEUE_FAMILY_IGNORED,
+      bool skip_if_equal = true) {
+    return PushImageMemoryBarrier(
+        BarrierProducer::kCommandProcessor, image, subresource_range,
+        src_stage_mask, dst_stage_mask, src_access_mask, dst_access_mask,
+        old_layout, new_layout, src_queue_family_index, dst_queue_family_index,
+        skip_if_equal);
+  }
+  bool PushImageMemoryBarrier(
+      BarrierProducer producer, VkImage image,
+      const VkImageSubresourceRange& subresource_range,
+      VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
+      VkAccessFlags src_access_mask, VkAccessFlags dst_access_mask,
+      VkImageLayout old_layout, VkImageLayout new_layout,
+      uint32_t src_queue_family_index = VK_QUEUE_FAMILY_IGNORED,
+      uint32_t dst_queue_family_index = VK_QUEUE_FAMILY_IGNORED,
       bool skip_if_equal = true);
+  // Associates a shared-memory usage transition with the currently pending
+  // barrier batch for diagnostic attribution. The usage indices correspond to
+  // VulkanSharedMemory::Usage and are deliberately passed as integers here to
+  // avoid coupling the command processor header to the shared-memory class.
+  void NotePendingSharedMemoryBarrierTransition(uint32_t source_usage,
+                                                uint32_t destination_usage);
   // Returns whether any barriers have been submitted - if true is returned, the
   // render pass will also be closed.
-  bool SubmitBarriers(bool force_end_render_pass);
+  bool SubmitBarriers(
+      bool force_end_render_pass,
+      BarrierSubmitSource source = BarrierSubmitSource::kCommandProcessor);
 
   // If not started yet, begins a render pass from the render target cache.
   // Submission must be open.
   void SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       VkRenderPass render_pass,
-      const VulkanRenderTargetCache::Framebuffer* framebuffer);
+      const VulkanRenderTargetCache::Framebuffer* framebuffer,
+      bool has_direct_resolve_subpass = false);
+  bool IsRenderTargetCacheRenderPassOpen(
+      VkRenderPass render_pass,
+      const VulkanRenderTargetCache::Framebuffer* framebuffer) const {
+    return current_render_pass_ == render_pass &&
+           current_framebuffer_ == framebuffer;
+  }
+  bool EnterDirectResolveSubpass();
   // Must be called before doing anything outside the render pass scope,
   // including adding pipeline barriers that are not a part of the render pass
   // scope. Submission must be open.
@@ -272,6 +345,31 @@ class VulkanCommandProcessor final : public CommandProcessor {
   XE_FORCEINLINE
   virtual void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                      uint32_t num_registers) override;
+  XE_FORCEINLINE
+  void WriteRegisterRangeFromRing(xe::RingBuffer* ring, uint32_t base,
+                                  uint32_t num_registers) override;
+  XE_NOINLINE
+  void WriteRegisterRangeFromRing_WraparoundCase(xe::RingBuffer* ring,
+                                                 uint32_t base,
+                                                 uint32_t num_registers);
+  XE_NOINLINE
+  void WriteOneRegisterFromRing(uint32_t base, uint32_t num_times);
+
+  XE_FORCEINLINE
+  void WriteALURangeFromRing(xe::RingBuffer* ring, uint32_t base,
+                             uint32_t num_times);
+  XE_FORCEINLINE
+  void WriteFetchRangeFromRing(xe::RingBuffer* ring, uint32_t base,
+                               uint32_t num_times);
+  XE_FORCEINLINE
+  void WriteBoolRangeFromRing(xe::RingBuffer* ring, uint32_t base,
+                              uint32_t num_times);
+  XE_FORCEINLINE
+  void WriteLoopRangeFromRing(xe::RingBuffer* ring, uint32_t base,
+                              uint32_t num_times);
+  XE_FORCEINLINE
+  void WriteREGISTERSRangeFromRing(xe::RingBuffer* ring, uint32_t base,
+                                   uint32_t num_times);
 
   void OnGammaRamp256EntryTableValueWritten() override;
   void OnGammaRampPWLValueWritten() override;
@@ -571,12 +669,16 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Direct3D 12 PIX warnings.
   static constexpr uint32_t kLinkedTypeDescriptorPoolSetCount = 32768;
   static const VkDescriptorPoolSize kDescriptorPoolSizeUniformBuffer;
+  static const VkDescriptorPoolSize kDescriptorPoolSizeUniformBufferDynamic;
   static const VkDescriptorPoolSize kDescriptorPoolSizeStorageBuffer;
+  static const VkDescriptorPoolSize kDescriptorPoolSizeStorageImage;
   static const VkDescriptorPoolSize kDescriptorPoolSizeTextures[2];
   ui::vulkan::LinkedTypeDescriptorSetAllocator
       transient_descriptor_allocator_uniform_buffer_;
   ui::vulkan::LinkedTypeDescriptorSetAllocator
       transient_descriptor_allocator_storage_buffer_;
+  ui::vulkan::LinkedTypeDescriptorSetAllocator
+      transient_descriptor_allocator_storage_image_;
   std::deque<UsedSingleTransientDescriptor> single_transient_descriptors_used_;
   std::array<std::vector<VkDescriptorSet>,
              size_t(SingleTransientDescriptorLayout::kCount)>
@@ -585,6 +687,20 @@ class VulkanCommandProcessor final : public CommandProcessor {
   std::deque<std::pair<uint64_t, VkDescriptorSet>>
       constants_transient_descriptors_used_;
   std::vector<VkDescriptorSet> constants_transient_descriptors_free_;
+
+  // vulkan_dynamic_uniform_constants experiment state. The descriptor set is
+  // only rewritten when a constant buffer's VkBuffer handle (uniform pool page
+  // flip) or range (float constant count change) changes; constant value
+  // updates only change the offsets passed to vkCmdBindDescriptorSets.
+  bool dynamic_constants_set_valid_ = false;
+  VkDescriptorSet dynamic_constants_set_ = VK_NULL_HANDLE;
+  VkDescriptorBufferInfo dynamic_constants_set_buffers_
+      [SpirvShaderTranslator::kConstantBufferCount] = {};
+  // The last set and offsets actually bound on the deferred command buffer.
+  bool dynamic_constants_bound_valid_ = false;
+  VkDescriptorSet dynamic_constants_bound_set_ = VK_NULL_HANDLE;
+  uint32_t dynamic_constants_bound_offsets_
+      [SpirvShaderTranslator::kConstantBufferCount] = {};
 
   ui::vulkan::LinkedTypeDescriptorSetAllocator
       transient_descriptor_allocator_textures_;
@@ -598,6 +714,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   std::unique_ptr<VulkanSharedMemory> shared_memory_;
 
   std::unique_ptr<VulkanPrimitiveProcessor> primitive_processor_;
+
+  std::unique_ptr<ui::vulkan::VulkanMetalInterop> metal_interop_;
 
   std::unique_ptr<VulkanRenderTargetCache> render_target_cache_;
 
@@ -669,6 +787,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
   };
   std::vector<PendingBarrier> pending_barriers_;
   PendingBarrier current_pending_barrier_;
+  uint32_t pending_barrier_producer_mask_ = 0;
+  uint32_t pending_shared_memory_usage_transition_mask_ = 0;
 
   // GPU-local scratch buffer.
   static constexpr VkDeviceSize kScratchBufferSizeIncrement = 16 * 1024 * 1024;
@@ -723,7 +843,35 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Cache render pass currently started in the command buffer with the
   // framebuffer.
   VkRenderPass current_render_pass_;
+  bool current_render_pass_has_direct_resolve_subpass_ = false;
+  bool current_render_pass_in_direct_resolve_subpass_ = false;
   const VulkanRenderTargetCache::Framebuffer* current_framebuffer_;
+  uint32_t render_pass_begins_this_frame_ = 0;
+  uint32_t render_pass_reuses_this_frame_ = 0;
+  uint32_t render_pass_ends_this_frame_ = 0;
+  uint32_t render_pass_switch_ends_this_frame_ = 0;
+  uint32_t render_pass_barrier_ends_this_frame_ = 0;
+  std::array<uint32_t, size_t(BarrierSubmitSource::kCount)>
+      render_pass_barrier_ends_by_source_this_frame_ = {};
+  // One bucket per sole producer, plus one bucket for batches containing
+  // barriers requested by multiple producers.
+  std::array<uint32_t, size_t(BarrierProducer::kCount) + 1>
+      render_pass_barrier_ends_by_producer_this_frame_ = {};
+  std::array<std::array<uint32_t, kBarrierProducerMaskCount>,
+             size_t(BarrierSubmitSource::kCount)>
+      render_pass_barrier_ends_by_source_and_producer_mask_this_frame_ = {};
+  // One bucket per exact shared-memory usage transition, plus one for a batch
+  // with no transition metadata or multiple distinct transitions.
+  std::array<uint32_t, kSharedMemoryUsageTransitionCount + 1>
+      render_pass_barrier_ends_shared_only_by_transition_this_frame_ = {};
+  uint32_t render_pass_submission_ends_this_frame_ = 0;
+  uint32_t copy_buffer_gamma_ramp_this_frame_ = 0;
+  uint32_t copy_buffer_memexport_this_frame_ = 0;
+  uint32_t copy_buffer_readback_resolve_this_frame_ = 0;
+  uint32_t copy_buffer_fast_readback_this_frame_ = 0;
+  uint32_t barriers_flushed_this_frame_ = 0;
+  uint32_t buffer_memory_barriers_this_frame_ = 0;
+  uint32_t image_memory_barriers_this_frame_ = 0;
 
   // Currently bound graphics pipeline, either from the pipeline cache (with
   // potentially deferred creation - current_external_graphics_pipeline_ is
@@ -850,8 +998,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
     uint32_t write_index;
   };
   std::vector<PendingFastReadbackResolve> pending_fast_readback_resolves_;
-  std::unordered_map<uint64_t, size_t>
-      pending_fast_readback_resolve_indices_;
+  std::unordered_map<uint64_t, size_t> pending_fast_readback_resolve_indices_;
   uint64_t readback_resolve_fast_budget_frame_ = 0;
   uint32_t readback_resolve_fast_copies_this_frame_ = 0;
   uint32_t readback_resolve_fast_bytes_this_frame_ = 0;

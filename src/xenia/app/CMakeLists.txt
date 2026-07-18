@@ -118,15 +118,20 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     SDL2
   )
 elseif(APPLE)
-target_link_libraries(xenia-app PRIVATE
-xenia-apu-sdl
-SDL2
-iconv
-"-framework Cocoa"
-"-framework QuartzCore"
-"-framework Metal"
-"-framework MetalKit"
-)
+  target_link_libraries(xenia-app PRIVATE
+    xenia-apu-sdl
+    SDL2
+    iconv
+    "-framework Cocoa"
+    "-framework QuartzCore"
+    "-framework Metal"
+    "-framework MetalKit"
+    "-weak_framework MetalFX"
+  )
+
+  target_link_options(xenia-app PRIVATE
+    "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/macos_info.plist"
+  )
 endif()
 
 xe_target_defaults(xenia-app)

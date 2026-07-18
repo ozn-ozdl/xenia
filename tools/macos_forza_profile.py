@@ -30,6 +30,64 @@ DEFAULT_COUNTERS = [
     "gpu/texture_cache/textures_to_load_last",
     "gpu/texture_cache/textures_created",
     "gpu/texture_cache/textures_uploaded",
+    "gpu/texture_cache/textures_uploaded_last_frame",
+    "gpu/texture_cache/vulkan/load_dispatches_last_frame",
+    "gpu/texture_cache/vulkan/load_dispatch_groups_last_frame",
+    "gpu/texture_cache/vulkan/upload_copy_commands_last_frame",
+    "gpu/texture_cache/vulkan/upload_copy_regions_last_frame",
+    "gpu/texture_cache/vulkan/upload_bytes_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_materializations_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_materialized_bytes_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_rgba8_attempts_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_rgb10a2_attempts_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_other_format_attempts_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_invalid_inputs_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_unsupported_format_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_rgb10a2_size_limit_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_storage_unsupported_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_exact_match_misses_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_storage_view_failures_last_frame",
+    "gpu/texture_cache/vulkan/direct_resolve_descriptor_failures_last_frame",
+    "gpu/vulkan/rt/resolve_copy_dispatches_last_frame",
+    "gpu/vulkan/rt/resolve_copy_dispatch_groups_last_frame",
+    "gpu/vulkan/rt/resolve_fsi_clear_dispatches_last_frame",
+    "gpu/vulkan/rt/resolve_fsi_clear_dispatch_groups_last_frame",
+    "gpu/vulkan/rt/host_depth_store_dispatches_last_frame",
+    "gpu/vulkan/rt/host_depth_store_dispatch_groups_last_frame",
+    "gpu/vulkan/rt/dump_dispatches_last_frame",
+    "gpu/vulkan/rt/dump_dispatch_groups_last_frame",
+    "gpu/vulkan/rt/dump_skips_last_frame",
+    "gpu/vulkan/rt/direct_resolve_materialization_attempts_last_frame",
+    "gpu/vulkan/rt/direct_resolve_materializations_last_frame",
+    "gpu/vulkan/rt/direct_resolve_no_clear_dispatches_last_frame",
+    "gpu/vulkan/rt/direct_resolve_clear_depth_dispatches_last_frame",
+    "gpu/vulkan/rt/direct_resolve_clear_color_dispatches_last_frame",
+    "gpu/vulkan/rt/direct_resolve_source_current_attachment_dispatches_last_frame",
+    "gpu/vulkan/rt/direct_resolve_source_active_attachment_dispatches_last_frame",
+    "gpu/vulkan/rt/direct_resolve_in_render_pass_dispatches_last_frame",
+    "gpu/vulkan/render_pass_begins_last_frame",
+    "gpu/vulkan/render_pass_reuses_last_frame",
+    "gpu/vulkan/render_pass_ends_last_frame",
+    "gpu/vulkan/render_pass_switch_ends_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_cp_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_rt_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_texture_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_shared_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_producer_cp_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_producer_primitive_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_producer_rt_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_producer_texture_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_producer_shared_last_frame",
+    "gpu/vulkan/render_pass_barrier_ends_producer_mixed_last_frame",
+    "gpu/vulkan/render_pass_submission_ends_last_frame",
+    "gpu/vulkan/barriers_flushed_last_frame",
+    "gpu/vulkan/buffer_memory_barriers_last_frame",
+    "gpu/vulkan/image_memory_barriers_last_frame",
+    "gpu/vulkan/copy_buffer_gamma_ramp_last_frame",
+    "gpu/vulkan/copy_buffer_memexport_last_frame",
+    "gpu/vulkan/copy_buffer_readback_resolve_last_frame",
+    "gpu/vulkan/copy_buffer_fast_readback_last_frame",
     "gpu/pm4/wait_reg_mem_spins",
 ]
 
@@ -80,6 +138,12 @@ def parse_args() -> argparse.Namespace:
         help="Build the Release xenia_canary target before launching.",
     )
     parser.add_argument(
+        "--vsync",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable Xenia presentation synchronization (default: enabled).",
+    )
+    parser.add_argument(
         "--trace",
         action="store_true",
         help="Capture an xctrace Instruments run while Xenia is open.",
@@ -118,6 +182,23 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=20.0,
         help="Seconds to wait after launching Xenia before attaching xctrace.",
+    )
+    parser.add_argument(
+        "--trace-wait-for-enter",
+        action="store_true",
+        help=(
+            "In attach mode, launch Xenia and wait for Enter before starting "
+            "xctrace. This replaces --trace-delay so a reproducible scene can "
+            "be positioned manually."
+        ),
+    )
+    parser.add_argument(
+        "--allow-heavy-attached-metal-trace",
+        action="store_true",
+        help=(
+            "Allow Metal System Trace in attach mode despite its risk of "
+            "unbounded trace growth and stalled finalization."
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -205,13 +286,20 @@ def choose_trace_template(explicit_template: str) -> str:
     return "Time Profiler"
 
 
-def xenia_command(exe: Path, iso: Path, preset: str, extra_args: list[str]) -> list[str]:
+def xenia_command(
+    exe: Path,
+    iso: Path,
+    preset: str,
+    extra_args: list[str],
+    *,
+    vsync: bool = True,
+) -> list[str]:
     command = [
         str(exe),
         "--gpu=vulkan",
         "--apu=sdl",
         "--show_profiler=true",
-        "--vsync=true",
+        f"--vsync={'true' if vsync else 'false'}",
         "--framerate_limit=0",
         "--keyboard=true",
         "--keyboard_user_index=0",
@@ -385,7 +473,7 @@ def stop_trace(process: subprocess.Popen, timeout_seconds: float = 90.0) -> int:
         process.send_signal(signal.SIGINT)
 
     deadline = time.monotonic() + timeout_seconds
-    warned = False
+    interrupt_count = 0
     while process.poll() is None:
         try:
             return process.wait(timeout=1)
@@ -404,13 +492,22 @@ def stop_trace(process: subprocess.Popen, timeout_seconds: float = 90.0) -> int:
                     return process.wait()
             continue
         except KeyboardInterrupt:
-            if not warned:
+            interrupt_count += 1
+            if interrupt_count == 1:
                 print(
-                    "Waiting for xctrace to finish writing the trace; "
-                    "interrupting now can leave an unreadable bundle.",
+                    "xctrace is not stopping; terminating it. The trace "
+                    "bundle may be incomplete.",
                     file=sys.stderr,
                 )
-                warned = True
+                process.terminate()
+                deadline = min(deadline, time.monotonic() + 10.0)
+            else:
+                print(
+                    "xctrace is still unresponsive; killing it now.",
+                    file=sys.stderr,
+                )
+                process.kill()
+                return process.wait()
     return process.returncode
 
 
@@ -467,6 +564,14 @@ def wait_for_trace_delay(process: subprocess.Popen, delay_seconds: float) -> boo
 
 def main() -> int:
     args = parse_args()
+    if args.trace_wait_for_enter and (
+        not args.trace or args.trace_mode != "attach"
+    ):
+        print(
+            "error: --trace-wait-for-enter requires --trace-mode attach",
+            file=sys.stderr,
+        )
+        return 2
     exe = resolve_repo_path(args.exe)
     iso = resolve_repo_path(args.iso)
     run_dir = run_dir_for(args.output_dir, args.preset)
@@ -482,7 +587,9 @@ def main() -> int:
     if args.build and not args.dry_run:
         build_release()
 
-    command = xenia_command(exe, iso, args.preset, args.xenia_args)
+    command = xenia_command(
+        exe, iso, args.preset, args.xenia_args, vsync=args.vsync
+    )
     write_notes(run_dir, args.preset, command, trace_path)
 
     env = os.environ.copy()
@@ -496,10 +603,26 @@ def main() -> int:
     print(" ".join(command))
     if args.trace:
         template = choose_trace_template(args.trace_template)
+        if (
+            args.trace_mode == "attach"
+            and is_metal_system_trace(template)
+            and not args.allow_heavy_attached_metal_trace
+        ):
+            print(
+                "error: attached Metal System Trace is disabled because it "
+                "can keep recording while finalization is stalled and create "
+                "multi-gigabyte incomplete traces. Use launch-window mode, "
+                "a Time Profiler attachment, or explicitly pass "
+                "--allow-heavy-attached-metal-trace to accept the risk.",
+                file=sys.stderr,
+            )
+            return 2
         print(f"xctrace template: {template}")
         print(f"xctrace output: {trace_path}")
         print(f"xctrace mode: {args.trace_mode}")
-        if args.trace_delay > 0 and args.trace_mode == "attach":
+        if args.trace_wait_for_enter:
+            print("xctrace will wait for Enter before attaching.")
+        elif args.trace_delay > 0 and args.trace_mode == "attach":
             print(f"xctrace attach delay: {args.trace_delay:g}s")
         elif args.trace_delay > 0:
             print(f"xctrace warmup before kept window: {args.trace_delay:g}s")
@@ -601,9 +724,31 @@ def main() -> int:
         )
         try:
             if args.trace:
-                if args.trace_delay > 0:
-                    print(f"Waiting {args.trace_delay:g}s before starting xctrace...")
-                if wait_for_trace_delay(process, args.trace_delay):
+                if args.trace_wait_for_enter:
+                    print(
+                        "Position Xenia at the measurement scene, stop input, "
+                        "then press Enter to start xctrace."
+                    )
+                    try:
+                        input()
+                    except EOFError:
+                        print(
+                            "error: standard input closed while waiting to "
+                            "start xctrace",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    target_running = process.poll() is None
+                else:
+                    if args.trace_delay > 0:
+                        print(
+                            f"Waiting {args.trace_delay:g}s before starting "
+                            "xctrace..."
+                        )
+                    target_running = wait_for_trace_delay(
+                        process, args.trace_delay
+                    )
+                if target_running:
                     trace_log_file = xctrace_log_path.open("w", encoding="utf-8")
                     trace_process = start_attached_trace(
                         template, args.trace_time, trace_path, trace_log_file,
@@ -633,6 +778,15 @@ def main() -> int:
                         print("Xenia is still running; exit it when done.")
             return process.wait()
         except KeyboardInterrupt:
+            if trace_process:
+                stop_trace(trace_process, timeout_seconds=15.0)
+                trace_process = None
+                if (
+                    trace_path
+                    and not args.keep_failed_trace
+                    and not trace_was_saved(trace_path, xctrace_log_path)
+                ):
+                    cleanup_failed_trace(trace_path)
             if process.poll() is None:
                 process.send_signal(signal.SIGINT)
             return process.wait()

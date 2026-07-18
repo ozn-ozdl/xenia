@@ -9,6 +9,8 @@
 
 #include "xenia/gpu/gpu_flags.h"
 
+#include "xenia/base/platform.h"
+
 DEFINE_path(trace_gpu_prefix, "scratch/gpu/",
             "Prefix path for GPU trace files.", "GPU");
 DEFINE_bool(trace_gpu_stream, false, "Trace all GPU packets.", "GPU");
@@ -20,11 +22,13 @@ DEFINE_path(
 
 DEFINE_bool(vsync, true, "Enable VSYNC.", "GPU");
 
-DEFINE_uint64(framerate_limit, 0,
-              "Maximum frames per second. 0 = Unlimited frames.\n"
-              "Defaults to 60, when set to 0, and VSYNC is enabled.",
+DEFINE_uint64(framerate_limit, 120,
+              "Maximum virtual vblanks per second. On games that render on "
+              "every second vblank, 120 allows 60 FPS. 0 uses 60 while VSYNC "
+              "is enabled, or is unlimited while VSYNC is disabled.",
               "GPU");
 UPDATE_from_uint64(framerate_limit, 2024, 8, 31, 20, 60);
+UPDATE_from_uint64(framerate_limit, 2026, 7, 18, 9, 0);
 
 DEFINE_bool(
     gpu_allow_invalid_fetch_constants, true,
@@ -47,7 +51,8 @@ DEFINE_bool(
 
 // Extremely bright screen borders in 4D5307E6.
 // Reading between texels with half-pixel offset in 58410954.
-DEFINE_bool(half_pixel_offset, true,
+DEFINE_bool(
+    half_pixel_offset, true,
     "Enable support of vertex half-pixel offset (D3D9 PA_SU_VTX_CNTL "
     "PIX_CENTER). Generally games are aware of the half-pixel offset, and "
     "having this enabled is the correct behavior (disabling this may "
@@ -84,10 +89,103 @@ DEFINE_int32(anisotropic_override, -1,
              "  5 = Force 16x anisotropic filtering",
              "GPU");
 
-DEFINE_uint32(pm4_wait_reg_mem_yield_interval, 8,
+constexpr uint32_t kPM4WaitRegMemYieldIntervalDefault = 8;
+DEFINE_uint32(pm4_wait_reg_mem_yield_interval,
+              kPM4WaitRegMemYieldIntervalDefault,
               "Number of PM4 WAIT_REG_MEM poll misses before yielding the GPU "
               "command thread. 1 restores the old yield-on-every-miss "
               "behavior.",
+              "GPU");
+DEFINE_bool(pm4_wait_reg_mem_event, true,
+            "Use physical memory write callbacks to wake PM4 WAIT_REG_MEM "
+            "memory waits instead of only scheduler-yield polling.",
+            "GPU");
+DEFINE_uint32(
+    pm4_wait_reg_mem_log_spins, 0,
+    "Log PM4 WAIT_REG_MEM packets that miss at least this many polls. "
+    "0 disables logging.",
+    "GPU");
+DEFINE_uint32(pm4_wait_reg_mem_log_limit, 128,
+              "Maximum number of PM4 WAIT_REG_MEM spin logs per run.", "GPU");
+DEFINE_uint32(
+    pm4_memory_write_log_address, 0,
+    "Log PM4 memory writes to this physical dword address. 0 disables logging.",
+    "GPU");
+DEFINE_bool(vulkan_log_frame_counters, false,
+            "Log Vulkan per-frame profiling counters periodically.", "GPU");
+DEFINE_uint32(vulkan_log_frame_counters_interval, 60,
+              "Frame interval for Vulkan per-frame profiling counter logs. "
+              "Values below 1 log every frame.",
+              "GPU");
+DEFINE_bool(vulkan_resolve_skip_redundant_edram_dumps, false,
+            "Skip repeated host render target to EDRAM dumps for identical "
+            "resolve tile ranges until a host render target write invalidates "
+            "the cached dump.",
+            "GPU");
+#if XE_PLATFORM_MAC
+constexpr bool kVulkanDirectFboResolvesDefault = true;
+constexpr bool kVulkanDirectFboDepthResolvesDefault = true;
+constexpr bool kVulkanDirectFboTextureMaterializationDefault = true;
+constexpr uint32_t
+    kVulkanDirectFboTextureMaterializationRgb10a2MaxBytesDefault = 4 * 1024 *
+                                                                  1024;
+#else
+constexpr bool kVulkanDirectFboResolvesDefault = false;
+constexpr bool kVulkanDirectFboDepthResolvesDefault = false;
+constexpr bool kVulkanDirectFboTextureMaterializationDefault = false;
+constexpr uint32_t
+    kVulkanDirectFboTextureMaterializationRgb10a2MaxBytesDefault = 0;
+#endif
+
+DEFINE_bool(vulkan_direct_fbo_resolves, kVulkanDirectFboResolvesDefault,
+            "Resolve simple Vulkan FBO color render targets "
+            "directly into guest memory without first dumping to the EDRAM "
+            "storage buffer. Unsupported cases fall back to the normal path.",
+            "GPU");
+DEFINE_bool(vulkan_direct_fbo_resolve_in_render_pass, false,
+            "Experiment: perform eligible direct FBO color resolves in a "
+            "second render-pass subpass instead of a compute dispatch. "
+            "Requires vulkan_direct_fbo_resolves.",
+            "GPU");
+DEFINE_bool(vulkan_direct_fbo_depth_resolves,
+            kVulkanDirectFboDepthResolvesDefault,
+            "Include simple depth render targets in direct "
+            "Vulkan FBO resolves. Requires vulkan_direct_fbo_resolves.",
+            "GPU");
+DEFINE_bool(vulkan_direct_fbo_fast_4x_color_via_full, true,
+            "Experiment: run fast 4x MSAA color FBO resolves through the full "
+            "32bpp direct resolve shader to avoid EDRAM dump/copy fallback. "
+            "This is less bit-exact than the old fast copy path.",
+            "GPU");
+DEFINE_bool(vulkan_direct_fbo_texture_materialization,
+            kVulkanDirectFboTextureMaterializationDefault,
+            "While performing eligible direct Vulkan FBO color "
+            "resolves to 8_8_8_8 textures, also update an exact matching "
+            "cached texture image in the same compute dispatch. This can "
+            "avoid the subsequent texture detile and buffer-to-image upload. "
+            "Requires "
+            "vulkan_direct_fbo_resolves.",
+            "GPU");
+DEFINE_uint32(
+    vulkan_direct_fbo_texture_materialization_rgb10a2_max_bytes,
+    kVulkanDirectFboTextureMaterializationRgb10a2MaxBytesDefault,
+    "Maximum guest byte size of an individual 2_10_10_10 direct "
+    "FBO texture materialization. 0 disables 2_10_10_10 materialization. "
+    "Use a small value first because unrestricted 2_10_10_10 storage-image "
+    "materialization has produced visual corruption on MoltenVK.",
+    "GPU");
+UPDATE_from_bool(vulkan_direct_fbo_resolves, 2026, 7, 18, 6, false);
+UPDATE_from_bool(vulkan_direct_fbo_depth_resolves, 2026, 7, 18, 7, false);
+UPDATE_from_bool(vulkan_direct_fbo_texture_materialization, 2026, 7, 18, 8,
+                 false);
+UPDATE_from_uint32(
+    vulkan_direct_fbo_texture_materialization_rgb10a2_max_bytes, 2026, 7, 18,
+    10, 0);
+DEFINE_bool(vulkan_direct_fbo_resolve_log, false,
+            "Log direct Vulkan FBO resolve candidate fallback reasons.", "GPU");
+DEFINE_uint32(vulkan_direct_fbo_resolve_log_limit, 256,
+              "Maximum number of direct Vulkan FBO resolve diagnostic log "
+              "entries per run. 0 disables the cap.",
               "GPU");
 
 DEFINE_bool(no_discard_stencil_in_transfer_pipelines, false,
@@ -129,22 +227,21 @@ DEFINE_bool(vulkan_debug_disable_depth_bias, false,
             "zero in the FBO render target path.",
             "GPU");
 
-DEFINE_int32(
-    vulkan_debug_host_vertex_shader_draw_filter, 0,
-    "Temporary Vulkan host vertex shader draw diagnostic filter.\n"
-    "0 = do not discard by host vertex shader type.\n"
-    "1 = discard point-list-as-triangle-strip draws.\n"
-    "2 = discard rectangle-list-as-triangle-strip draws.\n"
-    "3 = discard point-list-as-triangle-strip and "
-    "rectangle-list-as-triangle-strip draws.",
-    "GPU");
+DEFINE_int32(vulkan_debug_host_vertex_shader_draw_filter, 0,
+             "Temporary Vulkan host vertex shader draw diagnostic filter.\n"
+             "0 = do not discard by host vertex shader type.\n"
+             "1 = discard point-list-as-triangle-strip draws.\n"
+             "2 = discard rectangle-list-as-triangle-strip draws.\n"
+             "3 = discard point-list-as-triangle-strip and "
+             "rectangle-list-as-triangle-strip draws.",
+             "GPU");
 
-DEFINE_int32(
-    vulkan_debug_guest_primitive_draw_filter, -1,
-    "Temporary Vulkan guest primitive draw diagnostic filter.\n"
-    "-1 = do not discard by guest primitive type.\n"
-    "Other values = discard draw if the guest primitive type matches the filter.",
-    "GPU");
+DEFINE_int32(vulkan_debug_guest_primitive_draw_filter, -1,
+             "Temporary Vulkan guest primitive draw diagnostic filter.\n"
+             "-1 = do not discard by guest primitive type.\n"
+             "Other values = discard draw if the guest primitive type matches "
+             "the filter.",
+             "GPU");
 
 DEFINE_int32(
     vulkan_debug_interpolator_sampling_override, -1,
@@ -156,7 +253,8 @@ DEFINE_int32(
 
 DEFINE_uint32(
     vulkan_debug_interpolator_center_mask, 0,
-    "Temporary Vulkan pixel interpolator sampling diagnostic bit mask. Bits set "
+    "Temporary Vulkan pixel interpolator sampling diagnostic bit mask. Bits "
+    "set "
     "here force matching interpolators to center sampling while leaving other "
     "interpolators at the guest-selected sampling location.",
     "GPU");

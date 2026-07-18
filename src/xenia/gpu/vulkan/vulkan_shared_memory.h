@@ -51,6 +51,8 @@ class VulkanSharedMemory : public SharedMemory {
   // Inserts a pipeline barrier for the target usage, also ensuring consecutive
   // read-write accesses are ordered with each other.
   void Use(Usage usage, std::pair<uint32_t, uint32_t> written_range = {});
+  bool UseForInRenderPassFragmentWrite(
+      std::pair<uint32_t, uint32_t> written_range);
 
   VkBuffer buffer() const { return buffer_; }
 

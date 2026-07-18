@@ -14,6 +14,7 @@
 #include <memory>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "xenia/base/hash.h"
 #include "xenia/gpu/texture_cache.h"
@@ -82,6 +83,7 @@ class VulkanTextureCache final : public TextureCache {
   ~VulkanTextureCache();
 
   void BeginSubmission(uint64_t new_submission_index) override;
+  void BeginFrame() override;
 
   // Must be called within a frame - creates and untiles textures needed by
   // shaders, and enqueues transitioning them into the sampled usage. This may
@@ -118,8 +120,39 @@ class VulkanTextureCache final : public TextureCache {
   // reading - the barrier will be pushed in the command processor if needed),
   // or VK_NULL_HANDLE in case of failure. May call LoadTextureData.
   VkImageView RequestSwapTexture(uint32_t& width_scaled_out,
-                                 uint32_t& height_scaled_out,
-                                 xenos::TextureFormat& format_out);
+                                  uint32_t& height_scaled_out,
+                                  xenos::TextureFormat& format_out);
+  VkImage GetSwapTextureImage() const { return swap_texture_image_; }
+
+  enum class DirectResolveTextureFormat : uint32_t {
+    kNone,
+    kRGBA8,
+    kRGB10A2,
+  };
+
+  struct DirectResolveTextureTarget {
+    DirectResolveTextureFormat format = DirectResolveTextureFormat::kNone;
+    VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+    void* texture = nullptr;
+    uint32_t guest_bytes = 0;
+
+    explicit operator bool() const {
+      return texture != nullptr && descriptor_set != VK_NULL_HANDLE;
+    }
+  };
+
+  // Finds an already-created cached image whose base level exactly matches a
+  // whole 2D resolve destination, transitions it for compute writing, and
+  // returns its transient storage-image descriptor. Narrow by design: no
+  // arrays, mips, signed views, or resolution scaling.
+  DirectResolveTextureTarget PrepareDirectResolveTexture(
+      uint32_t base_address, uint32_t width, uint32_t height,
+      uint32_t pitch_pixels, xenos::TextureFormat format,
+      xenos::Endian endianness, uint32_t guest_bytes);
+
+  // Call after MarkRangeAsResolved so the directly-written image is watched as
+  // current while aliases remain invalidated through shared memory.
+  void CommitDirectResolveTexture(DirectResolveTextureTarget& target);
 
   // Scaled resolve buffer management (for use by VulkanRenderTargetCache)
   // Simple non-overlapping buffer (fallback when sparse binding unavailable)
@@ -200,6 +233,8 @@ class VulkanTextureCache final : public TextureCache {
 
   std::unique_ptr<Texture> CreateTexture(TextureKey key) override;
 
+  void BeginTextureLoadBatch(uint32_t texture_count) override;
+  void EndTextureLoadBatch() override;
   bool LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                              bool load_mips) override;
 
@@ -249,6 +284,7 @@ class VulkanTextureCache final : public TextureCache {
     enum class Usage {
       kUndefined,
       kTransferDestination,
+      kComputeWrite,
       kGuestShaderSampled,
       kSwapSampled,
     };
@@ -271,6 +307,7 @@ class VulkanTextureCache final : public TextureCache {
 
     VkImageView GetView(bool is_signed, uint32_t host_swizzle,
                         bool is_array = true);
+    VkImageView GetDirectResolveRawStorageView();
 
     // For 3D textures sampled as 2D - creates a 2D copy of slice 0.
     VkImageView GetOrCreate3DAs2DImageView(bool is_signed,
@@ -336,6 +373,7 @@ class VulkanTextureCache final : public TextureCache {
     Usage usage_ = Usage::kUndefined;
 
     std::unordered_map<ViewKey, VkImageView, ViewKey::Hasher> views_;
+    VkImageView direct_resolve_raw_storage_view_ = VK_NULL_HANDLE;
 
     // For 3D textures sampled as 2D - cached 2D texture loaded from slice 0.
     // Uses a modified key (depth=1) with 3D tiling to read from guest memory.
@@ -355,6 +393,33 @@ class VulkanTextureCache final : public TextureCache {
       image_view_signed = VK_NULL_HANDLE;
     }
   };
+
+  static constexpr uint32_t kTextureUploadBatchOffsetAlignment = 256;
+
+  struct PendingTextureUpload {
+    VulkanTexture* texture = nullptr;
+    VulkanTexture::Usage old_usage = VulkanTexture::Usage::kUndefined;
+    std::array<VkBufferImageCopy, xenos::kTextureMaxMips> copy_regions;
+    uint32_t copy_region_count = 0;
+    uint32_t level_last_for_blit_gen = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t depth = 1;
+    uint32_t array_size = 1;
+    uint32_t texture_resolution_scale_x = 1;
+    uint32_t texture_resolution_scale_y = 1;
+  };
+
+  bool EnsureTextureUploadBatchBuffer(uint32_t size);
+  void FlushTextureUploadBatch();
+
+  bool texture_load_bind_full_shared_memory_ = false;
+  VkDescriptorPool texture_load_source_descriptor_pool_ = VK_NULL_HANDLE;
+  VkDescriptorSet texture_load_full_shared_memory_descriptor_set_ =
+      VK_NULL_HANDLE;
+  bool texture_upload_batch_bind_full_buffer_ = false;
+  VkDescriptorPool texture_upload_batch_descriptor_pool_ = VK_NULL_HANDLE;
+  VkDescriptorSet texture_upload_batch_descriptor_set_ = VK_NULL_HANDLE;
 
   struct Sampler {
     VkSampler sampler;
@@ -438,6 +503,44 @@ class VulkanTextureCache final : public TextureCache {
   VkImageView null_image_view_cube_ = VK_NULL_HANDLE;
   VkImageView null_image_view_3d_ = VK_NULL_HANDLE;
   bool null_images_cleared_ = false;
+  VkImage swap_texture_image_ = VK_NULL_HANDLE;
+
+  VkBuffer texture_upload_batch_buffer_ = VK_NULL_HANDLE;
+  VmaAllocation texture_upload_batch_allocation_ = VK_NULL_HANDLE;
+  uint32_t texture_upload_batch_buffer_size_ = 0;
+  uint32_t texture_upload_batch_offset_ = 0;
+  VkPipelineStageFlags texture_upload_batch_last_stage_mask_ = 0;
+  VkAccessFlags texture_upload_batch_last_access_mask_ = 0;
+  bool texture_upload_batch_active_ = false;
+  bool texture_load_batch_barrier_done_ = false;
+  std::vector<PendingTextureUpload> pending_texture_uploads_;
+  uint32_t texture_load_dispatches_this_frame_ = 0;
+  uint64_t texture_load_dispatch_groups_this_frame_ = 0;
+  std::array<uint32_t, kLoadShaderCount>
+      texture_load_dispatches_by_shader_this_frame_{};
+  std::array<uint64_t, kLoadShaderCount>
+      texture_load_dispatch_groups_by_shader_this_frame_{};
+  uint32_t texture_upload_copy_commands_this_frame_ = 0;
+  uint32_t texture_upload_copy_regions_this_frame_ = 0;
+  uint64_t texture_upload_bytes_this_frame_ = 0;
+  uint32_t texture_upload_batch_flushes_this_frame_ = 0;
+  uint32_t direct_resolve_materializations_this_frame_ = 0;
+  uint64_t direct_resolve_materialized_bytes_this_frame_ = 0;
+  uint32_t direct_resolve_rgba8_attempts_this_frame_ = 0;
+  uint32_t direct_resolve_rgb10a2_attempts_this_frame_ = 0;
+  uint32_t direct_resolve_other_format_attempts_this_frame_ = 0;
+  uint32_t direct_resolve_invalid_inputs_this_frame_ = 0;
+  uint32_t direct_resolve_unsupported_format_this_frame_ = 0;
+  uint32_t direct_resolve_rgb10a2_size_limit_this_frame_ = 0;
+  uint32_t direct_resolve_storage_unsupported_this_frame_ = 0;
+  uint32_t direct_resolve_exact_match_misses_this_frame_ = 0;
+  uint32_t direct_resolve_created_missing_this_frame_ = 0;
+  uint32_t direct_resolve_create_missing_failures_this_frame_ = 0;
+  uint32_t direct_resolve_storage_view_failures_this_frame_ = 0;
+  uint32_t direct_resolve_descriptor_failures_this_frame_ = 0;
+
+  bool direct_resolve_storage_rgba8_supported_ = false;
+  bool direct_resolve_storage_rgb10a2_supported_ = false;
 
   std::array<VulkanTextureBinding, xenos::kTextureFetchConstantCount>
       vulkan_texture_bindings_;

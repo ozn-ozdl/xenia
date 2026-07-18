@@ -1,0 +1,5 @@
+#define XE_RESOLVE_DIRECT_MATERIALIZE 1
+#define XE_RESOLVE_DIRECT_MATERIALIZE_FORMAT image_format_rgba8_xe
+#define XE_RESOLVE_DIRECT_MATERIALIZE_UNPACK(packed) \
+  XeUnpackR8G8B8A8UNorm(packed)
+#include "resolve_direct_full_32bpp_1xmsaa.cs.xesl"

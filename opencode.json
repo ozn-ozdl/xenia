@@ -14,5 +14,14 @@
         }
       }
     }
+  },
+  "instructions": [".opencode/rules/delegation.md"],
+  "agent": {
+    "explore": {
+      "model": "openrouter/deepseek/deepseek-v4-flash"
+    },
+    "general": {
+      "model": "openrouter/deepseek/deepseek-v4-pro"
+    }
   }
 }

@@ -28,16 +28,16 @@ bool VulkanPrimitiveProcessor::Initialize() {
       command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Properties& device_properties =
       vulkan_device->properties();
-  if (!InitializeCommon(
-          device_properties.fullDrawIndexUint32,
+  if (!InitializeCommon(device_properties.fullDrawIndexUint32,
 #if XE_PLATFORM_MAC
-          true,
+                        true,
 #else
-          false,
+                        false,
 #endif
-          device_properties.triangleFans, false,
-          device_properties.geometryShader, device_properties.geometryShader,
-          device_properties.geometryShader)) {
+                        device_properties.triangleFans, false,
+                        device_properties.geometryShader,
+                        device_properties.geometryShader,
+                        device_properties.geometryShader)) {
     Shutdown();
     return false;
   }
@@ -105,6 +105,7 @@ void VulkanPrimitiveProcessor::BeginSubmission() {
     copy_region->size = builtin_index_buffer_size_;
 
     command_processor_.PushBufferMemoryBarrier(
+        VulkanCommandProcessor::BarrierProducer::kPrimitiveProcessor,
         builtin_index_buffer_, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_ACCESS_INDEX_READ_BIT);

@@ -56,6 +56,7 @@ DEFINE_bool(
     "Wait for presentation queue idle before each frame to prevent semaphore "
     "reuse. May fix rendering issues but causes significant performance loss.",
     "Vulkan");
+DECLARE_bool(vulkan_native_metal_presentation);
 
 namespace xe {
 namespace ui {
@@ -1403,9 +1404,17 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
   image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  const bool export_metal_texture =
+#if XE_PLATFORM_MAC
+      cvars::vulkan_native_metal_presentation &&
+      vulkan_device_->extensions().ext_EXT_metal_objects;
+#else
+      false;
+#endif
   if (!ui::vulkan::util::CreateDedicatedAllocationImage(
           vulkan_device_, image_create_info,
-          ui::vulkan::util::MemoryPurpose::kDeviceLocal, image_, memory_)) {
+          ui::vulkan::util::MemoryPurpose::kDeviceLocal, image_, memory_,
+          nullptr, nullptr, export_metal_texture)) {
     XELOGE("VulkanPresenter: Failed to create a guest output image");
     return false;
   }

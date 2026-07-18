@@ -479,6 +479,19 @@ bool ConstantPropagationPass::Run(HIRBuilder* builder, bool& result) {
             v->Add(i->src2.value);
             i->UnlinkAndNOP();
             result = true;
+          } else if (!i->flags && !should_skip_because_of_float) {
+            // x + 0 = x, 0 + x = x
+            if (i->src1.value->IsConstantZero()) {
+              Value* value = i->src2.value;
+              i->Replace(&OPCODE_ASSIGN_info, 0);
+              i->set_src1(value);
+              result = true;
+            } else if (i->src2.value->IsConstantZero()) {
+              Value* value = i->src1.value;
+              i->Replace(&OPCODE_ASSIGN_info, 0);
+              i->set_src1(value);
+              result = true;
+            }
           }
           break;
         case OPCODE_ADD_CARRY:
@@ -509,6 +522,14 @@ bool ConstantPropagationPass::Run(HIRBuilder* builder, bool& result) {
             v->Sub(i->src2.value);
             i->UnlinkAndNOP();
             result = true;
+          } else if (!i->flags && !should_skip_because_of_float) {
+            // x - 0 = x
+            if (i->src2.value->IsConstantZero()) {
+              Value* value = i->src1.value;
+              i->Replace(&OPCODE_ASSIGN_info, 0);
+              i->set_src1(value);
+              result = true;
+            }
           }
           break;
         case OPCODE_MUL:
@@ -516,6 +537,13 @@ bool ConstantPropagationPass::Run(HIRBuilder* builder, bool& result) {
             if (i->src1.value->IsConstant() && i->src2.value->IsConstant()) {
               v->set_from(i->src1.value);
               v->Mul(i->src2.value);
+              i->UnlinkAndNOP();
+              result = true;
+            } else if (!i->flags &&
+                       (i->src1.value->IsConstantZero() ||
+                        i->src2.value->IsConstantZero())) {
+              // x * 0 = 0
+              v->set_zero(v->type);
               i->UnlinkAndNOP();
               result = true;
             } else if (i->src1.value->IsConstant() ||

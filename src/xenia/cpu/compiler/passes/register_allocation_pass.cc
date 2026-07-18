@@ -36,6 +36,8 @@ using xe::cpu::hir::Value;
 
 RegisterAllocationPass::RegisterAllocationPass(const MachineInfo* machine_info)
     : CompilerPass() {
+  spill_vregs_across_extern_calls_ =
+      machine_info->spill_vregs_across_extern_calls;
   // Initialize register sets.
   // TODO(benvanik): rewrite in a way that makes sense - this is terrible.
   auto mi_sets = machine_info->register_sets;
@@ -102,6 +104,21 @@ bool RegisterAllocationPass::Run(HIRBuilder* builder) {
 
       // Update the register use heaps.
       AdvanceUses(instr);
+
+      if (spill_vregs_across_extern_calls_ &&
+          instr->GetOpcodeNum() == OPCODE_CALL_EXTERN) {
+        // CALL_EXTERN has no HIR value operands. Spill every vector or scalar
+        // floating-point value with a later use so the backend may call an
+        // AAPCS64 host function without preserving all allocatable SIMD
+        // registers in a blanket transition thunk.
+        while (!usage_sets_.vec_set->upcoming_uses.empty()) {
+          if (!SpillOneRegister(builder, block, VEC128_TYPE)) {
+            XELOGE("Unable to spill vector registers across external call");
+            assert_always();
+            return false;
+          }
+        }
+      }
 
       // Check sources for retirement. If any are unused after this instruction
       // we can eagerly evict them to speed up register allocation.
@@ -487,11 +504,57 @@ int CompareValueUse(const Value::Use* a, const Value::Use* b) {
 }
 }  // namespace
 void RegisterAllocationPass::SortUsageList(Value* value) {
-  // Modified in-place linked list sort from:
-  // https://www.chiark.greenend.org.uk/~sgtatham/algorithms/listsort.c
+  // For small use lists (the common case - most values have 1-3 uses),
+  // insertion sort is faster than merge sort due to lower constant factors.
   if (!value->use_head) {
     return;
   }
+
+  // Count uses to decide which sort to use.
+  int count = 0;
+  for (auto* u = value->use_head; u; u = u->next) {
+    count++;
+    if (count > 16) break;
+  }
+
+  if (count <= 16) {
+    // Insertion sort for small lists - faster than merge sort due to
+    // better cache behavior and lower constant overhead.
+    // Convert to array, sort, relink.
+    Value::Use* arr[16];
+    int n = 0;
+    auto* u = value->use_head;
+    while (u && n < 16) {
+      arr[n++] = u;
+      u = u->next;
+    }
+
+    // Insertion sort by instruction ordinal.
+    for (int i = 1; i < n; i++) {
+      auto* key = arr[i];
+      int j = i - 1;
+      while (j >= 0 && CompareValueUse(arr[j], key) > 0) {
+        arr[j + 1] = arr[j];
+        j--;
+      }
+      arr[j + 1] = key;
+    }
+
+    // Relink the sorted list.
+    arr[0]->prev = nullptr;
+    for (int i = 0; i < n - 1; i++) {
+      arr[i]->next = arr[i + 1];
+      arr[i + 1]->prev = arr[i];
+    }
+    arr[n - 1]->next = nullptr;
+    value->use_head = arr[0];
+    value->last_use = arr[n - 1]->instr;
+    return;
+  }
+
+  // Large list: use the original merge sort.
+  // Modified in-place linked list sort from:
+  // https://www.chiark.greenend.org.uk/~sgtatham/algorithms/listsort.c
   Value::Use* head = value->use_head;
   Value::Use* tail = nullptr;
   int insize = 1;

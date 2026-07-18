@@ -51,13 +51,45 @@ DEFINE_bool(clear_memory_page_state, false,
 DEFINE_string(
     readback_resolve, "fast",
     "Controls CPU readback of render-to-texture resolve results.\n"
-    " fast: Read from previous frame (1 frame delay, no GPU stall, slight "
-    "performance hit)\n"
+    " fast: Read the latest completed staging copy when available (no GPU "
+    "stall, default compatibility mode)\n"
     " full: Wait for GPU to finish (accurate but slow, GPU-CPU sync stall)\n"
-    " none: Disable readback completely (some games render better without it)",
+    " none: Disable readback completely (best performance, may break "
+    "post-processing in some games)\n"
+    "Some games that read resolved render targets on the CPU may need fast or "
+    "full.",
     "GPU");
 
 UPDATE_from_string(readback_resolve, 2025, 12, 4, 21, "fast");
+UPDATE_from_string(readback_resolve, 2026, 7, 3, 8, "fast");
+UPDATE_from_string(readback_resolve, 2026, 7, 3, 9, "none");
+
+DEFINE_uint32(readback_resolve_fast_max_size, 1 * 1024 * 1024,
+              "Maximum single resolve size, in bytes, copied to CPU-visible "
+              "staging memory in readback_resolve=fast. 0 disables this "
+              "limit. full mode is unaffected.",
+              "GPU");
+
+DEFINE_uint32(readback_resolve_fast_max_copies_per_frame, 64,
+              "Maximum resolve CPU readback copies queued per frame in "
+              "readback_resolve=fast. 0 disables this limit. full mode is "
+              "unaffected.",
+              "GPU");
+
+DEFINE_uint32(readback_resolve_fast_max_bytes_per_frame, 8 * 1024 * 1024,
+              "Maximum total resolve bytes copied to CPU-visible staging "
+              "memory per frame in readback_resolve=fast. 0 disables this "
+              "limit. full mode is unaffected.",
+              "GPU");
+
+DEFINE_bool(readback_resolve_fast_submit_on_swap, false,
+            "In readback_resolve=fast, defer queued CPU-visible resolve "
+            "staging copies until the frame is closed for presentation. This "
+            "can collapse repeated resolves to the same memory range across "
+            "mid-frame submissions, but may add one extra frame of readback "
+            "latency in games that depend on mid-frame CPU-visible resolve "
+            "updates. full mode is unaffected.",
+            "GPU");
 
 DEFINE_bool(
     readback_memexport, false,
@@ -97,10 +129,12 @@ ReadbackResolveMode GetReadbackResolveMode() {
   const std::string& mode = cvars::readback_resolve;
   if (mode == "full") {
     return ReadbackResolveMode::kFull;
+  } else if (mode == "fast") {
+    return ReadbackResolveMode::kFast;
   } else if (mode == "none") {
     return ReadbackResolveMode::kDisabled;
   } else {
-    // Default to "fast" for any unrecognized value
+    // Default to the compatibility path for unrecognized values.
     return ReadbackResolveMode::kFast;
   }
 }
@@ -121,8 +155,11 @@ CommandProcessor::CommandProcessor(GraphicsSystem* graphics_system,
       trace_writer_(graphics_system->memory()->physical_membase()),
       worker_running_(true),
       write_ptr_index_event_(xe::threading::Event::CreateAutoResetEvent(false)),
+      wait_memory_write_event_(
+          xe::threading::Event::CreateAutoResetEvent(false)),
       write_ptr_index_(0) {
   assert_not_null(write_ptr_index_event_);
+  assert_not_null(wait_memory_write_event_);
 }
 
 CommandProcessor::~CommandProcessor() = default;
@@ -148,6 +185,11 @@ bool CommandProcessor::Initialize() {
   }
 
   worker_running_ = true;
+  if (!wait_memory_write_callback_handle_) {
+    wait_memory_write_callback_handle_ =
+        memory_->RegisterPhysicalMemoryInvalidationCallback(
+            WaitMemoryWriteCallbackThunk, this);
+  }
   worker_thread_ =
       kernel::object_ref<kernel::XHostThread>(new kernel::XHostThread(
           kernel_state_, 128 * 1024, 0,
@@ -167,8 +209,15 @@ void CommandProcessor::Shutdown() {
 
   worker_running_ = false;
   write_ptr_index_event_->Set();
+  DisarmWaitMemoryWrite();
+  wait_memory_write_event_->Set();
   worker_thread_->Wait(0, 0, 0, nullptr);
   worker_thread_.reset();
+  if (wait_memory_write_callback_handle_) {
+    memory_->UnregisterPhysicalMemoryInvalidationCallback(
+        wait_memory_write_callback_handle_);
+    wait_memory_write_callback_handle_ = nullptr;
+  }
 }
 
 void CommandProcessor::InitializeShaderStorage(
@@ -283,6 +332,8 @@ void CommandProcessor::WorkerThreadMain() {
     xe::FatalError("Unable to setup command processor internal state");
     return;
   }
+
+  xe::trace::SetThreadName("GPU Command Processor");
 
   while (worker_running_) {
     while (!pending_fns_.empty()) {
@@ -803,6 +854,43 @@ void CommandProcessor::MakeCoherent() {
 void CommandProcessor::PrepareForWait() { trace_writer_.Flush(); }
 
 void CommandProcessor::ReturnFromWait() {}
+
+void CommandProcessor::ArmWaitMemoryWrite(uint32_t physical_address) {
+  physical_address &= ~uint32_t(0x3);
+  wait_memory_write_event_->Reset();
+  wait_memory_write_address_.store(physical_address, std::memory_order_release);
+  memory_->EnablePhysicalMemoryAccessCallbacks(physical_address, sizeof(uint32_t),
+                                               true, false);
+}
+
+void CommandProcessor::DisarmWaitMemoryWrite() {
+  wait_memory_write_address_.store(UINT32_MAX, std::memory_order_release);
+  wait_memory_write_event_->Reset();
+}
+
+bool CommandProcessor::WaitForWaitMemoryWrite(
+    std::chrono::milliseconds timeout) {
+  return xe::threading::Wait(wait_memory_write_event_.get(), true, timeout) ==
+         xe::threading::WaitResult::kSuccess;
+}
+
+std::pair<uint32_t, uint32_t> CommandProcessor::WaitMemoryWriteCallbackThunk(
+    void* context_ptr, uint32_t physical_address_start, uint32_t length,
+    bool exact_range) {
+  auto* command_processor = reinterpret_cast<CommandProcessor*>(context_ptr);
+  uint32_t watched_address =
+      command_processor->wait_memory_write_address_.load(
+          std::memory_order_acquire);
+  if (watched_address != UINT32_MAX && length) {
+    uint64_t physical_address_end =
+        uint64_t(physical_address_start) + uint64_t(length);
+    if (uint64_t(watched_address) >= uint64_t(physical_address_start) &&
+        uint64_t(watched_address) < physical_address_end) {
+      command_processor->wait_memory_write_event_->Set();
+    }
+  }
+  return std::make_pair(uint32_t(0), UINT32_MAX);
+}
 
 void CommandProcessor::InitializeTrace() {
   // Write the initial register values, to be loaded directly into the

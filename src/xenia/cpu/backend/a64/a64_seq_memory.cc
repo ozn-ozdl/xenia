@@ -12,6 +12,7 @@
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/memory.h"
+#include "xenia/base/threading.h"
 #include "xenia/cpu/backend/a64/a64_backend.h"
 #include "xenia/cpu/backend/a64/a64_emitter.h"
 #include "xenia/cpu/backend/a64/a64_op.h"
@@ -25,12 +26,28 @@
 DECLARE_bool(emit_mmio_aware_stores_for_recorded_exception_addresses);
 DECLARE_bool(emit_inline_mmio_checks);
 
+#if XE_PLATFORM_MAC
+constexpr uint32_t kA64Db16cycHostYieldIntervalDefault = 128;
+#else
+constexpr uint32_t kA64Db16cycHostYieldIntervalDefault = 0;
+#endif
+
+DEFINE_uint32(a64_db16cyc_host_yield_interval,
+              kA64Db16cycHostYieldIntervalDefault,
+              "Call the host scheduler after this many groups of consecutive "
+              "A64 db16cyc delay instructions. Zero keeps the ARM YIELD-only "
+              "path.",
+              "a64");
+UPDATE_from_uint32(a64_db16cyc_host_yield_interval, 2026, 7, 18, 10, 0);
+
 namespace xe {
 namespace cpu {
 namespace backend {
 namespace a64 {
 
 volatile int anchor_memory = 0;
+
+static void Db16cycHostYield(void*) { xe::threading::MaybeYield(); }
 
 static bool IsPossibleMMIOInstruction(A64Emitter& e, const hir::Instr* i) {
   if (!cvars::emit_mmio_aware_stores_for_recorded_exception_addresses) {
@@ -54,7 +71,26 @@ static bool IsPossibleMMIOInstruction(A64Emitter& e, const hir::Instr* i) {
 // ============================================================================
 struct DELAY_EXECUTION
     : Sequence<DELAY_EXECUTION, I<OPCODE_DELAY_EXECUTION, VoidOp>> {
-  static void Emit(A64Emitter& e, const EmitArgType& i) { e.yield(); }
+  static void Emit(A64Emitter& e, const EmitArgType& i) {
+    uint32_t interval = cvars::a64_db16cyc_host_yield_interval;
+    bool starts_delay_group = !i.instr->prev || i.instr->prev->GetOpcodeNum() !=
+                                                    OPCODE_DELAY_EXECUTION;
+    if (interval && starts_delay_group) {
+      constexpr uint32_t countdown_offset = static_cast<uint32_t>(
+          offsetof(A64BackendContext, db16cyc_host_yield_countdown));
+      Xbyak_aarch64::Label keep_spinning;
+      e.ldr(e.w0, ptr(e.GetBackendCtxReg(), countdown_offset));
+      e.subs(e.w0, e.w0, 1);
+      e.str(e.w0, ptr(e.GetBackendCtxReg(), countdown_offset));
+      e.Xbyak_aarch64::CodeGenerator::cbnz(e.w0, keep_spinning);
+      e.mov(e.w0, interval);
+      e.str(e.w0, ptr(e.GetBackendCtxReg(), countdown_offset));
+      e.ForgetFpcrMode();
+      e.CallNativeSafe(reinterpret_cast<void*>(Db16cycHostYield));
+      e.L(keep_spinning);
+    }
+    e.yield();
+  }
 };
 EMITTER_OPCODE_TABLE(OPCODE_DELAY_EXECUTION, DELAY_EXECUTION);
 

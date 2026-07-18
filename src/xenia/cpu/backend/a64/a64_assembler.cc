@@ -10,6 +10,7 @@
 #include "xenia/cpu/backend/a64/a64_assembler.h"
 
 #include <climits>
+#include <string_view>
 
 #include "third_party/capstone/include/capstone/aarch64.h"
 #include "third_party/capstone/include/capstone/capstone.h"
@@ -100,6 +101,18 @@ bool A64Assembler::Assemble(GuestFunction* function, HIRBuilder* builder,
     assert_true((host_address >> 32) == 0);
     code_cache->AddIndirection(function->address(),
                                static_cast<uint32_t>(host_address));
+  }
+
+  if (cvars::jit_host_pc_map) {
+    std::string_view fn_name = function->name();
+    if (fn_name.empty()) {
+      fn_name = "<anon>";
+    }
+    XELOGCPU(
+        "xenia.cpu.JitFunction guest=0x{:08X} guest_end=0x{:08X} host=0x{:016X}"
+        " size={} source_map={} name={}",
+        function->address(), function->end_address(), host_address, code_size,
+        function->source_map().size(), fn_name);
   }
 
   return true;

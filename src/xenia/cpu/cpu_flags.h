@@ -22,6 +22,11 @@ DECLARE_bool(trace_function_coverage);
 DECLARE_bool(trace_function_references);
 DECLARE_bool(trace_function_data);
 
+// Logs "xenia.cpu.JitFunction guest=0x.. host=0x.. size=.. source_map=.."
+// for every JIT-compiled guest function, so Time Profiler host-PC samples
+// can be attributed back to guest functions.
+DECLARE_bool(jit_host_pc_map);
+
 DECLARE_bool(validate_hir);
 
 DECLARE_uint64(pvr);

@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 #include "xenia/base/hash.h"
 #include "xenia/base/xxhash.h"
@@ -67,6 +68,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       xenos::ColorRenderTargetFormat color_3_view_format
           : xenos::kColorRenderTargetFormatBits;    // 24
       uint32_t color_rts_use_transfer_formats : 1;  // 25
+      uint32_t direct_resolve_subpass : 1;          // 26
     };
     uint32_t key = 0;
     struct Hasher {
@@ -108,6 +110,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   void ClearCache() override;
 
   void CompletedSubmissionUpdated();
+  void BeginFrame() override;
   void EndSubmission();
 
   Path GetPath() const override { return path_; }
@@ -274,11 +277,15 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   VkDescriptorSetLayout descriptor_set_layout_sampled_image_ = VK_NULL_HANDLE;
   VkDescriptorSetLayout descriptor_set_layout_sampled_image_x2_ =
       VK_NULL_HANDLE;
+  VkDescriptorSetLayout descriptor_set_layout_input_attachment_ =
+      VK_NULL_HANDLE;
 
   std::unique_ptr<ui::vulkan::SingleLayoutDescriptorSetPool>
       descriptor_set_pool_sampled_image_;
   std::unique_ptr<ui::vulkan::SingleLayoutDescriptorSetPool>
       descriptor_set_pool_sampled_image_x2_;
+  std::unique_ptr<ui::vulkan::SingleLayoutDescriptorSetPool>
+      descriptor_set_pool_input_attachment_;
 
   VkDeviceMemory edram_buffer_memory_ = VK_NULL_HANDLE;
   VkBuffer edram_buffer_ = VK_NULL_HANDLE;
@@ -293,6 +300,36 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       kResolveCopyShaders[size_t(draw_util::ResolveCopyShaderIndex::kCount)];
   std::array<VkPipeline, size_t(draw_util::ResolveCopyShaderIndex::kCount)>
       resolve_copy_pipelines_{};
+  VkPipelineLayout resolve_direct_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout resolve_direct_depth_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout resolve_direct_materialize_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipelineLayout resolve_direct_input_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline resolve_direct_fast_32bpp_1xmsaa_pipeline_ = VK_NULL_HANDLE;
+  VkPipeline resolve_direct_full_32bpp_1xmsaa_pipeline_ = VK_NULL_HANDLE;
+  VkPipeline resolve_direct_full_32bpp_2xmsaa_pipeline_ = VK_NULL_HANDLE;
+  VkPipeline resolve_direct_materialize_full_32bpp_1xmsaa_pipeline_ =
+      VK_NULL_HANDLE;
+  VkPipeline resolve_direct_materialize_full_32bpp_2xmsaa_pipeline_ =
+      VK_NULL_HANDLE;
+  VkPipeline resolve_direct_materialize_rgb10a2_full_32bpp_1xmsaa_pipeline_ =
+      VK_NULL_HANDLE;
+  VkPipeline resolve_direct_materialize_rgb10a2_full_32bpp_2xmsaa_pipeline_ =
+      VK_NULL_HANDLE;
+  VkPipeline resolve_direct_depth_fast_32bpp_1xmsaa_pipeline_ = VK_NULL_HANDLE;
+  VkPipeline resolve_direct_depth_fast_32bpp_msaa_pipeline_ = VK_NULL_HANDLE;
+  VkPipeline resolve_direct_depth_fast_32bpp_4xmsaa_pipeline_ = VK_NULL_HANDLE;
+  enum class DirectResolveRenderPipeline : uint32_t {
+    kInput1x,
+    kCount,
+  };
+  VkShaderModule resolve_direct_render_vertex_shader_ = VK_NULL_HANDLE;
+  VkShaderModule resolve_direct_render_fragment_shaders_[size_t(
+      DirectResolveRenderPipeline::kCount)] = {};
+  std::unordered_map<
+      RenderPassKey,
+      std::array<VkPipeline, size_t(DirectResolveRenderPipeline::kCount)>,
+      RenderPassKey::Hasher>
+      resolve_direct_render_pipelines_;
 
   // On the fragment shader interlock path, the render pass key is used purely
   // for passing parameters to pipeline setup - there's always only one render
@@ -335,7 +372,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                        VkImageView view_depth_color,
                        VkImageView view_depth_stencil, VkImageView view_stencil,
                        VkImageView view_color_transfer_separate,
-                       size_t descriptor_set_index_transfer_source)
+                       size_t descriptor_set_index_transfer_source,
+                       size_t descriptor_set_index_input_attachment)
         : RenderTarget(key),
           render_target_cache_(render_target_cache),
           image_(image),
@@ -345,7 +383,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
           view_stencil_(view_stencil),
           view_color_transfer_separate_(view_color_transfer_separate),
           descriptor_set_index_transfer_source_(
-              descriptor_set_index_transfer_source) {}
+              descriptor_set_index_transfer_source),
+          descriptor_set_index_input_attachment_(
+              descriptor_set_index_input_attachment) {}
     ~VulkanRenderTarget();
 
     VkImage image() const { return image_; }
@@ -366,6 +406,10 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
               ? *render_target_cache_.descriptor_set_pool_sampled_image_x2_
               : *render_target_cache_.descriptor_set_pool_sampled_image_;
       return descriptor_set_pool.Get(descriptor_set_index_transfer_source_);
+    }
+    VkDescriptorSet GetDescriptorSetInputAttachment() const {
+      return render_target_cache_.descriptor_set_pool_input_attachment_->Get(
+          descriptor_set_index_input_attachment_);
     }
 
     static void GetDrawUsage(bool is_depth,
@@ -421,6 +465,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
     // 2 sampled images for depth / stencil, 1 sampled image for color.
     size_t descriptor_set_index_transfer_source_;
+    size_t descriptor_set_index_input_attachment_;
 
     VkPipelineStageFlags current_stage_mask_ = 0;
     VkAccessFlags current_access_mask_ = 0;
@@ -742,9 +787,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // group size is not unlimited). The only restriction is that an integer
   // multiple of it must be 80x16 samples (and no larger than that) for 32bpp,
   // or 40x16 samples for 64bpp (because only a half of the pair of tiles may
-  // need to be dumped). Using 8x16 since that's 128 - the minimum required
-  // group size on Vulkan, and the maximum number of lanes in a subgroup on
-  // Vulkan.
+  // need to be dumped). Keep the portable Vulkan minimum at 8x16.
   static constexpr uint32_t kDumpSamplesPerGroupX = 8;
   static constexpr uint32_t kDumpSamplesPerGroupY = 16;
 
@@ -856,10 +899,31 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   VkPipeline GetDumpPipeline(DumpPipelineKey key);
 
+  void InvalidateDumpedEdramResolveRanges();
+  bool IsEdramResolveRangeDumped(uint32_t base, uint32_t row_length_used,
+                                 uint32_t rows, uint32_t pitch) const;
+  void MarkEdramResolveRangeDumped(uint32_t base, uint32_t row_length_used,
+                                   uint32_t rows, uint32_t pitch);
+  void RecordResolveCopyDest(uint32_t copy_dest_base,
+                             uint32_t copy_dest_extent_start,
+                             uint32_t copy_dest_extent_length,
+                             uint32_t copy_dest_format, uint32_t copy_shader,
+                             bool copy_depth, uint64_t dispatch_groups);
+
   // Writes contents of host render targets within rectangles from
   // ResolveInfo::GetCopyEdramTileSpan to edram_buffer_.
   void DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,
                          uint32_t dump_rows, uint32_t dump_pitch);
+  bool TryDirectFboResolve(
+      const draw_util::ResolveInfo& resolve_info,
+      const draw_util::ResolveCopyShaderConstants& copy_shader_constants,
+      draw_util::ResolveCopyShaderIndex copy_shader, uint32_t group_count_x,
+      uint32_t group_count_y, VkDescriptorSet descriptor_set_dest,
+      const VkDescriptorBufferInfo& write_descriptor_set_dest_buffer_info,
+      VulkanSharedMemory& shared_memory, VulkanTextureCache& texture_cache,
+      VulkanTextureCache::DirectResolveTextureTarget& texture_target_out);
+  VkPipeline GetDirectResolveRenderPipeline(
+      RenderPassKey render_pass_key, DirectResolveRenderPipeline pipeline);
 
   bool gamma_render_target_as_unorm16_ = false;
 
@@ -915,6 +979,88 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // Temporary storage for DumpRenderTargets.
   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;
   std::vector<DumpInvocation> dump_invocations_;
+
+  struct DumpedEdramResolveRange {
+    uint32_t start;
+    uint32_t end;
+  };
+  static void AppendDumpedEdramResolveRangeIntervals(
+      uint32_t base, uint32_t row_length_used, uint32_t rows, uint32_t pitch,
+      std::vector<DumpedEdramResolveRange>& ranges_out);
+  std::vector<DumpedEdramResolveRange> dumped_edram_resolve_ranges_;
+
+  struct ResolveCopyDestFrameStats {
+    uint32_t copy_dest_base;
+    uint32_t copy_dest_extent_start;
+    uint32_t copy_dest_extent_length;
+    uint32_t copy_dest_format;
+    uint32_t copy_shader;
+    bool copy_depth;
+    uint32_t count;
+    uint64_t bytes;
+    uint64_t dispatch_groups;
+  };
+  std::vector<ResolveCopyDestFrameStats> resolve_copy_dest_stats_this_frame_;
+
+  uint32_t resolve_copy_dispatches_this_frame_ = 0;
+  uint64_t resolve_copy_dispatch_groups_this_frame_ = 0;
+  uint32_t resolve_fsi_clear_dispatches_this_frame_ = 0;
+  uint64_t resolve_fsi_clear_dispatch_groups_this_frame_ = 0;
+  uint32_t host_depth_store_dispatches_this_frame_ = 0;
+  uint64_t host_depth_store_dispatch_groups_this_frame_ = 0;
+  uint32_t dump_dispatches_this_frame_ = 0;
+  uint64_t dump_dispatch_groups_this_frame_ = 0;
+  uint32_t dump_skips_this_frame_ = 0;
+  uint32_t direct_resolve_candidates_this_frame_ = 0;
+  uint32_t direct_resolve_dispatches_this_frame_ = 0;
+  // How many successful direct resolves are the 2nd+ in the same Update() call.
+  uint32_t direct_resolve_consecutive_batch_this_frame_ = 0;
+  uint32_t resolve_batch_id_ = 0;
+  uint32_t last_successful_direct_resolve_batch_id_ = 0;
+  uint32_t direct_resolve_fast_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_full_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_fast_4x_via_full_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_depth_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_depth_4xmsaa_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_no_clear_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_clear_depth_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_clear_color_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_source_current_attachment_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_source_active_attachment_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_in_render_pass_dispatches_this_frame_ = 0;
+  uint64_t direct_resolve_dispatch_groups_this_frame_ = 0;
+  uint32_t direct_resolve_fallbacks_this_frame_ = 0;
+  uint32_t direct_resolve_materialization_attempts_this_frame_ = 0;
+  uint32_t direct_resolve_materializations_this_frame_ = 0;
+  uint32_t direct_resolve_log_entries_ = 0;
+
+  enum class DirectResolveFallbackReason : uint32_t {
+    kDrawResolutionScaled,
+    kDepthDirectDisabled,
+    kUnsupportedDepthShader,
+    kFastCopyDestExponentBias,
+    kUnsupported32bppShader,
+    kPipelineUnavailable,
+    kUnsupportedMsaa,
+    kUnsupportedColorFormat,
+    kInvalidDumpSpan,
+    kEdramWrap,
+    kMultipleSourceRenderTargets,
+    kMissingSourceRenderTarget,
+    kSourceDepthColorMismatch,
+    kSourceIsDepth,
+    kSourceUnsupportedMsaa,
+    kSourceDepthFormatMismatch,
+    kSourceFormatMismatch,
+    kSourceWrapsBeforeDumpSpan,
+    kInvalidSourcePitch,
+
+    kCount,
+  };
+  static constexpr size_t kDirectResolveFallbackReasonCount =
+      size_t(DirectResolveFallbackReason::kCount);
+  std::array<uint32_t, kDirectResolveFallbackReasonCount>
+      direct_resolve_fallback_reason_counts_this_frame_ = {};
 
   // For pixel (fragment) shader interlock.
 

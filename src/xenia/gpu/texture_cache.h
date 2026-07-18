@@ -90,6 +90,7 @@ class TextureCache {
   bool IsDrawResolutionScaled() const {
     return draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1;
   }
+  bool IsResolveTextureCacheEnabled() const;
 
   virtual void ClearCache();
 
@@ -571,6 +572,14 @@ class TextureCache {
   // create the texture - if it's nullptr, occasionally a recreation attempt
   // should be made.
   Texture* FindOrCreateTexture(TextureKey key);
+  Texture* FindExactResolveTexture(uint32_t base_address, uint32_t width,
+                                   uint32_t height, uint32_t pitch_pixels,
+                                   xenos::TextureFormat format,
+                                   xenos::Endian endianness,
+                                   uint32_t guest_bytes);
+  void MakeTextureUpToDateAndWatch(Texture& texture);
+  void RecordTextureUpload(const Texture& texture, bool base_outdated,
+                           bool mips_outdated);
 
   static const LoadShaderInfo& GetLoadShaderInfo(
       LoadShaderIndex load_shader_index) {
@@ -579,6 +588,8 @@ class TextureCache {
   }
   bool LoadTextureData(Texture& texture);
   void LoadTexturesData(Texture** textures, uint32_t n_textures);
+  virtual void BeginTextureLoadBatch(uint32_t texture_count) {}
+  virtual void EndTextureLoadBatch() {}
   // Writes the texture data (for base, mips or both - but not neither) from the
   // shared memory or the scaled resolve memory. The shared memory management is
   // done outside this function, the implementation just needs to load the data
@@ -655,7 +666,36 @@ class TextureCache {
   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher>
       textures_;
 
+  // Exact-resolve texture lookup acceleration. FindExactResolveTexture is
+  // called once per direct-resolve materialization attempt (potentially many
+  // times per frame), so it must not scan all of textures_. This multimap
+  // indexes, by guest base page, every texture whose key satisfies the
+  // value-independent part of the exact-resolve filter (2D, tiled, single
+  // layer, no mips, unsigned, not a scaled resolve). It is maintained
+  // alongside textures_ at every insertion and removal; lookups additionally
+  // apply the remaining per-call filters within the small same-page bucket.
+  static bool IsExactResolveTextureCandidate(const TextureKey& key);
+  void IndexExactResolveTextureCandidate(Texture& texture);
+  void UnindexExactResolveTextureCandidate(Texture& texture);
+  std::unordered_multimap<uint32_t, Texture*>
+      exact_resolve_textures_by_base_page_;
+
   uint64_t textures_total_host_memory_usage_ = 0;
+  uint32_t texture_uploads_this_frame_ = 0;
+  uint32_t texture_upload_regular_this_frame_ = 0;
+  uint32_t texture_upload_scaled_resolve_this_frame_ = 0;
+  uint32_t texture_upload_base_only_this_frame_ = 0;
+  uint32_t texture_upload_mips_only_this_frame_ = 0;
+  uint32_t texture_upload_base_and_mips_this_frame_ = 0;
+  uint64_t texture_upload_base_bytes_this_frame_ = 0;
+  uint64_t texture_upload_mips_bytes_this_frame_ = 0;
+  struct TextureUploadKeyStats {
+    TextureKey key;
+    uint32_t count = 0;
+    uint64_t bytes = 0;
+  };
+  std::unordered_map<TextureKey, TextureUploadKeyStats, TextureKey::Hasher>
+      texture_upload_key_stats_this_frame_;
 
   Texture* texture_used_first_ = nullptr;
   Texture* texture_used_last_ = nullptr;

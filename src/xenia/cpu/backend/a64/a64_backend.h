@@ -91,6 +91,7 @@ struct A64BackendContext {
   uintptr_t indirection_table_bias;      // actual_table_base - 0x80000000
   uintptr_t code_execute_base;           // actual code cache base address
   uintptr_t external_indirection_table;  // pointer to external uint64_t table
+  uint32_t db16cyc_host_yield_countdown;
 };
 
 // Default FPCR for FPU mode (round to nearest, no flush to zero).
@@ -110,6 +111,9 @@ class A64Backend : public Backend {
 
   HostToGuestThunk host_to_guest_thunk() const { return host_to_guest_thunk_; }
   GuestToHostThunk guest_to_host_thunk() const { return guest_to_host_thunk_; }
+  GuestToHostThunk guest_to_host_thunk_no_vregs() const {
+    return guest_to_host_thunk_no_vregs_;
+  }
   ResolveFunctionThunk resolve_function_thunk() const {
     return resolve_function_thunk_;
   }
@@ -160,6 +164,7 @@ class A64Backend : public Backend {
 
   HostToGuestThunk host_to_guest_thunk_ = nullptr;
   GuestToHostThunk guest_to_host_thunk_ = nullptr;
+  GuestToHostThunk guest_to_host_thunk_no_vregs_ = nullptr;
   ResolveFunctionThunk resolve_function_thunk_ = nullptr;
   void* synchronize_guest_and_host_stack_helper_ = nullptr;
 

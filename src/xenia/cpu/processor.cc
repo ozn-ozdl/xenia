@@ -189,6 +189,9 @@ void Processor::RemoveModule(const std::string_view name) {
                    });
 
   if (itr != modules_.cend()) {
+    if (cached_module_.load(std::memory_order_relaxed) == itr->get()) {
+      cached_module_.store(nullptr, std::memory_order_release);
+    }
     const std::vector<uint32_t> addressed_functions =
         (*itr)->GetAddressedFunctions();
 
@@ -295,11 +298,17 @@ Function* Processor::ResolveFunction(uint32_t address) {
   }
 }
 Module* Processor::LookupModule(uint32_t address) {
+  // Fast path: check the cached module first (most calls hit the same module).
+  // This avoids the expensive global lock + linear scan on repeated lookups.
+  auto cached = cached_module_.load(std::memory_order_acquire);
+  if (cached && cached->ContainsAddress(address)) {
+    return cached;
+  }
+
   auto global_lock = global_critical_region_.Acquire();
-  // TODO(benvanik): sort by code address (if contiguous) so can bsearch.
-  // TODO(benvanik): cache last module low/high, as likely to be in there.
   for (const auto& module : modules_) {
     if (module->ContainsAddress(address)) {
+      cached_module_.store(module.get(), std::memory_order_release);
       return module.get();
     }
   }

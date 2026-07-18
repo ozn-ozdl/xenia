@@ -270,16 +270,21 @@ inline XReg ComputeMemoryAddress(A64Emitter& e, const I64Op& guest) {
     return e.x0;
   } else {
     auto src = guest.reg();
-    // Guest addresses are always 32-bit. Clear any stale upper bits before
-    // applying the host membase so guest pointers can't escape above 4 GB.
-    e.mov(e.w0, WReg(src.getIdx()));
     if (xe::memory::allocation_granularity() > 0x1000) {
+      // 16 KB-granularity hosts remap the physical heap (0xE0000000+) by an
+      // extra 0x1000. Fold the fixup branchlessly: w0 = src + 0x1000 when
+      // src >= 0xE0000000, else w0 = src. The W-register add both wraps at
+      // 32 bits and zero-extends into x0, so stale upper bits can't escape
+      // into the host pointer. This avoids the branchy skip sequence (and
+      // the long-branch shadow) on every register-addressed guest access.
       e.mov(e.w17, 0xE0000000u);
-      e.cmp(e.w0, e.w17);
-      auto& skip = e.NewCachedLabel();
-      e.b(LO, skip);
-      e.add(e.w0, e.w0, 1, 12);  // add 0x1000 via LSL #12
-      e.L(skip);
+      e.cmp(WReg(src.getIdx()), e.w17);
+      e.cset(e.w17, HS);
+      e.add(e.w0, WReg(src.getIdx()), e.w17, LSL, 12);
+    } else {
+      // Guest addresses are always 32-bit. Clear any stale upper bits before
+      // applying the host membase so guest pointers can't escape above 4 GB.
+      e.mov(e.w0, WReg(src.getIdx()));
     }
     return e.x0;
   }
@@ -291,11 +296,32 @@ inline XReg AddGuestMemoryOffset(A64Emitter& e, const XReg& base,
   // Guest address arithmetic wraps at 32 bits before the host membase is
   // applied. Keep the add in W registers so stale high bits can't escape into
   // the final host pointer.
-  e.mov(e.w0, WReg(base.getIdx()));
+  // ComputeMemoryAddress always returns x0, so skip the copy when possible.
+  if (base.getIdx() != 0) {
+    e.mov(e.w0, WReg(base.getIdx()));
+  }
   if (offset.is_constant) {
-    e.mov(e.w17,
-          static_cast<uint64_t>(static_cast<uint32_t>(offset.constant())));
-    e.add(e.w0, e.w0, e.w17);
+    // Fold constant offsets into add/sub immediates where possible instead
+    // of materializing the offset in a scratch register first. All forms
+    // preserve 32-bit wraparound.
+    const uint32_t off = static_cast<uint32_t>(offset.constant());
+    const uint32_t neg_off = 0u - off;
+    if (off == 0) {
+      // No offset at all.
+    } else if (off <= 4095) {
+      e.add(e.w0, e.w0, off);
+    } else if (neg_off <= 4095) {
+      // Small negative offsets (e.g. lwz rD, -4(rA)).
+      e.sub(e.w0, e.w0, neg_off);
+    } else if ((off & 0xFFF) == 0 && (off >> 12) <= 4095) {
+      e.add(e.w0, e.w0, off >> 12, 12);
+    } else if (off <= 0xFFFFFF) {
+      e.add(e.w0, e.w0, off & 0xFFF);
+      e.add(e.w0, e.w0, off >> 12, 12);
+    } else {
+      e.mov(e.w17, static_cast<uint64_t>(off));
+      e.add(e.w0, e.w0, e.w17);
+    }
   } else {
     e.add(e.w0, e.w0, WReg(offset.reg().getIdx()));
   }
