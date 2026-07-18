@@ -9,16 +9,11 @@
 
 #include "xenia/gpu/texture_cache.h"
 
-#include <algorithm>
-#include <vector>
-
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
-#include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
-#include "xenia/base/threading.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/shared_memory.h"
 
@@ -128,7 +123,7 @@ TextureCache::TextureCache(const RegisterFile& register_file,
   assert_true(draw_resolution_scale_y >= 1);
   assert_true(draw_resolution_scale_y <= kMaxDrawResolutionScaleAlongAxis);
 
-  if (IsResolveTextureCacheEnabled()) {
+  if (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) {
     constexpr uint32_t kScaledResolvePageDwordCount =
         SharedMemory::kBufferSize / 4096 / 32;
     scaled_resolve_pages_ =
@@ -147,10 +142,6 @@ TextureCache::~TextureCache() {
   if (scaled_resolve_global_watch_handle_) {
     shared_memory().UnregisterGlobalWatch(scaled_resolve_global_watch_handle_);
   }
-}
-
-bool TextureCache::IsResolveTextureCacheEnabled() const {
-  return IsDrawResolutionScaled();
 }
 
 bool TextureCache::GetConfigDrawResolutionScale(uint32_t& x_out,
@@ -273,13 +264,10 @@ void TextureCache::BeginFrame() {
                     texture_uploads_this_frame_);
   static uint64_t frame_counter_log_index = 0;
   ++frame_counter_log_index;
-  uint32_t frame_counter_log_interval =
-      cvars::vulkan_log_frame_counters_interval;
-  if (frame_counter_log_interval == 0) {
-    frame_counter_log_interval = 1;
-  }
+  uint32_t log_interval =
+      std::max(UINT32_C(1), cvars::vulkan_log_frame_counters_interval);
   if (cvars::vulkan_log_frame_counters &&
-      frame_counter_log_index % frame_counter_log_interval == 0) {
+      frame_counter_log_index % log_interval == 0) {
     XELOGI(
         "TextureFrameCounters[{}] uploads={} regular={} scaled_resolve={} "
         "base_only={} mips_only={} base_and_mips={} base_bytes={} "
@@ -292,36 +280,6 @@ void TextureCache::BeginFrame() {
         texture_upload_base_and_mips_this_frame_,
         texture_upload_base_bytes_this_frame_,
         texture_upload_mips_bytes_this_frame_);
-    if (!texture_upload_key_stats_this_frame_.empty()) {
-      std::vector<const TextureUploadKeyStats*> sorted_key_stats;
-      sorted_key_stats.reserve(texture_upload_key_stats_this_frame_.size());
-      for (const auto& key_stats_pair : texture_upload_key_stats_this_frame_) {
-        sorted_key_stats.push_back(&key_stats_pair.second);
-      }
-      std::sort(sorted_key_stats.begin(), sorted_key_stats.end(),
-                [](const TextureUploadKeyStats* a,
-                   const TextureUploadKeyStats* b) {
-                  if (a->bytes != b->bytes) {
-                    return a->bytes > b->bytes;
-                  }
-                  return a->count > b->count;
-                });
-      uint32_t top_count =
-          std::min(uint32_t(sorted_key_stats.size()), UINT32_C(8));
-      for (uint32_t i = 0; i < top_count; ++i) {
-        const TextureUploadKeyStats& stats = *sorted_key_stats[i];
-        const TextureKey& key = stats.key;
-        XELOGI(
-            "TextureFrameCounters[{}] top{} count={} bytes={} "
-            "scaled_resolve={} base=0x{:08X} mips=0x{:08X} {} {}x{}x{} "
-            "format={} tiled={} packed_mips={} mip_max={}",
-            frame_counter_log_index, i, stats.count, stats.bytes,
-            key.scaled_resolve, key.base_page << 12, key.mip_page << 12,
-            TextureKey::GetLogDimensionName(key.dimension), key.GetWidth(),
-            key.GetHeight(), key.GetDepthOrArraySize(), uint32_t(key.format),
-            key.tiled, key.packed_mips, key.mip_max_level);
-      }
-    }
   }
   texture_uploads_this_frame_ = 0;
   texture_upload_regular_this_frame_ = 0;
@@ -347,7 +305,7 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
   start_unscaled &= 0x1FFFFFFF;
   length_unscaled = std::min(length_unscaled, 0x20000000 - start_unscaled);
 
-  if (IsResolveTextureCacheEnabled()) {
+  if (IsDrawResolutionScaled()) {
     uint32_t page_first = start_unscaled >> 12;
     uint32_t page_last = (start_unscaled + length_unscaled - 1) >> 12;
     uint32_t block_first = page_first >> 5;
@@ -391,14 +349,16 @@ uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle,
 }
 
 void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+  RequestTextures(used_texture_mask, true);
+}
+
+void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
   const auto& regs = register_file();
 
-  if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
-    // A texture has become outdated - make sure whether textures are outdated
-    // is rechecked in this draw and in subsequent ones to reload the new data
-    // if needed.
-    ResetTextureBindings();
-  }
+  // Clear the aggregate flag, but invalidate only actually used outdated
+  // bindings below to avoid resyncing all slots on unrelated texture updates.
+  texture_became_outdated_.exchange(false, std::memory_order_acquire);
+  InvalidateUsedOutdatedBindings(used_texture_mask);
 
   // Update the texture keys and the textures.
   uint32_t bindings_changed = 0;
@@ -415,6 +375,8 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     xenos::xe_gpu_texture_fetch_t fetch = regs.GetTextureFetch(index);
     TextureKey old_key = binding.key;
     uint8_t old_swizzled_signs = binding.swizzled_signs;
+    const bool binding_was_outdated =
+        old_key.is_valid && IsBindingOutdatedForUse(binding);
     BindingInfoFromFetchConstant(fetch, binding.key, &binding.swizzled_signs);
     texture_bindings_in_sync_ |= index_bit;
     if (!binding.key.is_valid) {
@@ -457,6 +419,10 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
         if (key_changed || !any_sign_was_not_signed) {
           binding.texture = FindOrCreateTexture(binding.key);
           load_unsigned_data = true;
+        } else if (binding_was_outdated && binding.texture != nullptr) {
+          // Fetch constants unchanged but watched guest memory changed - force
+          // a data upload against the same Texture*.
+          load_unsigned_data = true;
         }
       } else {
         binding.texture = nullptr;
@@ -467,6 +433,8 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
           signed_key.signed_separate = 1;
           binding.texture_signed = FindOrCreateTexture(signed_key);
           load_signed_data = true;
+        } else if (binding_was_outdated && binding.texture_signed != nullptr) {
+          load_signed_data = true;
         }
       } else {
         binding.texture_signed = nullptr;
@@ -476,6 +444,8 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
       // be different.
       if (key_changed) {
         binding.texture = FindOrCreateTexture(binding.key);
+        load_unsigned_data = true;
+      } else if (binding_was_outdated && binding.texture != nullptr) {
         load_unsigned_data = true;
       }
       binding.texture_signed = nullptr;
@@ -488,13 +458,214 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     }
   }
 
-  LoadTexturesData(textures_to_load, num_textures_to_load);
-
-  COUNT_profile_set("gpu/texture_cache/textures_to_load_last",
-                    num_textures_to_load);
+  if (load_data) {
+    LoadTexturesData(textures_to_load, num_textures_to_load);
+  }
 
   if (bindings_changed) {
     UpdateTextureBindingsImpl(bindings_changed);
+  }
+}
+
+bool TextureCache::AnyUsedTextureRequestWorkPending(
+    uint32_t used_texture_mask) const {
+  return GetUsedTextureRequestWorkMask(used_texture_mask) != 0;
+}
+
+bool TextureCache::MayRequestTexturesLoadData(
+    uint32_t used_texture_mask) const {
+  uint32_t work_mask = GetUsedTextureRequestWorkMask(used_texture_mask);
+  if (!work_mask) {
+    return false;
+  }
+
+  const auto& regs = register_file();
+  auto is_texture_outdated = [](const Texture* texture) {
+    return texture && (texture->base_outdated_lockless() ||
+                       texture->mips_outdated_lockless());
+  };
+  auto key_may_need_load = [this, &is_texture_outdated](TextureKey key) {
+    key = GetHostTextureKey(key);
+    auto texture_it = textures_.find(key);
+    if (texture_it == textures_.end()) {
+      return true;
+    }
+    return is_texture_outdated(texture_it->second.get());
+  };
+
+  uint32_t remaining_bits = work_mask;
+  uint32_t index = 0;
+  while (xe::bit_scan_forward(remaining_bits, &index)) {
+    const uint32_t index_bit = UINT32_C(1) << index;
+    remaining_bits = xe::clear_lowest_bit(remaining_bits);
+
+    const TextureBinding& binding = texture_bindings_[index];
+    const TextureKey old_key = binding.key;
+    const uint8_t old_swizzled_signs = binding.swizzled_signs;
+
+    TextureKey new_key;
+    uint8_t new_swizzled_signs = kSwizzledSignsUnsigned;
+    if (texture_bindings_in_sync_ & index_bit) {
+      new_key = old_key;
+      new_swizzled_signs = old_swizzled_signs;
+    } else {
+      BindingInfoFromFetchConstant(regs.GetTextureFetch(index), new_key,
+                                   &new_swizzled_signs);
+    }
+    if (!new_key.is_valid) {
+      continue;
+    }
+
+    const bool key_changed = new_key != old_key;
+    const bool any_sign_was_not_signed =
+        texture_util::IsAnySignNotSigned(old_swizzled_signs);
+    const bool any_sign_was_signed =
+        texture_util::IsAnySignSigned(old_swizzled_signs);
+    const bool any_sign_is_not_signed =
+        texture_util::IsAnySignNotSigned(new_swizzled_signs);
+    const bool any_sign_is_signed =
+        texture_util::IsAnySignSigned(new_swizzled_signs);
+
+    if (IsSignedVersionSeparateForFormat(new_key)) {
+      if (any_sign_is_not_signed) {
+        if (key_changed || !any_sign_was_not_signed) {
+          if (key_may_need_load(new_key)) {
+            return true;
+          }
+        } else if (is_texture_outdated(binding.texture)) {
+          return true;
+        }
+      }
+      if (any_sign_is_signed) {
+        TextureKey signed_key = new_key;
+        signed_key.signed_separate = 1;
+        if (key_changed || !any_sign_was_signed) {
+          if (key_may_need_load(signed_key)) {
+            return true;
+          }
+        } else if (is_texture_outdated(binding.texture_signed)) {
+          return true;
+        }
+      }
+    } else if (key_changed ? key_may_need_load(new_key)
+                           : is_texture_outdated(binding.texture)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+uint32_t TextureCache::GetUsedTextureRequestWorkMask(
+    uint32_t used_texture_mask) const {
+  if (!used_texture_mask) {
+    return 0;
+  }
+  // Any used slot that is out of sync needs work.
+  uint32_t work_mask = used_texture_mask & ~texture_bindings_in_sync_;
+  // Any in-sync slot whose backing texture data is outdated also needs work.
+  uint32_t used_in_sync = used_texture_mask & texture_bindings_in_sync_;
+  uint32_t index = 0;
+  while (xe::bit_scan_forward(used_in_sync, &index)) {
+    uint32_t index_bit = UINT32_C(1) << index;
+    used_in_sync = xe::clear_lowest_bit(used_in_sync);
+    const TextureBinding& binding = texture_bindings_[index];
+    if (binding.key.is_valid && IsBindingOutdatedForUse(binding)) {
+      work_mask |= index_bit;
+    }
+  }
+  return work_mask;
+}
+
+uint32_t TextureCache::GetUsedTextureRangeOverlapMask(
+    uint32_t used_texture_mask, uint32_t start, uint32_t length) const {
+  if (!used_texture_mask || !length) {
+    return 0;
+  }
+  start &= 0x1FFFFFFF;
+  length = std::min(length, 0x20000000 - start);
+  if (!length) {
+    return 0;
+  }
+  const uint64_t range_start = start;
+  const uint64_t range_end = range_start + length;
+  auto overlaps = [&](uint32_t texture_start, uint32_t texture_length) {
+    if (!texture_length) {
+      return false;
+    }
+    const uint64_t texture_end = uint64_t(texture_start) + texture_length;
+    return uint64_t(texture_start) < range_end && texture_end > range_start;
+  };
+  const auto& regs = register_file();
+  uint32_t overlap_mask = 0;
+  uint32_t remaining_bits = used_texture_mask;
+  uint32_t index = 0;
+  while (xe::bit_scan_forward(remaining_bits, &index)) {
+    const uint32_t index_bit = UINT32_C(1) << index;
+    remaining_bits = xe::clear_lowest_bit(remaining_bits);
+    TextureKey key;
+    texture_util::TextureGuestLayout computed_layout;
+    const texture_util::TextureGuestLayout* layout = nullptr;
+    const TextureBinding& binding = texture_bindings_[index];
+    if ((texture_bindings_in_sync_ & index_bit) && binding.key.is_valid) {
+      key = binding.key;
+      const Texture* texture =
+          binding.texture ? binding.texture : binding.texture_signed;
+      if (texture) {
+        layout = &texture->guest_layout();
+      }
+    } else {
+      uint8_t swizzled_signs = 0;
+      BindingInfoFromFetchConstant(regs.GetTextureFetch(index), key,
+                                   &swizzled_signs);
+    }
+    if (!key.is_valid) {
+      continue;
+    }
+    if (!layout) {
+      computed_layout = key.GetGuestLayout();
+      layout = &computed_layout;
+    }
+    if (key.base_page &&
+        overlaps(
+            key.base_page << 12,
+            xe::align(layout->base.level_data_extent_bytes, UINT32_C(16)))) {
+      overlap_mask |= index_bit;
+      continue;
+    }
+    if (key.mip_page &&
+        overlaps(key.mip_page << 12,
+                 xe::align(layout->mips_total_extent_bytes, UINT32_C(16)))) {
+      overlap_mask |= index_bit;
+    }
+  }
+  return overlap_mask;
+}
+
+bool TextureCache::IsBindingOutdatedForUse(
+    const TextureBinding& binding) const {
+  auto is_texture_outdated = [](const Texture* texture) {
+    return texture && (texture->base_outdated_lockless() ||
+                       texture->mips_outdated_lockless());
+  };
+  return is_texture_outdated(binding.texture) ||
+         is_texture_outdated(binding.texture_signed);
+}
+
+// Clears the in-sync bit for used slots whose backing texture data is stale so
+// the main RequestTextures loop reprocesses them (re-binding the same Texture*
+// with fresh data uploaded via LoadTexturesData). Only used-and-outdated slots
+// are touched; non-used and clean slots keep their cached state.
+void TextureCache::InvalidateUsedOutdatedBindings(uint32_t used_texture_mask) {
+  uint32_t used_in_sync = used_texture_mask & texture_bindings_in_sync_;
+  uint32_t index = 0;
+  while (xe::bit_scan_forward(used_in_sync, &index)) {
+    uint32_t index_bit = UINT32_C(1) << index;
+    used_in_sync = xe::clear_lowest_bit(used_in_sync);
+    const TextureBinding& binding = texture_bindings_[index];
+    if (IsBindingOutdatedForUse(binding)) {
+      texture_bindings_in_sync_ &= ~index_bit;
+    }
   }
 }
 
@@ -596,20 +767,30 @@ TextureCache::Texture::~Texture() {
 
 void TextureCache::Texture::MakeUpToDateAndWatch(
     const global_unique_lock_type& global_lock) {
+  MakeLoadedDataUpToDateAndWatch(global_lock, true, true);
+}
+
+void TextureCache::Texture::MakeLoadedDataUpToDateAndWatch(
+    const global_unique_lock_type& global_lock, bool loaded_base,
+    bool loaded_mips) {
   SharedMemory& shared_memory = texture_cache().shared_memory();
-  if (base_outdated_) {
+  if (loaded_base && base_outdated_) {
     assert_not_zero(GetGuestBaseSize());
     base_outdated_ = false;
     base_watch_handle_ = shared_memory.WatchMemoryRange(
         key().base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback,
         this, nullptr, 0);
+    shared_memory.WatchRangeForCpuWrites(key().base_page << 12,
+                                         GetGuestBaseSize());
   }
-  if (mips_outdated_) {
+  if (loaded_mips && mips_outdated_) {
     assert_not_zero(GetGuestMipsSize());
     mips_outdated_ = false;
     mips_watch_handle_ = shared_memory.WatchMemoryRange(
         key().mip_page << 12, GetGuestMipsSize(), TextureCache::WatchCallback,
         this, nullptr, 1);
+    shared_memory.WatchRangeForCpuWrites(key().mip_page << 12,
+                                         GetGuestMipsSize());
   }
 }
 
@@ -672,9 +853,29 @@ void TextureCache::DestroyAllTextures(bool from_destructor) {
   COUNT_profile_set("gpu/texture_cache/textures", 0);
 }
 
-TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+bool TextureCache::DestroyOldestTextureIfUnused(
+    uint64_t completed_submission_index) {
+  Texture* texture = texture_used_first_;
+  if (!texture ||
+      texture->last_usage_submission_index() > completed_submission_index) {
+    return false;
+  }
+  ResetTextureBindings();
+  auto found_texture_it = textures_.find(texture->key());
+  assert_true(found_texture_it != textures_.end());
+  if (found_texture_it == textures_.end()) {
+    return false;
+  }
+  assert_true(found_texture_it->second.get() == texture);
+  UnindexExactResolveTextureCandidate(*texture);
+  textures_.erase(found_texture_it);
+  COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
+  return true;
+}
+
+TextureCache::TextureKey TextureCache::GetHostTextureKey(TextureKey key) const {
   // Check if the texture is a scaled resolve texture.
-  if (IsResolveTextureCacheEnabled() && key.tiled &&
+  if (IsDrawResolutionScaled() && key.tiled &&
       IsScaledResolveSupportedForFormat(key)) {
     texture_util::TextureGuestLayout scaled_resolve_guest_layout =
         key.GetGuestLayout();
@@ -689,6 +890,11 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
       key.scaled_resolve = 1;
     }
   }
+  return key;
+}
+
+TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
+  key = GetHostTextureKey(key);
 
   uint32_t host_width = key.GetWidth();
   uint32_t host_height = key.GetHeight();
@@ -718,7 +924,6 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   }
 
   // Create the texture and add it to the map.
-  SCOPE_profile_cpu_f("gpu");
   Texture* texture;
   {
     std::unique_ptr<Texture> new_texture = CreateTexture(key);
@@ -731,13 +936,8 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
         textures_.emplace(key, std::move(new_texture)).first->second.get();
     IndexExactResolveTextureCandidate(*texture);
   }
-  COUNT_profile_add("gpu/texture_cache/textures_created", 1);
   COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
   texture->LogAction("Created");
-#if XE_PLATFORM_MAC
-  // Spread driver allocation work so the GPU command thread stays responsive.
-  xe::threading::MaybeYield();
-#endif
   return texture;
 }
 
@@ -750,10 +950,9 @@ bool TextureCache::IsExactResolveTextureCandidate(const TextureKey& key) {
 
 void TextureCache::IndexExactResolveTextureCandidate(Texture& texture) {
   const TextureKey& key = texture.key();
-  if (!IsExactResolveTextureCandidate(key)) {
-    return;
+  if (IsExactResolveTextureCandidate(key)) {
+    exact_resolve_textures_by_base_page_.emplace(key.base_page, &texture);
   }
-  exact_resolve_textures_by_base_page_.emplace(key.base_page, &texture);
 }
 
 void TextureCache::UnindexExactResolveTextureCandidate(Texture& texture) {
@@ -832,10 +1031,10 @@ void TextureCache::RecordTextureUpload(const Texture& texture,
     upload_bytes += mips_bytes;
   }
   if (cvars::vulkan_log_frame_counters) {
-    TextureUploadKeyStats& key_stats = texture_upload_key_stats_this_frame_[key];
-    key_stats.key = key;
-    ++key_stats.count;
-    key_stats.bytes += upload_bytes;
+    TextureUploadKeyStats& stats = texture_upload_key_stats_this_frame_[key];
+    stats.key = key;
+    ++stats.count;
+    stats.bytes += upload_bytes;
   }
   COUNT_profile_set("gpu/texture_cache/textures_uploaded_current_frame",
                     texture_uploads_this_frame_);
@@ -847,10 +1046,6 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     if (!n_textures) {
       return;
     } else {
-      Texture* texture = textures[0];
-      if (!texture) {
-        return;
-      }
       LoadTextureData(*textures[0]);
       return;
     }
@@ -896,8 +1091,13 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
   if (nkept == 0) {
     return;
   }
+  if (!PrepareTextureDataLoadRanges(textures, n_textures, index_base_outdated,
+                                    index_mips_outdated)) {
+    return;
+  }
 
   BeginTextureLoadBatch(nkept);
+
   for (uint32_t i = 0; i < n_textures; ++i) {
     Texture* p_texture = textures[i];
     if (!p_texture) {
@@ -922,14 +1122,16 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     // from the shared memory to load the unscaled parts.
     // TODO(Triang3l): Load unscaled parts.
     if (index_base_outdated & (1ULL << i)) {
-      if (!shared_memory().RequestRange(
+      if (!RequestTextureDataRange(
+              texture, TextureDataRangeSource::kBase,
               texture_key.base_page << 12,
               xe::align(texture.GetGuestBaseSize(), UINT32_C(16)))) {
         continue;
       }
     }
     if (index_mips_outdated & (1ULL << i)) {
-      if (!shared_memory().RequestRange(
+      if (!RequestTextureDataRange(
+              texture, TextureDataRangeSource::kMips,
               texture_key.mip_page << 12,
               xe::align(texture.GetGuestMipsSize(), UINT32_C(16)))) {
         continue;
@@ -951,7 +1153,6 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     }
 
     // Actually load the texture data.
-    SCOPE_profile_cpu_f("gpu");
     if (!LoadTextureDataFromResidentMemoryImpl(
             texture, (index_base_outdated & (1ULL << i)) != 0,
             (index_mips_outdated & (1ULL << i)) != 0)) {
@@ -961,13 +1162,8 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
     RecordTextureUpload(texture, (index_base_outdated & (1ULL << i)) != 0,
                         (index_mips_outdated & (1ULL << i)) != 0);
 
-    // Requeue for MakeUpToDateAndWatch.
+    // reque for makeuptodatandwatch
     textures[i] = &texture;
-#if XE_PLATFORM_MAC
-    if (nkept > 1) {
-      xe::threading::MaybeYield();
-    }
-#endif
   }
   EndTextureLoadBatch();
   {
@@ -1008,6 +1204,12 @@ bool TextureCache::LoadTextureData(Texture& texture) {
   }
 
   TextureKey texture_key = texture.key();
+  Texture* texture_to_load = &texture;
+  if (!PrepareTextureDataLoadRanges(&texture_to_load, 1,
+                                    base_outdated ? UINT64_C(1) : 0,
+                                    mips_outdated ? UINT64_C(1) : 0)) {
+    return false;
+  }
 
   // Implementation may load multiple blocks at once via accesses of up to 128
   // bits (R32G32B32A32_UINT), so aligning the size to this value to make sure
@@ -1024,15 +1226,15 @@ bool TextureCache::LoadTextureData(Texture& texture) {
   // shared memory to load the unscaled parts.
   // TODO(Triang3l): Load unscaled parts.
   if (base_outdated) {
-    if (!shared_memory().RequestRange(
-            texture_key.base_page << 12,
+    if (!RequestTextureDataRange(
+            texture, TextureDataRangeSource::kBase, texture_key.base_page << 12,
             xe::align(texture.GetGuestBaseSize(), UINT32_C(16)))) {
       return false;
     }
   }
   if (mips_outdated) {
-    if (!shared_memory().RequestRange(
-            texture_key.mip_page << 12,
+    if (!RequestTextureDataRange(
+            texture, TextureDataRangeSource::kMips, texture_key.mip_page << 12,
             xe::align(texture.GetGuestMipsSize(), UINT32_C(16)))) {
       return false;
     }
@@ -1116,13 +1318,21 @@ void TextureCache::BindingInfoFromFetchConstant(
   }
   if (fetch.dimension == xenos::DataDimension::k1D) {
     bool is_invalid_1d = false;
-    // TODO(Triang3l): Support long 1D textures.
+    // Handle wide 1D textures (> 8192 wide) by mapping them to a 2D grid.
+    // The shader will convert 1D coordinates to 2D using the original width
+    // from the fetch constant.
     if (width_minus_1 >= xenos::kTexture2DCubeMaxWidthHeight) {
-      XELOGE(
-          "1D texture is too wide ({}) - ignoring! Report the game to Xenia "
-          "developers",
-          width_minus_1 + 1);
-      is_invalid_1d = true;
+      uint32_t total_width = width_minus_1 + 1;
+      uint32_t row_width = xenos::kTexture2DCubeMaxWidthHeight;
+      uint32_t num_rows = (total_width + row_width - 1) / row_width;
+      width_minus_1 = row_width - 1;
+      height_minus_1 = num_rows - 1;
+      // Disable mipmaps for wide 1D textures. The shader's coordinate remapping
+      // assumes base-level dimensions (num_rows), but at mip level N, the 2D
+      // texture becomes (8192 >> N) x (num_rows >> N), which breaks the mapping
+      // when num_rows >> N becomes 1 while the shader still expects multiple
+      // rows. Mipmaps are rarely used with 1D lookup textures anyway.
+      mip_max_level = 0;
     }
     assert_false(fetch.tiled);
     if (fetch.tiled) {
@@ -1194,8 +1404,8 @@ void TextureCache::UpdateTexturesTotalHostMemoryUsage(uint64_t add,
 }
 
 bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled,
-                                         uint32_t length_unscaled) {
-  if (!IsResolveTextureCacheEnabled()) {
+                                         uint32_t length_unscaled) const {
+  if (!IsDrawResolutionScaled()) {
     return false;
   }
 
@@ -1255,7 +1465,7 @@ void TextureCache::ScaledResolveGlobalWatchCallbackThunk(
 void TextureCache::ScaledResolveGlobalWatchCallback(
     const global_unique_lock_type& global_lock, uint32_t address_first,
     uint32_t address_last, bool invalidated_by_gpu) {
-  assert_true(IsResolveTextureCacheEnabled());
+  assert_true(IsDrawResolutionScaled());
   if (invalidated_by_gpu) {
     // Resolves themselves do exactly the opposite of what this should do.
     return;

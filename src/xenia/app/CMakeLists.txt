@@ -120,6 +120,8 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 elseif(APPLE)
   target_link_libraries(xenia-app PRIVATE
     xenia-apu-sdl
+    xenia-gpu-metal
+    xenia-ui-metal
     SDL2
     iconv
     "-framework Cocoa"
@@ -131,7 +133,18 @@ elseif(APPLE)
 
   target_link_options(xenia-app PRIVATE
     "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/macos_info.plist"
+    "LINKER:-rpath,@executable_path"
   )
+
+  foreach(_xe_metal_runtime
+          xenia-third-party-metal-shader-converter
+          xenia-third-party-dxilconv)
+    add_custom_command(TARGET xenia-app POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+              "$<TARGET_FILE:${_xe_metal_runtime}>"
+              "$<TARGET_FILE_DIR:xenia-app>/$<TARGET_FILE_NAME:${_xe_metal_runtime}>"
+      VERBATIM)
+  endforeach()
 endif()
 
 xe_target_defaults(xenia-app)

@@ -158,6 +158,155 @@ glslang/glslang/Include/visibility.h
 )
 target_include_directories(glslang-spirv PUBLIC glslang)
 
+if(APPLE)
+  # Host-side shader compiler dependencies. Metal helper shaders are converted
+  # from XeSL to metallib at build time, and generated headers stay in the
+  # build tree.
+  set(SPIRV-Headers_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Headers"
+      CACHE INTERNAL "")
+  set(SPIRV_SKIP_TESTS ON CACHE INTERNAL "")
+  set(SPIRV_SKIP_EXECUTABLES ON CACHE INTERNAL "")
+  set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE INTERNAL "")
+  set(SPIRV_WERROR OFF CACHE INTERNAL "")
+  set(SPIRV_BUILD_FUZZER OFF CACHE INTERNAL "")
+  add_subdirectory(SPIRV-Tools EXCLUDE_FROM_ALL)
+
+  include(${CMAKE_CURRENT_SOURCE_DIR}/glslang/parse_version.cmake)
+  parse_version(${CMAKE_CURRENT_SOURCE_DIR}/glslang/CHANGES.md GLSLANG)
+  set(major ${GLSLANG_VERSION_MAJOR})
+  set(minor ${GLSLANG_VERSION_MINOR})
+  set(patch ${GLSLANG_VERSION_PATCH})
+  set(flavor ${GLSLANG_VERSION_FLAVOR})
+  configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/glslang/build_info.h.tmpl
+    ${CMAKE_CURRENT_BINARY_DIR}/glslang-build-info/glslang/build_info.h
+    @ONLY)
+
+  file(GLOB _glslang_mi
+    "glslang/glslang/MachineIndependent/*.cpp"
+    "glslang/glslang/MachineIndependent/preprocessor/*.cpp"
+    "glslang/glslang/GenericCodeGen/*.cpp")
+  file(GLOB _glslang_spirv_all "glslang/SPIRV/*.cpp")
+  add_library(glslang STATIC
+    ${_glslang_mi}
+    ${_glslang_spirv_all}
+    glslang/glslang/ResourceLimits/ResourceLimits.cpp
+    glslang/glslang/OSDependent/Unix/ossource.cpp)
+  target_include_directories(glslang PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/glslang
+    ${CMAKE_CURRENT_BINARY_DIR}/glslang-build-info)
+  target_compile_features(glslang PUBLIC cxx_std_17)
+  target_compile_definitions(glslang PRIVATE ENABLE_OPT=1)
+  target_link_libraries(glslang PUBLIC SPIRV-Tools-opt SPIRV-Tools-static)
+  find_package(Threads REQUIRED)
+  target_link_libraries(glslang PUBLIC Threads::Threads)
+
+  add_executable(xenia-shader-cc
+    ${PROJECT_SOURCE_DIR}/tools/build/shader_cc.cc)
+  target_link_libraries(xenia-shader-cc PRIVATE glslang SPIRV-Tools-static)
+  target_include_directories(xenia-shader-cc PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/glslang/StandAlone)
+  set(_xe_metal_min_os "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  if(NOT _xe_metal_min_os)
+    set(_xe_metal_min_os "15.0")
+  endif()
+  target_compile_definitions(xenia-shader-cc PRIVATE
+    XE_SHADER_CC_METAL=1
+    XE_METAL_MIN_OS="${_xe_metal_min_os}")
+  set_target_properties(xenia-shader-cc PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/host_tools")
+
+  # Apple's Metal Shader Converter is distributed as a dylib. Keep it as an
+  # imported target so consumers inherit the matching headers and ABI defines.
+  set(_xe_metal_shader_converter_root
+      "${CMAKE_CURRENT_SOURCE_DIR}/metal-shader-converter")
+  set(_xe_metal_shader_converter_dylib
+      "${_xe_metal_shader_converter_root}/lib/libmetalirconverter.dylib")
+  if(NOT EXISTS "${_xe_metal_shader_converter_dylib}")
+    message(FATAL_ERROR
+      "Metal Shader Converter dylib not found at "
+      "${_xe_metal_shader_converter_dylib}")
+  endif()
+  add_library(xenia-third-party-metal-shader-converter SHARED IMPORTED GLOBAL)
+  set_target_properties(xenia-third-party-metal-shader-converter PROPERTIES
+    IMPORTED_LOCATION "${_xe_metal_shader_converter_dylib}"
+    IMPORTED_LOCATION_RELEASE "${_xe_metal_shader_converter_dylib}"
+    INTERFACE_INCLUDE_DIRECTORIES
+      "${_xe_metal_shader_converter_root}/include;${_xe_metal_shader_converter_root}/include/metal_irconverter;${_xe_metal_shader_converter_root}/include/metal_irconverter_runtime"
+    INTERFACE_COMPILE_DEFINITIONS
+      "METAL_SHADER_CONVERTER_AVAILABLE;IR_RUNTIME_METALCPP")
+
+  # Build only dxilconv from the Xenios DXC fork. A nested Makefiles build is
+  # used intentionally because its native TableGen bootstrap is not reliable
+  # when it inherits the outer generator.
+  set(_xe_dxilconv_root "${CMAKE_CURRENT_SOURCE_DIR}/DirectXShaderCompiler")
+  set(_xe_dxilconv_headers_root
+      "${CMAKE_CURRENT_SOURCE_DIR}/DirectX-Headers/include")
+  set(_xe_dxilconv_build_dir "${CMAKE_BINARY_DIR}/third_party/dxilconv")
+  set(_xe_dxilconv_dylib "${_xe_dxilconv_build_dir}/lib/libdxilconv.dylib")
+  add_custom_command(
+    OUTPUT "${_xe_dxilconv_dylib}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_xe_dxilconv_build_dir}"
+    COMMAND "${CMAKE_COMMAND}"
+            -G "Unix Makefiles"
+            -S "${_xe_dxilconv_root}"
+            -B "${_xe_dxilconv_build_dir}"
+            "-DD3D12_INCLUDE_DIR=${_xe_dxilconv_headers_root}/directx"
+            "-DDXGI_INCLUDE_DIR=${_xe_dxilconv_headers_root}/directx"
+            "-DWSL_INCLUDE_DIR=${_xe_dxilconv_headers_root}/wsl"
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_OSX_ARCHITECTURES=arm64
+            "-DCMAKE_OSX_DEPLOYMENT_TARGET=${_xe_metal_min_os}"
+            -DLLVM_TARGETS_TO_BUILD=None
+            -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=
+            -DLLVM_DEFAULT_TARGET_TRIPLE=arm64-apple-darwin
+            -DLLVM_INSTALL_TOOLCHAIN_ONLY=ON
+            -DLLVM_INCLUDE_TOOLS=OFF
+            -DLLVM_BUILD_TOOLS=OFF
+            -DLLVM_ENABLE_THREADS=ON
+            -DLLVM_ENABLE_PIC=ON
+            -DBUILD_SHARED_LIBS=OFF
+            -DLLVM_OPTIMIZED_TABLEGEN=ON
+            -DLLVM_ENABLE_ZLIB=ON
+            -DLLVM_ENABLE_TERMINFO=OFF
+            -DLLVM_ENABLE_LIBXML2=OFF
+            -DLLVM_INCLUDE_TESTS=OFF
+            -DLLVM_INCLUDE_EXAMPLES=OFF
+            -DLLVM_INCLUDE_DOCS=OFF
+            -DCLANG_INCLUDE_TESTS=OFF
+            -DHLSL_INCLUDE_TESTS=OFF
+            -DENABLE_SPIRV_CODEGEN=OFF
+            -DSPIRV_BUILD_TESTS=OFF
+            -DCLANG_ENABLE_STATIC_ANALYZER=OFF
+            -DCLANG_ENABLE_ARCMT=OFF
+            -DLLVM_ENABLE_BINDINGS=OFF
+            -DLLVM_ENABLE_EH=ON
+            -DLLVM_ENABLE_RTTI=ON
+            -DCMAKE_C_COMPILER=/usr/bin/clang
+            -DCMAKE_CXX_COMPILER=/usr/bin/clang++
+            -DCMAKE_CXX_STANDARD=17
+            -DCMAKE_CXX_STANDARD_REQUIRED=ON
+            -DCMAKE_CXX_EXTENSIONS=OFF
+            "-DCMAKE_CXX_FLAGS=-stdlib=libc++ -Wno-unknown-warning-option -Wno-deprecated-declarations -Wno-deprecated -Wno-deprecated-literal-operator -Wno-invalid-specialization -Wno-nontrivial-memcall"
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    COMMAND "${CMAKE_COMMAND}" --build "${_xe_dxilconv_build_dir}"
+            --target dxilconv --config Release --parallel 2
+    DEPENDS
+      "${_xe_dxilconv_root}/projects/dxilconv/include/DxbcConverter.h"
+    COMMENT "Building dxilconv for Metal shader conversion"
+    VERBATIM)
+  add_custom_target(xenia-third-party-dxilconv-build
+    DEPENDS "${_xe_dxilconv_dylib}")
+  add_library(xenia-third-party-dxilconv SHARED IMPORTED GLOBAL)
+  add_dependencies(xenia-third-party-dxilconv
+    xenia-third-party-dxilconv-build)
+  set_target_properties(xenia-third-party-dxilconv PROPERTIES
+    IMPORTED_LOCATION "${_xe_dxilconv_dylib}"
+    IMPORTED_LOCATION_RELEASE "${_xe_dxilconv_dylib}"
+    INTERFACE_INCLUDE_DIRECTORIES
+      "${_xe_dxilconv_root}/include;${_xe_dxilconv_root}/projects/dxilconv/include")
+endif()
+
 # ==============================================================================
 # imgui
 # ==============================================================================

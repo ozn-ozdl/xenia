@@ -18,6 +18,7 @@
 #include <mutex>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "xenia/base/frame_trace.h"
@@ -42,6 +43,12 @@ enum class ReadbackResolveMode {
   kFast,      // Delayed sync, 1 frame behind (fast)
   kFull       // Immediate sync with GPU stall (full)
 };
+
+// Backend-neutral query hooks. This branch retains its existing fake ZPD
+// policy; native backends may still allocate real-query resources for future
+// accuracy modes without changing current guest-visible behavior.
+enum class ZPDMode { kFake, kFast, kFastAlt, kStrict };
+constexpr uint32_t kZPDQueryPoolCapacity = 8192;
 
 void SaveGPUSetting(GPUSetting setting, uint64_t value);
 bool GetGPUSetting(GPUSetting setting);
@@ -79,6 +86,10 @@ enum class GammaRampType {
 };
 
 class CommandProcessor {
+ public:
+  using ReportHandle = uint32_t;
+  static constexpr ReportHandle kInvalidReportHandle = 0;
+
  protected:
   RingBuffer
       reader_;  // chrispy: instead of having ringbuffer on stack, have it near
@@ -106,6 +117,10 @@ class CommandProcessor {
   void CallInThread(std::function<void()> fn);
 
   virtual void ClearCaches();
+  virtual void InvalidateGpuMemory() {}
+  virtual void ClearReadbackBuffers() {}
+
+  ZPDMode GetZPDMode() const { return ZPDMode::kFake; }
 
   // "Desired" is for the external thread managing the post-processing effect.
   SwapPostEffect GetDesiredSwapPostEffect() const {
@@ -259,6 +274,47 @@ class CommandProcessor {
   virtual void MakeCoherent();
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
+
+  virtual void PollCompletedSubmission() {}
+  virtual uint64_t GetCompletedSubmission() const { return 0; }
+
+  enum class QueryOpenResult {
+    kOpened,
+    kDeferred,
+    kPoolExhausted,
+    kFailed,
+  };
+  struct ZPDReport {
+    uint32_t pending_segments = 0;
+    bool ended = false;
+  };
+  struct ActiveZPDSegment {
+    bool segment_active = false;
+    bool segment_pending_begin = false;
+    bool logical_active = false;
+  };
+  virtual void EnsureZPDQueryResources() {}
+  virtual void ShutdownZPDQueryResources() {}
+  virtual bool IsZPDQueryPoolReady() const { return false; }
+  virtual bool CanOpenZPDQuery() const { return true; }
+  virtual QueryOpenResult OpenZPDQuery(ReportHandle report_handle,
+                                       bool can_close_submission) {
+    return QueryOpenResult::kFailed;
+  }
+  virtual bool CloseZPDQuery(ReportHandle report_handle,
+                             uint64_t& out_submission) {
+    return false;
+  }
+  virtual bool DiscardZPDQuery() { return false; }
+  virtual void PumpQueryResolves() {}
+  virtual bool AwaitQueryResolve(ReportHandle report_handle,
+                                 uint64_t wait_for_submission) {
+    return false;
+  }
+  void OnZPDQueryResolved(ReportHandle, uint64_t) {}
+  void OpenQuerySegment(bool) {}
+  void CloseQuerySegment() {}
+  void PumpPendingRetire() {}
   void ArmWaitMemoryWrite(uint32_t physical_address);
   void DisarmWaitMemoryWrite();
   bool WaitForWaitMemoryWrite(std::chrono::milliseconds timeout);
@@ -293,6 +349,9 @@ class CommandProcessor {
   kernel::KernelState* kernel_state_ = nullptr;
   GraphicsSystem* graphics_system_ = nullptr;
   RegisterFile* XE_RESTRICT register_file_ = nullptr;
+
+  std::unordered_map<ReportHandle, ZPDReport> logical_zpd_reports_;
+  ActiveZPDSegment zpd_active_segment_{};
 
   TraceWriter trace_writer_;
   enum class TraceState {

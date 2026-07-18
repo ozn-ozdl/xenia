@@ -90,7 +90,7 @@ class TextureCache {
   bool IsDrawResolutionScaled() const {
     return draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1;
   }
-  bool IsResolveTextureCacheEnabled() const;
+  bool IsResolveTextureCacheEnabled() const { return IsDrawResolutionScaled(); }
 
   virtual void ClearCache();
 
@@ -125,6 +125,18 @@ class TextureCache {
   }
 
   virtual void RequestTextures(uint32_t used_texture_mask);
+  // Returns whether RequestTextures(used_texture_mask) may need to process
+  // bindings or reload texture data from guest memory. Used as a cheap
+  // pre-check to skip the full RequestTextures call when nothing changed.
+  bool AnyUsedTextureRequestWorkPending(uint32_t used_texture_mask) const;
+  // Conservative non-mutating check for whether RequestTextures may call
+  // LoadTextureDataFromResidentMemoryImpl for any used texture.
+  bool MayRequestTexturesLoadData(uint32_t used_texture_mask) const;
+  uint32_t GetUsedTextureRequestWorkMask(uint32_t used_texture_mask) const;
+  uint32_t GetUsedTextureRangeOverlapMask(uint32_t used_texture_mask,
+                                          uint32_t start,
+                                          uint32_t length) const;
+  size_t GetTotalTextureCount() const { return textures_.size(); }
 
   // "ActiveTexture" means as of the latest RequestTextures call.
 
@@ -162,6 +174,8 @@ class TextureCache {
   }
 
  protected:
+  void RequestTextures(uint32_t used_texture_mask, bool load_data);
+
   struct TextureKey {
     // Dimensions minus 1 are stored similarly to how they're stored in fetch
     // constants so fewer bits can be used, while the maximum size (8192 for 2D)
@@ -217,6 +231,20 @@ class TextureCache {
     uint32_t GetHeight() const { return height_minus_1 + 1; }
     uint32_t GetDepthOrArraySize() const {
       return depth_or_array_size_minus_1 + 1;
+    }
+
+    // Returns true if this is a wide 1D texture (> 8192 wide) mapped to 2D.
+    // For wide 1D textures, height_minus_1 stores the number of rows - 1.
+    bool IsWide1D() const {
+      return dimension == xenos::DataDimension::k1D && height_minus_1 > 0;
+    }
+
+    // For wide 1D textures, returns total 1D width; otherwise GetWidth().
+    uint32_t Get1DWidth() const {
+      if (IsWide1D()) {
+        return GetWidth() * GetHeight();
+      }
+      return GetWidth();
     }
 
     texture_util::TextureGuestLayout GetGuestLayout() const {
@@ -276,6 +304,9 @@ class TextureCache {
     bool base_outdated_lockless() const { return base_outdated_; }
     bool mips_outdated_lockless() const { return mips_outdated_; }
     void MakeUpToDateAndWatch(const global_unique_lock_type& global_lock);
+    void MakeLoadedDataUpToDateAndWatch(
+        const global_unique_lock_type& global_lock, bool loaded_base,
+        bool loaded_mips);
 
     void WatchCallback(const global_unique_lock_type& global_lock, bool is_mip);
 
@@ -534,6 +565,7 @@ class TextureCache {
   // to the implementation that are used in their destructor, and will become
   // invalid if the implementation is destroyed before the texture.
   void DestroyAllTextures(bool from_destructor = false);
+  bool DestroyOldestTextureIfUnused(uint64_t completed_submission_index);
 
   // Whether the signed version of the texture has a different representation on
   // the host than its unsigned version (for example, if it's a fixed-point
@@ -590,6 +622,23 @@ class TextureCache {
   void LoadTexturesData(Texture** textures, uint32_t n_textures);
   virtual void BeginTextureLoadBatch(uint32_t texture_count) {}
   virtual void EndTextureLoadBatch() {}
+  virtual bool PrepareTextureDataLoadRanges(Texture** textures,
+                                            uint32_t texture_count,
+                                            uint64_t base_outdated_mask,
+                                            uint64_t mips_outdated_mask) {
+    return true;
+  }
+  enum class TextureDataRangeSource {
+    kBase,
+    kMips,
+  };
+  virtual bool RequestTextureDataRange(Texture&, TextureDataRangeSource,
+                                       uint32_t start, uint32_t length) {
+    // TODO(xenios-jp): Backend texture caches with encoder-lifetime ownership
+    // must not use this default direct shared-memory request while an encoder
+    // is active. Metal routes texture residency through backend preflight.
+    return shared_memory().RequestRange(start, length);
+  }
   // Writes the texture data (for base, mips or both - but not neither) from the
   // shared memory or the scaled resolve memory. The shared memory management is
   // done outside this function, the implementation just needs to load the data
@@ -597,6 +646,9 @@ class TextureCache {
   virtual bool LoadTextureDataFromResidentMemoryImpl(Texture& texture,
                                                      bool load_base,
                                                      bool load_mips) = 0;
+  global_unique_lock_type AcquireGlobalLock() {
+    return global_critical_region_.Acquire();
+  }
 
   // Converts a texture fetch constant to a texture key, normalizing and
   // validating the values, or creating an invalid key, and also gets the
@@ -609,6 +661,8 @@ class TextureCache {
   // this will cause another attempt to create a texture or to untile it if
   // there was an error.
   void ResetTextureBindings(bool from_destructor = false);
+  bool IsBindingOutdatedForUse(const TextureBinding& binding) const;
+  void InvalidateUsedOutdatedBindings(uint32_t used_texture_mask);
 
   const TextureBinding* GetValidTextureBinding(
       uint32_t fetch_constant_index) const {
@@ -621,6 +675,7 @@ class TextureCache {
 
  private:
   void UpdateTexturesTotalHostMemoryUsage(uint64_t add, uint64_t subtract);
+  TextureKey GetHostTextureKey(TextureKey key) const;
 
   // Shared memory callback for texture data invalidation.
   static void WatchCallback(const global_unique_lock_type& global_lock,
@@ -629,7 +684,8 @@ class TextureCache {
 
   // Checks if there are any pages that contain scaled resolve data within the
   // range.
-  bool IsRangeScaledResolved(uint32_t start_unscaled, uint32_t length_unscaled);
+  bool IsRangeScaledResolved(uint32_t start_unscaled,
+                             uint32_t length_unscaled) const;
   // Global shared memory invalidation callback for invalidating scaled resolved
   // texture data.
   static void ScaledResolveGlobalWatchCallbackThunk(
@@ -666,14 +722,6 @@ class TextureCache {
   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher>
       textures_;
 
-  // Exact-resolve texture lookup acceleration. FindExactResolveTexture is
-  // called once per direct-resolve materialization attempt (potentially many
-  // times per frame), so it must not scan all of textures_. This multimap
-  // indexes, by guest base page, every texture whose key satisfies the
-  // value-independent part of the exact-resolve filter (2D, tiled, single
-  // layer, no mips, unsigned, not a scaled resolve). It is maintained
-  // alongside textures_ at every insertion and removal; lookups additionally
-  // apply the remaining per-call filters within the small same-page bucket.
   static bool IsExactResolveTextureCandidate(const TextureKey& key);
   void IndexExactResolveTextureCandidate(Texture& texture);
   void UnindexExactResolveTextureCandidate(Texture& texture);

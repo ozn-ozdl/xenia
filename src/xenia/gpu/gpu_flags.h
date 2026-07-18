@@ -54,8 +54,23 @@ DECLARE_uint32(vulkan_direct_fbo_resolve_log_limit);
 DECLARE_bool(no_discard_stencil_in_transfer_pipelines);
 
 DECLARE_bool(async_shader_compilation);
+DECLARE_bool(submit_on_primary_buffer_end);
 
 DECLARE_bool(gpu_3d_to_2d_texture);
+DECLARE_bool(occlusion_query_log);
+
+DECLARE_bool(metal_shader_disk_cache);
+DECLARE_bool(metal_pipeline_binary_archive);
+DECLARE_int32(metal_draw_ring_count);
+DECLARE_bool(metal_use_heaps);
+DECLARE_int32(metal_heap_min_bytes);
+DECLARE_bool(metal_texture_cache_use_private);
+DECLARE_bool(metal_texture_upload_via_blit);
+DECLARE_bool(metal_constant_payload_cache);
+DECLARE_string(metal_residency_sets);
+DECLARE_bool(metal_backend_telemetry);
+DECLARE_int32(metal_backend_telemetry_interval);
+DECLARE_bool(metal_root_rebuild_detail_telemetry);
 
 DECLARE_bool(vulkan_debug_draw_log);
 

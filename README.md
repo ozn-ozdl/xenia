@@ -49,7 +49,8 @@ See [building.md](docs/building.md) for setup and information about the
 and be sure to run clang-format!
 
 On macOS, see [macos_performance.md](docs/macos_performance.md) for Vulkan/MoltenVK
-stutter tuning and profile counters.
+stutter tuning and profile counters, and [metal.md](docs/metal.md) for the
+opt-in native Metal backend.
 
 ## Contributors Wanted!
 

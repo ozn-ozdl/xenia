@@ -43,7 +43,8 @@
 	url = https://github.com/xenia-canary/disruptorplus.git
 [submodule "third_party/DirectXShaderCompiler"]
 	path = third_party/DirectXShaderCompiler
-	url = https://github.com/microsoft/DirectXShaderCompiler.git
+	url = https://github.com/xenios-jp/DirectXShaderCompiler.git
+	branch = dxilconv-ios-support
 [submodule "third_party/date"]
 	path = third_party/date
 	url = https://github.com/HowardHinnant/date.git
@@ -69,6 +70,7 @@
 [submodule "third_party/SPIRV-Tools"]
 	path = third_party/SPIRV-Tools
 	url = https://github.com/KhronosGroup/SPIRV-Tools.git
+	branch = vulkan-sdk-1.4.341
 [submodule "third_party/VulkanMemoryAllocator"]
 	path = third_party/VulkanMemoryAllocator
 	url = https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
@@ -103,3 +105,19 @@
 [submodule "third_party/xbyak_aarch64"]
 	path = third_party/xbyak_aarch64
 	url = https://github.com/fujitsu/xbyak_aarch64.git
+[submodule "third_party/SPIRV-Headers"]
+	path = third_party/SPIRV-Headers
+	url = https://github.com/KhronosGroup/SPIRV-Headers.git
+	branch = vulkan-sdk-1.4.341
+[submodule "third_party/metal-cpp"]
+	path = third_party/metal-cpp
+	url = https://github.com/bkaradzic/metal-cpp.git
+	branch = metal-cpp_26
+[submodule "third_party/SPIRV-Cross"]
+	path = third_party/SPIRV-Cross
+	url = https://github.com/KhronosGroup/SPIRV-Cross.git
+	branch = vulkan-sdk-1.4.341
+[submodule "third_party/metal-shader-converter"]
+	path = third_party/metal-shader-converter
+	url = https://github.com/xenios-jp/metal-shader-converter
+	branch = ios-support-3.1.1

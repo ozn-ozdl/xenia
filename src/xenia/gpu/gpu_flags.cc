@@ -197,6 +197,8 @@ DEFINE_bool(gpu_3d_to_2d_texture, true,
             "Handle shaders that sample 3D textures as 2D by creating a 2D "
             "texture from slice 0 of the guest memory.",
             "GPU");
+DEFINE_bool(occlusion_query_log, false,
+            "Log occlusion query lifetime and summary statistics.", "GPU");
 
 DEFINE_bool(
     async_shader_compilation, true,
@@ -206,6 +208,48 @@ DEFINE_bool(
     "artifacts while pipelines are being created. When disabled, pipelines are "
     "created synchronously which causes stutter but no visual artifacts.",
     "GPU");
+DEFINE_bool(submit_on_primary_buffer_end, true,
+            "Submit the command buffer when a PM4 primary buffer ends when "
+            "possible to reduce frame latency.",
+            "GPU");
+
+DEFINE_bool(metal_shader_disk_cache, true,
+            "Cache translated Metal shader artifacts and binding metadata in "
+            "the packed Metal artifact store.",
+            "Metal");
+DEFINE_bool(metal_pipeline_binary_archive, true,
+            "Use MTLBinaryArchive for Metal pipeline compilation caching. "
+            "Requires store_shaders and a compatible OS/driver.",
+            "Metal");
+DEFINE_int32(
+    metal_draw_ring_count, 128,
+    "Metal per-command-buffer draw ring size (descriptor-table pages). "
+    "Higher reduces ring churn but uses more memory.",
+    "Metal");
+DEFINE_bool(metal_backend_telemetry, false,
+            "Log concise Metal backend decision counters for render encoder "
+            "lifetime, resolve/transfer planning, bindless binding, and "
+            "texture upload/load behavior.",
+            "Metal");
+DEFINE_int32(metal_backend_telemetry_interval, 120,
+             "Number of guest swaps between Metal backend telemetry summaries. "
+             "Set to 0 to log only on shutdown.",
+             "Metal");
+DEFINE_bool(
+    metal_root_rebuild_detail_telemetry, false,
+    "Collect expensive Metal root argument rebuild diagnostics, including slot "
+    "change histograms and CBV resource identity details. Leave disabled for "
+    "normal profiling.",
+    "Metal");
+DEFINE_bool(metal_constant_payload_cache, false,
+            "Reuse identical Metal constant/descriptor payload uploads across "
+            "draws within a frame.",
+            "Metal");
+DEFINE_string(
+    metal_residency_sets, "auto",
+    "Use Metal residency sets for stable Metal allocations where supported. "
+    "Use: [auto, true, false].",
+    "Metal");
 
 DEFINE_bool(vulkan_debug_draw_log, false,
             "Log Vulkan guest draw primitive, host primitive, pipeline, render "

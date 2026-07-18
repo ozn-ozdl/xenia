@@ -9,6 +9,10 @@ target_link_libraries(xenia-gpu PUBLIC
 )
 xe_target_defaults(xenia-gpu)
 
+if(XENIA_BUILD_TESTS)
+  add_subdirectory(testing)
+endif()
+
 if(XENIA_BUILD_MISC)
   # Shader compiler tool
   add_executable(xenia-gpu-shader-compiler
