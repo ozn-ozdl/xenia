@@ -100,6 +100,7 @@
 #include "xenia/gpu/shaders/bytecode/metal/resolve_host_color_uint_64bpp_2xmsaa_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/metal/resolve_host_color_uint_64bpp_4xmsaa_cs.h"
 #include "xenia/gpu/shaders/bytecode/metal/resolve_host_color_uint_64bpp_4xmsaa_scaled_cs.h"
+
 #include "xenia/gpu/shaders/bytecode/metal/resolve_host_depth_32bpp_1xmsaa_cs.h"
 #include "xenia/gpu/shaders/bytecode/metal/resolve_host_depth_32bpp_1xmsaa_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/metal/resolve_host_depth_32bpp_2xmsaa_cs.h"
@@ -115,6 +116,8 @@
 #include "xenia/gpu/metal/metal_command_processor.h"
 #include "xenia/gpu/metal/metal_texture_cache.h"
 #include "xenia/gpu/xenos.h"
+
+DECLARE_bool(metal_encoder_debug_groups);
 
 namespace xe {
 namespace gpu {
@@ -310,7 +313,8 @@ void PushEncoderDebugGroup(MTL::CommandEncoder* encoder,
 }  // namespace
 
 void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
-    bool draw_resolution_scaled) {
+    bool draw_resolution_scaled, bool initialize_exact,
+    bool initialize_full_color) {
   struct DirectHostResolvePipelineConfig {
     const void* metallib_data;
     size_t metallib_size;
@@ -352,29 +356,31 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
 #undef XE_DIRECT_HOST_RESOLVE_MSAA
 #undef XE_DIRECT_HOST_RESOLVE_CONFIG
 
-  for (const DirectHostResolvePipelineConfig& cfg :
-       kDirectHostResolvePipelineConfigs) {
-    if (cfg.scaled && !draw_resolution_scaled) {
-      continue;
+  if (initialize_exact) {
+    for (const DirectHostResolvePipelineConfig& cfg :
+         kDirectHostResolvePipelineConfigs) {
+      if (cfg.scaled && !draw_resolution_scaled) {
+        continue;
+      }
+      MTL::ComputePipelineState* pipeline =
+          CreateComputePipelineFromEmbeddedLibrary(
+              device_, cfg.metallib_data, cfg.metallib_size, cfg.debug_name);
+      if (!pipeline) {
+        XELOGW(
+            "Metal: failed to initialize optional direct host resolve "
+            "pipeline {}",
+            cfg.debug_name);
+        continue;
+      }
+      size_t msaa_index = DirectHostResolveMsaaIndex(cfg.msaa_samples);
+      if (msaa_index >= kDirectHostResolveMsaaCount) {
+        pipeline->release();
+        continue;
+      }
+      direct_host_resolve_pipelines_[DirectHostResolveBppIndex(cfg.is_64bpp)]
+                                    [msaa_index][cfg.scaled ? 1u : 0u]
+                                    [cfg.source_is_uint ? 1u : 0u] = pipeline;
     }
-    MTL::ComputePipelineState* pipeline =
-        CreateComputePipelineFromEmbeddedLibrary(
-            device_, cfg.metallib_data, cfg.metallib_size, cfg.debug_name);
-    if (!pipeline) {
-      XELOGW(
-          "Metal: failed to initialize optional direct host resolve "
-          "pipeline {}",
-          cfg.debug_name);
-      continue;
-    }
-    size_t msaa_index = DirectHostResolveMsaaIndex(cfg.msaa_samples);
-    if (msaa_index >= kDirectHostResolveMsaaCount) {
-      pipeline->release();
-      continue;
-    }
-    direct_host_resolve_pipelines_[DirectHostResolveBppIndex(cfg.is_64bpp)]
-                                  [msaa_index][cfg.scaled ? 1u : 0u]
-                                  [cfg.source_is_uint ? 1u : 0u] = pipeline;
   }
 
   struct DirectHostColorFullResolvePipelineConfig {
@@ -434,31 +440,33 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
 #undef XE_DIRECT_HOST_COLOR_FULL_RESOLVE_MSAA
 #undef XE_DIRECT_HOST_COLOR_FULL_RESOLVE_CONFIG
 
-  for (const DirectHostColorFullResolvePipelineConfig& cfg :
-       kDirectHostColorFullResolvePipelineConfigs) {
-    if (cfg.scaled && !draw_resolution_scaled) {
-      continue;
+  if (initialize_full_color) {
+    for (const DirectHostColorFullResolvePipelineConfig& cfg :
+         kDirectHostColorFullResolvePipelineConfigs) {
+      if (cfg.scaled && !draw_resolution_scaled) {
+        continue;
+      }
+      MTL::ComputePipelineState* pipeline =
+          CreateComputePipelineFromEmbeddedLibrary(
+              device_, cfg.metallib_data, cfg.metallib_size, cfg.debug_name);
+      if (!pipeline) {
+        XELOGW(
+            "Metal: failed to initialize optional direct host full color "
+            "resolve pipeline {}",
+            cfg.debug_name);
+        continue;
+      }
+      size_t msaa_index = DirectHostResolveMsaaIndex(cfg.msaa_samples);
+      size_t dest_index = DirectHostResolveFullDestIndex(cfg.copy_shader);
+      if (msaa_index >= kDirectHostResolveMsaaCount ||
+          dest_index >= kDirectHostResolveFullDestCount) {
+        pipeline->release();
+        continue;
+      }
+      direct_host_color_full_resolve_pipelines_
+          [msaa_index][cfg.scaled ? 1u : 0u][cfg.source_is_uint ? 1u : 0u]
+          [dest_index] = pipeline;
     }
-    MTL::ComputePipelineState* pipeline =
-        CreateComputePipelineFromEmbeddedLibrary(
-            device_, cfg.metallib_data, cfg.metallib_size, cfg.debug_name);
-    if (!pipeline) {
-      XELOGW(
-          "Metal: failed to initialize optional direct host full color "
-          "resolve pipeline {}",
-          cfg.debug_name);
-      continue;
-    }
-    size_t msaa_index = DirectHostResolveMsaaIndex(cfg.msaa_samples);
-    size_t dest_index = DirectHostResolveFullDestIndex(cfg.copy_shader);
-    if (msaa_index >= kDirectHostResolveMsaaCount ||
-        dest_index >= kDirectHostResolveFullDestCount) {
-      pipeline->release();
-      continue;
-    }
-    direct_host_color_full_resolve_pipelines_[msaa_index][cfg.scaled ? 1u : 0u]
-                                             [cfg.source_is_uint ? 1u : 0u]
-                                             [dest_index] = pipeline;
   }
 
   struct DirectHostDepthResolvePipelineConfig {
@@ -487,28 +495,30 @@ void MetalRenderTargetCache::InitializeDirectHostResolvePipelines(
 #undef XE_DIRECT_HOST_DEPTH_RESOLVE_MSAA
 #undef XE_DIRECT_HOST_DEPTH_RESOLVE_CONFIG
 
-  for (const DirectHostDepthResolvePipelineConfig& cfg :
-       kDirectHostDepthResolvePipelineConfigs) {
-    if (cfg.scaled && !draw_resolution_scaled) {
-      continue;
+  if (initialize_exact) {
+    for (const DirectHostDepthResolvePipelineConfig& cfg :
+         kDirectHostDepthResolvePipelineConfigs) {
+      if (cfg.scaled && !draw_resolution_scaled) {
+        continue;
+      }
+      MTL::ComputePipelineState* pipeline =
+          CreateComputePipelineFromEmbeddedLibrary(
+              device_, cfg.metallib_data, cfg.metallib_size, cfg.debug_name);
+      if (!pipeline) {
+        XELOGW(
+            "Metal: failed to initialize optional direct host depth resolve "
+            "pipeline {}",
+            cfg.debug_name);
+        continue;
+      }
+      size_t msaa_index = DirectHostResolveMsaaIndex(cfg.msaa_samples);
+      if (msaa_index >= kDirectHostResolveMsaaCount) {
+        pipeline->release();
+        continue;
+      }
+      direct_host_depth_resolve_pipelines_[msaa_index][cfg.scaled ? 1u : 0u] =
+          pipeline;
     }
-    MTL::ComputePipelineState* pipeline =
-        CreateComputePipelineFromEmbeddedLibrary(
-            device_, cfg.metallib_data, cfg.metallib_size, cfg.debug_name);
-    if (!pipeline) {
-      XELOGW(
-          "Metal: failed to initialize optional direct host depth resolve "
-          "pipeline {}",
-          cfg.debug_name);
-      continue;
-    }
-    size_t msaa_index = DirectHostResolveMsaaIndex(cfg.msaa_samples);
-    if (msaa_index >= kDirectHostResolveMsaaCount) {
-      pipeline->release();
-      continue;
-    }
-    direct_host_depth_resolve_pipelines_[msaa_index][cfg.scaled ? 1u : 0u] =
-        pipeline;
   }
 }
 
@@ -619,8 +629,8 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
     const draw_util::ResolveCopyShaderConstants& copy_constants,
     draw_util::ResolveCopyShaderIndex copy_shader, uint32_t dump_base,
     uint32_t dump_row_length_used, uint32_t dump_rows, uint32_t dump_pitch,
-    MTL::CommandBuffer* command_buffer, uint32_t& written_address,
-    uint32_t& written_length) {
+    bool allow_full_color, MTL::CommandBuffer* command_buffer,
+    uint32_t& written_address, uint32_t& written_length) {
   TelemetryStats::ResolveDirectHostTelemetry& direct_telemetry =
       telemetry_.resolve_direct_host;
   ++direct_telemetry.direct_host_attempt;
@@ -655,6 +665,9 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
       IsResolveDirectHostRTFastCandidate(copy_shader);
   const bool copy_shader_is_full_color =
       !resolve_is_depth && IsResolveDirectHostRTFullColorCandidate(copy_shader);
+  if (copy_shader_is_full_color && !allow_full_color) {
+    return reject();
+  }
 
   xenos::ColorRenderTargetFormat resolve_color_format =
       xenos::ColorRenderTargetFormat::k_8_8_8_8;
@@ -905,11 +918,15 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
   }
 
   SetEncoderLabel(encoder, kDirectHostResolveEncoderLabel);
-  PushEncoderDebugGroup(
-      encoder,
-      fmt::format(
-          "{} rects={} dest={}", kDirectHostResolveEncoderLabel, sources.size(),
-          draw_resolution_scaled ? "scaled_resolve_memory" : "shared_memory"));
+  const bool debug_group_pushed = cvars::metal_encoder_debug_groups;
+  if (debug_group_pushed) {
+    PushEncoderDebugGroup(
+        encoder,
+        fmt::format("{} rects={} dest={}", kDirectHostResolveEncoderLabel,
+                    sources.size(),
+                    draw_resolution_scaled ? "scaled_resolve_memory"
+                                           : "shared_memory"));
+  }
 
   // Hazard model consumer edge: when the shared-memory buffer is untracked,
   // this dispatch must order after prior shared-memory writers (it both
@@ -997,7 +1014,9 @@ bool MetalRenderTargetCache::TryDirectHostResolveCopy(
     }
   }
 
-  encoder->popDebugGroup();
+  if (debug_group_pushed) {
+    encoder->popDebugGroup();
+  }
   // Hazard model producer edge: the resolve wrote the (untracked)
   // shared-memory buffer; signal the ordering fence for later readers
   // (D3D12 UNORDERED_ACCESS producer -> Dispatch stage).

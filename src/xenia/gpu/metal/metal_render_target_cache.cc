@@ -68,8 +68,32 @@ DEFINE_bool(
     "comparison, to verify the resolve transform end to end. Implies "
     "CPU-visible EDRAM (like --edram_float10_stats).",
     "Metal");
+DEFINE_bool(
+    metal_encoder_debug_groups, false,
+    "Emit detailed per-operation Metal encoder debug groups. Enable only for "
+    "Xcode GPU captures; formatting labels and pushing/popping groups is "
+    "intentionally disabled on the performance path.",
+    "Metal");
 DEFINE_bool(metal_transfer_fast_divmod, true,
             "Use fast exact div/mod in Metal transfer shaders", "Metal");
+DEFINE_bool(
+    metal_edram_dump_unscaled_group_addressing, false,
+    "For native-resolution Metal EDRAM dumps, derive tile and in-tile sample "
+    "coordinates directly from threadgroup and local thread positions instead "
+    "of dividing global coordinates. Experimental and disabled by default.",
+    "Metal");
+DEFINE_bool(
+    metal_edram_dump_float10_specialization, false,
+    "Use format-specialized Metal EDRAM dump pipelines for 2_10_10_10_FLOAT "
+    "render targets, allowing the compiler to remove the runtime pack-format "
+    "switch. Experimental and disabled by default.",
+    "Metal");
+DEFINE_bool(
+    metal_edram_dump_float10_two_samples_per_thread, false,
+    "For native-resolution specialized 2_10_10_10_FLOAT EDRAM dumps, process "
+    "both 40-sample tile halves in one threadgroup to halve invocation and "
+    "addressing overhead. Experimental and disabled by default.",
+    "Metal");
 DEFINE_bool(metal_transfer_native_stencil_output, true,
             "Use Metal fragment stencil output for transfer stencil writes",
             "Metal");
@@ -81,11 +105,17 @@ DEFINE_bool(metal_transfer_in_draw_pass, true,
             "Encode eligible color ownership transfers in the guest draw pass",
             "Metal");
 DEFINE_bool(metal_direct_host_resolve, false,
-            "Resolve eligible fast color/depth copies directly from Metal host "
-            "render targets to shared/scaled resolve memory. Disabled by "
-            "default while direct resolves produce overexposed EDRAM content "
-            "in games such as Forza Horizon.",
+            "Enable the experimental direct host resolve path, including full "
+            "format conversions. Disabled by default because full conversions "
+            "can produce overexposed EDRAM content in games such as Forza "
+            "Horizon.",
             "Metal");
+DEFINE_bool(
+    metal_direct_host_resolve_exact, false,
+    "Resolve only exact-format, single-sample, zero-exponent-bias color copies "
+    "and exact depth copies directly from Metal host render targets. This "
+    "safe subset avoids the experimental full format-conversion path.",
+    "Metal");
 DEFINE_bool(metal_resolve_clear_via_load_action, false,
             "Perform resolve clears that cover the entire destination render "
             "target with render pass clear load actions instead of clear "
@@ -751,16 +781,25 @@ bool MetalRenderTargetCache::Initialize() {
     return false;
   }
   XELOGI(
-      "MetalRenderTargetCache: runtime paths direct_host_resolve={} "
-      "(requested={}) "
-      "transfer_in_draw_pass={} fast_divmod={} native_stencil={} "
-      "msaa_sample_id={}",
+      "MetalRenderTargetCache: runtime paths direct_host_resolve_exact={} "
+      "direct_host_resolve_full={} (requested={}) "
+      "transfer_in_draw_pass={} fast_divmod={} "
+      "edram_dump_group_addressing={} edram_dump_float10={} native_stencil={} "
+      "edram_dump_float10_two_samples={} msaa_sample_id={}",
+      ::cvars::metal_direct_host_resolve_exact,
       !cvars::metal_disable_broken_optimizations &&
           ::cvars::metal_direct_host_resolve,
       ::cvars::metal_direct_host_resolve,
       ::cvars::metal_transfer_in_draw_pass,
       ::cvars::metal_transfer_fast_divmod,
+      ::cvars::metal_edram_dump_unscaled_group_addressing &&
+          !IsDrawResolutionScaled(),
+      ::cvars::metal_edram_dump_float10_specialization,
       ::cvars::metal_transfer_native_stencil_output,
+      ::cvars::metal_edram_dump_float10_two_samples_per_thread &&
+          ::cvars::metal_edram_dump_float10_specialization &&
+          ::cvars::metal_edram_dump_unscaled_group_addressing &&
+          !IsDrawResolutionScaled(),
       ::cvars::metal_transfer_msaa_sample_id);
 
   // 2x msaa and unorm16 support virtually guarunteed as minimum OS target /
@@ -985,6 +1024,9 @@ bool MetalRenderTargetCache::InitializeEdramComputeShaders() {
   for (auto*& pipeline : edram_dump_depth_pipelines_) {
     pipeline = nullptr;
   }
+  for (auto*& pipeline : edram_dump_float10_pipelines_) {
+    pipeline = nullptr;
+  }
   for (auto& by_scaled : resolve_full_pipelines_) {
     for (auto*& pipeline : by_scaled) {
       pipeline = nullptr;
@@ -1090,7 +1132,14 @@ bool MetalRenderTargetCache::InitializeEdramComputeShaders() {
     }
   }
 
-  InitializeDirectHostResolvePipelines(draw_resolution_scaled);
+  const bool direct_host_resolve_full_enabled =
+      !cvars::metal_disable_broken_optimizations &&
+      ::cvars::metal_direct_host_resolve;
+  InitializeDirectHostResolvePipelines(
+      draw_resolution_scaled,
+      ::cvars::metal_direct_host_resolve_exact ||
+          direct_host_resolve_full_enabled,
+      direct_host_resolve_full_enabled);
 
   host_depth_store_pipelines_[size_t(xenos::MsaaSamples::k1X)] =
       CreateComputePipelineFromEmbeddedLibrary(
@@ -1229,7 +1278,19 @@ uint XeUnclampedFloat32To7e3(float value) {
   return XePreClampedFloat32To7e3(clamped);
 }
 
+uint XePackColorRGB10A2Float(float4 color) {
+  uint r = XeUnclampedFloat32To7e3(color.r);
+  uint g = XeUnclampedFloat32To7e3(color.g);
+  uint b = XeUnclampedFloat32To7e3(color.b);
+  uint a = XePackUnorm(color.a, 3.0f);
+  return (r & 0x3FFu) | ((g & 0x3FFu) << 10u) |
+         ((b & 0x3FFu) << 20u) | ((a & 0x3u) << 30u);
+}
+
 uint XePackColor32bpp(uint format, float4 color) {
+#if DUMP_SPECIALIZED_FORMAT == 2
+  return XePackColorRGB10A2Float(color);
+#else
   switch (format) {
     case kDumpFormatColorRGBA8: {
       uint r = XePackUnorm(color.r, 255.0f);
@@ -1246,12 +1307,7 @@ uint XePackColor32bpp(uint format, float4 color) {
       return r | (g << 10u) | (b << 20u) | (a << 30u);
     }
     case kDumpFormatColorRGB10A2Float: {
-      uint r = XeUnclampedFloat32To7e3(color.r);
-      uint g = XeUnclampedFloat32To7e3(color.g);
-      uint b = XeUnclampedFloat32To7e3(color.b);
-      uint a = XePackUnorm(color.a, 3.0f);
-      return (r & 0x3FFu) | ((g & 0x3FFu) << 10u) |
-             ((b & 0x3FFu) << 20u) | ((a & 0x3u) << 30u);
+      return XePackColorRGB10A2Float(color);
     }
     case kDumpFormatColorRG16Snorm: {
       uint r = XePackSnorm16(color.r);
@@ -1270,6 +1326,7 @@ uint XePackColor32bpp(uint format, float4 color) {
       return r | (g << 8u) | (b << 16u) | (a << 24u);
     }
   }
+#endif
 }
 
 uint XePackColor32bppUint(uint format, uint4 color) {
@@ -1419,11 +1476,35 @@ kernel void DUMP_KERNEL_NAME(
   #endif
 #endif
     constant EdramDumpConstants& constants [[buffer(1)]],
-    uint3 tid [[thread_position_in_grid]]) {
+    uint3 tid [[thread_position_in_grid]],
+    uint3 threadgroup_position [[threadgroup_position_in_grid]],
+    uint3 thread_position [[thread_position_in_threadgroup]]) {
   const uint kEdramTileCount = 2048u;
 
   uint2 tile_size = uint2(constants.tile_size_x, constants.tile_size_y);
 
+#if DUMP_UNSCALED_GROUP_ADDRESSING == 1
+  // DumpRenderTargets dispatches 40x16 threads. At native resolution a 32bpp
+  // EDRAM tile is exactly two adjacent threadgroups (80x16 samples), while a
+  // 64bpp tile is one (40x16). The group and local positions therefore are
+  // the exact quotient and remainder that the generic scaled path derives
+  // from thread_position_in_grid.
+  #if DUMP_BPP == 32
+    #if DUMP_SAMPLES_PER_THREAD_X == 2
+  uint2 tile_coord = threadgroup_position.xy;
+  uint2 sample_in_tile_base = thread_position.xy;
+    #else
+  uint2 tile_coord =
+      uint2(threadgroup_position.x >> 1u, threadgroup_position.y);
+  uint2 sample_in_tile_base =
+      uint2(thread_position.x + (threadgroup_position.x & 1u) * 40u,
+            thread_position.y);
+    #endif
+  #else
+  uint2 tile_coord = threadgroup_position.xy;
+  uint2 sample_in_tile_base = thread_position.xy;
+  #endif
+#else
   uint tile_coord_x = 0u;
   uint tile_coord_y = 0u;
   uint sample_in_tile_x = 0u;
@@ -1433,7 +1514,17 @@ kernel void DUMP_KERNEL_NAME(
   XeFastDivMod(tid.y, tile_size.y, constants.tile_size_inv_y, tile_coord_y,
                sample_in_tile_y);
   uint2 tile_coord = uint2(tile_coord_x, tile_coord_y);
-  uint2 sample_in_tile = uint2(sample_in_tile_x, sample_in_tile_y);
+  uint2 sample_in_tile_base = uint2(sample_in_tile_x, sample_in_tile_y);
+#endif
+
+#if DUMP_SAMPLES_PER_THREAD_X == 2
+  #pragma unroll
+  for (uint sample_part_x = 0u; sample_part_x < 2u; ++sample_part_x) {
+    uint2 sample_in_tile =
+        sample_in_tile_base + uint2(sample_part_x * 40u, 0u);
+#else
+  uint2 sample_in_tile = sample_in_tile_base;
+#endif
 
 #if DUMP_IS_DEPTH == 1
   // Depth tiles use a half-width swizzle for EDRAM sample indexing.
@@ -1554,6 +1645,10 @@ kernel void DUMP_KERNEL_NAME(
     edram[edram_index] = XePackColor64bpp(constants.format, color);
   #endif
 #endif
+
+#if DUMP_SAMPLES_PER_THREAD_X == 2
+  }
+#endif
 }
 )METAL";
 
@@ -1564,38 +1659,48 @@ kernel void DUMP_KERNEL_NAME(
     uint32_t bpp;
     uint32_t is_depth;
     uint32_t source_is_uint;
+    uint32_t specialized_format;
     MTL::ComputePipelineState** pipeline;
   };
   const EdramDumpConfig kEdramDumpConfigs[] = {
-      {"edram_dump_color_32bpp_1xmsaa", 1, 32, 0, 0,
+      {"edram_dump_color_32bpp_1xmsaa", 1, 32, 0, 0, UINT32_MAX,
        &edram_dump_color_pipelines_[0][0][0]},
-      {"edram_dump_color_32bpp_2xmsaa", 2, 32, 0, 0,
+      {"edram_dump_color_32bpp_2xmsaa", 2, 32, 0, 0, UINT32_MAX,
        &edram_dump_color_pipelines_[0][0][1]},
-      {"edram_dump_color_32bpp_4xmsaa", 4, 32, 0, 0,
+      {"edram_dump_color_32bpp_4xmsaa", 4, 32, 0, 0, UINT32_MAX,
        &edram_dump_color_pipelines_[0][0][2]},
-      {"edram_dump_color_uint_32bpp_1xmsaa", 1, 32, 0, 1,
+      {"edram_dump_color_float10_32bpp_1xmsaa", 1, 32, 0, 0,
+       uint32_t(MetalEdramDumpFormat::kColorRGB10A2Float),
+       &edram_dump_float10_pipelines_[0]},
+      {"edram_dump_color_float10_32bpp_2xmsaa", 2, 32, 0, 0,
+       uint32_t(MetalEdramDumpFormat::kColorRGB10A2Float),
+       &edram_dump_float10_pipelines_[1]},
+      {"edram_dump_color_float10_32bpp_4xmsaa", 4, 32, 0, 0,
+       uint32_t(MetalEdramDumpFormat::kColorRGB10A2Float),
+       &edram_dump_float10_pipelines_[2]},
+      {"edram_dump_color_uint_32bpp_1xmsaa", 1, 32, 0, 1, UINT32_MAX,
        &edram_dump_color_pipelines_[0][1][0]},
-      {"edram_dump_color_uint_32bpp_2xmsaa", 2, 32, 0, 1,
+      {"edram_dump_color_uint_32bpp_2xmsaa", 2, 32, 0, 1, UINT32_MAX,
        &edram_dump_color_pipelines_[0][1][1]},
-      {"edram_dump_color_uint_32bpp_4xmsaa", 4, 32, 0, 1,
+      {"edram_dump_color_uint_32bpp_4xmsaa", 4, 32, 0, 1, UINT32_MAX,
        &edram_dump_color_pipelines_[0][1][2]},
-      {"edram_dump_depth_32bpp_1xmsaa", 1, 32, 1, 0,
+      {"edram_dump_depth_32bpp_1xmsaa", 1, 32, 1, 0, UINT32_MAX,
        &edram_dump_depth_pipelines_[0]},
-      {"edram_dump_depth_32bpp_2xmsaa", 2, 32, 1, 0,
+      {"edram_dump_depth_32bpp_2xmsaa", 2, 32, 1, 0, UINT32_MAX,
        &edram_dump_depth_pipelines_[1]},
-      {"edram_dump_depth_32bpp_4xmsaa", 4, 32, 1, 0,
+      {"edram_dump_depth_32bpp_4xmsaa", 4, 32, 1, 0, UINT32_MAX,
        &edram_dump_depth_pipelines_[2]},
-      {"edram_dump_color_64bpp_1xmsaa", 1, 64, 0, 0,
+      {"edram_dump_color_64bpp_1xmsaa", 1, 64, 0, 0, UINT32_MAX,
        &edram_dump_color_pipelines_[1][0][0]},
-      {"edram_dump_color_64bpp_2xmsaa", 2, 64, 0, 0,
+      {"edram_dump_color_64bpp_2xmsaa", 2, 64, 0, 0, UINT32_MAX,
        &edram_dump_color_pipelines_[1][0][1]},
-      {"edram_dump_color_64bpp_4xmsaa", 4, 64, 0, 0,
+      {"edram_dump_color_64bpp_4xmsaa", 4, 64, 0, 0, UINT32_MAX,
        &edram_dump_color_pipelines_[1][0][2]},
-      {"edram_dump_color_uint_64bpp_1xmsaa", 1, 64, 0, 1,
+      {"edram_dump_color_uint_64bpp_1xmsaa", 1, 64, 0, 1, UINT32_MAX,
        &edram_dump_color_pipelines_[1][1][0]},
-      {"edram_dump_color_uint_64bpp_2xmsaa", 2, 64, 0, 1,
+      {"edram_dump_color_uint_64bpp_2xmsaa", 2, 64, 0, 1, UINT32_MAX,
        &edram_dump_color_pipelines_[1][1][1]},
-      {"edram_dump_color_uint_64bpp_4xmsaa", 4, 64, 0, 1,
+      {"edram_dump_color_uint_64bpp_4xmsaa", 4, 64, 0, 1, UINT32_MAX,
        &edram_dump_color_pipelines_[1][1][2]},
   };
 
@@ -1617,6 +1722,10 @@ kernel void DUMP_KERNEL_NAME(
   };
 
   for (const auto& cfg : kEdramDumpConfigs) {
+    if (cfg.specialized_format != UINT32_MAX &&
+        !::cvars::metal_edram_dump_float10_specialization) {
+      continue;
+    }
     std::string dump_source;
     dump_source.reserve(8192);
 
@@ -1625,6 +1734,23 @@ kernel void DUMP_KERNEL_NAME(
     append_dump_define(dump_source, "DUMP_BPP", cfg.bpp);
     append_dump_define(dump_source, "DUMP_IS_DEPTH", cfg.is_depth);
     append_dump_define(dump_source, "DUMP_SOURCE_IS_UINT", cfg.source_is_uint);
+    append_dump_define(dump_source, "DUMP_SPECIALIZED_FORMAT",
+                       cfg.specialized_format);
+    append_dump_define(
+        dump_source, "DUMP_SAMPLES_PER_THREAD_X",
+        cfg.specialized_format ==
+                    uint32_t(MetalEdramDumpFormat::kColorRGB10A2Float) &&
+                ::cvars::metal_edram_dump_float10_two_samples_per_thread &&
+                ::cvars::metal_edram_dump_unscaled_group_addressing &&
+                !draw_resolution_scaled
+            ? 2u
+            : 1u);
+    append_dump_define(
+        dump_source, "DUMP_UNSCALED_GROUP_ADDRESSING",
+        ::cvars::metal_edram_dump_unscaled_group_addressing &&
+                !draw_resolution_scaled
+            ? 1u
+            : 0u);
     append_dump_define_str(dump_source, "DUMP_KERNEL_NAME", cfg.kernel_name);
     if (cfg.msaa_samples == 2) {
       // 2x MSAA sample remapping: guest sample 0/1 -> host sample indices.
@@ -1679,6 +1805,12 @@ void MetalRenderTargetCache::ShutdownEdramComputeShaders() {
     }
   }
   for (auto*& pipeline : edram_dump_depth_pipelines_) {
+    if (pipeline) {
+      pipeline->release();
+      pipeline = nullptr;
+    }
+  }
+  for (auto*& pipeline : edram_dump_float10_pipelines_) {
     if (pipeline) {
       pipeline->release();
       pipeline = nullptr;
@@ -3536,11 +3668,14 @@ void MetalRenderTargetCache::DumpRenderTargets(
   }
   assert_not_null(encoder);
 
-  PushEncoderDebugGroup(
-      encoder,
-      fmt::format("{} base={} rows={} pitch={}",
-                  encoder_label ? encoder_label : "XeniaEDRAMDumpEncoder",
-                  dump_base, dump_rows, dump_pitch));
+  const bool debug_group_pushed = cvars::metal_encoder_debug_groups;
+  if (debug_group_pushed) {
+    PushEncoderDebugGroup(
+        encoder,
+        fmt::format("{} base={} rows={} pitch={}",
+                    encoder_label ? encoder_label : "XeniaEDRAMDumpEncoder",
+                    dump_base, dump_rows, dump_pitch));
+  }
 
   encoder->setBuffer(edram_buffer_, 0, 0);
   encoder->useResource(edram_buffer_, MTL::ResourceUsageWrite);
@@ -3629,10 +3764,17 @@ void MetalRenderTargetCache::DumpRenderTargets(
     size_t msaa_index = MsaaSamplesToIndex(key.msaa_samples);
     if (msaa_index != SIZE_MAX) {
       if (!key.is_depth) {
-        dump_pipeline =
-            edram_dump_color_pipelines_[is_64bpp ? 1u : 0u]
-                                       [dump_source_is_uint ? 1u : 0u]
-                                       [msaa_index];
+        if (::cvars::metal_edram_dump_float10_specialization &&
+            !dump_source_is_uint && !is_64bpp &&
+            dump_format == uint32_t(
+                               MetalEdramDumpFormat::kColorRGB10A2Float)) {
+          dump_pipeline = edram_dump_float10_pipelines_[msaa_index];
+        } else {
+          dump_pipeline =
+              edram_dump_color_pipelines_[is_64bpp ? 1u : 0u]
+                                         [dump_source_is_uint ? 1u : 0u]
+                                         [msaa_index];
+        }
       } else {
         dump_pipeline = edram_dump_depth_pipelines_[msaa_index];
       }
@@ -3703,9 +3845,16 @@ void MetalRenderTargetCache::DumpRenderTargets(
       // Thread group dispatch:
       // - 40x16 threads per group (same as D3D12/Vulkan)
       // - For 32bpp: two groups per tile along X (80 samples / 40 threads)
+      // - For specialized FLOAT10 two-sample mode: one group per 32bpp tile,
+      //   with every thread handling the corresponding sample in both halves
       // - For 64bpp: one group per tile along X (40 samples / 40 threads)
       uint32_t groups_x = dispatch.width_tiles * scale_x;
-      if (!is_64bpp) {
+      bool float10_two_samples =
+          dump_pipeline == edram_dump_float10_pipelines_[msaa_index] &&
+          ::cvars::metal_edram_dump_float10_two_samples_per_thread &&
+          ::cvars::metal_edram_dump_unscaled_group_addressing && scale_x == 1 &&
+          scale_y == 1;
+      if (!is_64bpp && !float10_two_samples) {
         groups_x <<= 1;  // Double for 32bpp
       }
       uint32_t groups_y = dispatch.height_tiles * scale_y;
@@ -3716,7 +3865,9 @@ void MetalRenderTargetCache::DumpRenderTargets(
     }
   }
 
-  encoder->popDebugGroup();
+  if (debug_group_pushed) {
+    encoder->popDebugGroup();
+  }
   if (!owns_encoder) {
     // Caller owns the encoder (dump+copy reuse within Resolve).
     return;
@@ -4230,15 +4381,20 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
         biased = std::max(-32, std::min(31, biased));
         copy_constants.dest_relative.dest_info.copy_dest_exp_bias = biased;
       }
-      // Keep the compatibility override authoritative even if an older config
-      // file persisted metal_direct_host_resolve=true from before the unsafe
-      // optimization was disabled by default.
-      bool direct_host_resolve_enabled =
+      // Exact-format copies don't run the full format conversion and exponent
+      // bias path that can overexpose Forza Horizon. Keep that safe subset
+      // independently opt-in while the full path remains behind the global
+      // broken-optimization guard.
+      bool direct_host_resolve_exact_enabled =
+          ::cvars::metal_direct_host_resolve_exact;
+      bool direct_host_resolve_full_enabled =
           !cvars::metal_disable_broken_optimizations &&
           ::cvars::metal_direct_host_resolve;
       bool direct_host_rt_candidate =
-          direct_host_resolve_enabled &&
-          IsResolveDirectHostRTCandidate(copy_shader);
+          (direct_host_resolve_exact_enabled &&
+           IsResolveDirectHostRTFastCandidate(copy_shader)) ||
+          (direct_host_resolve_full_enabled &&
+           IsResolveDirectHostRTCandidate(copy_shader));
       const draw_util::ResolveCopyShaderInfo& copy_shader_info =
           draw_util::resolve_copy_shader_info[size_t(copy_shader)];
 
@@ -4248,10 +4404,12 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
       uint32_t dump_base, dump_row_length_used, dump_rows, dump_pitch;
       resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used,
                                         dump_rows, dump_pitch);
-      if (direct_host_resolve_enabled &&
+      if (direct_host_rt_candidate &&
           TryDirectHostResolveCopy(resolve_info, copy_constants, copy_shader,
                                    dump_base, dump_row_length_used, dump_rows,
-                                   dump_pitch, command_buffer, written_address,
+                                   dump_pitch,
+                                   direct_host_resolve_full_enabled,
+                                   command_buffer, written_address,
                                    written_length)) {
         copy_succeeded = true;
       } else {
@@ -4358,16 +4516,20 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
                               ResolveDumpEncoderLabel(direct_host_rt_candidate),
                               encoder);
 
-            PushEncoderDebugGroup(
-                encoder,
-                fmt::format(
-                    "{} shader=\"{}\" direct_host_rt_candidate={} "
-                    "source=edram_buffer dest={}",
-                    ResolveCopyEncoderLabel(direct_host_rt_candidate),
-                    copy_shader_info.debug_name,
-                    direct_host_rt_candidate ? 1 : 0,
-                    draw_resolution_scaled ? "scaled_resolve_memory"
-                                           : "shared_memory"));
+            const bool debug_group_pushed =
+                cvars::metal_encoder_debug_groups;
+            if (debug_group_pushed) {
+              PushEncoderDebugGroup(
+                  encoder,
+                  fmt::format(
+                      "{} shader=\"{}\" direct_host_rt_candidate={} "
+                      "source=edram_buffer dest={}",
+                      ResolveCopyEncoderLabel(direct_host_rt_candidate),
+                      copy_shader_info.debug_name,
+                      direct_host_rt_candidate ? 1 : 0,
+                      draw_resolution_scaled ? "scaled_resolve_memory"
+                                             : "shared_memory"));
+            }
             encoder->setComputePipelineState(pipeline);
 
             // Buffer 0: push constants
@@ -4402,7 +4564,9 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
               }
             }
 
-            encoder->popDebugGroup();
+            if (debug_group_pushed) {
+              encoder->popDebugGroup();
+            }
             encoder->endEncoding();
 
             if (cvars::metal_resolve_pair_stats && !draw_resolution_scaled &&

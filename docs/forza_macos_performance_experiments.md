@@ -6321,3 +6321,659 @@ reflections on Metal; the DXIL/MSC path only serves geometry/tessellation
 helpers and translation fallbacks. The suspected MSC miscompilation of
 CTX1/env-cubemap sampling in the full live shader set remains unroot-caused
 but is no longer on the rendering path.
+
+## 2026-07-29: exact-only direct host resolve experiment
+
+Checkpoint `af82dfa07` (`Optimize native Metal rendering and shader caching`)
+preserves the last validated configuration before this experiment.
+
+The existing `--metal_direct_host_resolve` path combines exact copies with
+full format-converting resolves. Full conversion previously produced
+overexposed gameplay, so it remains disabled behind
+`--metal_disable_broken_optimizations=true`. A new independent,
+default-off `--metal_direct_host_resolve_exact` mode was added for only:
+
+- bitwise-equivalent color source/destination formats;
+- a single selected source sample;
+- zero destination exponent bias; and
+- exact depth copies supported by the fast resolve shaders.
+
+It also avoids creating the optional direct-resolve pipeline states unless
+one of the direct modes is enabled. Full format conversion is still rejected
+defensively inside `TryDirectHostResolveCopy` when exact-only mode is used.
+
+### Live correctness result
+
+User observation with `--metal_direct_host_resolve_exact=true`:
+
+- in-game color and brightness are correct;
+- the intro video and main menu are broken.
+
+Important chronology: the intro/menu failure was first observed a few
+experiments earlier in this session and predates the exact-only flag. This
+run confirms that it is still present, but does **not** prove that exact-only
+direct resolve caused it. Keep the flag experimental and default-off until
+the intro/menu regression is isolated with a direct A/B from the same build.
+
+### Metal HUD result
+
+Compared captures:
+
+- baseline:
+  `libMTLHud_xenia_canary_2026_07_29_20_58_15_5s.html`
+- exact-only direct resolve:
+  `libMTLHud_xenia_canary_2026_07_29_21_10_55_5s.html`
+
+The exact path was exercised: `XeniaDirectHostResolveEncoder` occurred 3,860
+times over 181 frames, or 21.3 times/frame. Together with 20,095 fallback
+copies, direct resolve handled about 16% of the labeled resolve-copy
+dispatches. Command-buffer GPU time decreased from 23.29 to 22.44 ms, but
+compute GPU time stayed at 5.16 ms. The run also contained large CPU-side
+outliers (201.06 ms maximum frame interval and 193.66 ms maximum
+command-buffer CPU time) despite zero Metal HUD shader compilations.
+
+Steady frames below 40 ms averaged 24.14 ms versus 23.89 ms in the baseline,
+so this is not a demonstrated frame-time improvement. Scene mix differed,
+and the direct encoder replaced only a minority of fallbacks. Treat the
+approximately 0.85 ms command-buffer GPU reduction as suggestive rather than
+conclusive; a same-route A/B is required.
+
+### Same-build direct-resolve-off control
+
+Control capture:
+`libMTLHud_xenia_canary_2026_07_29_21_16_03_5s.html`, explicitly launched
+with both `--metal_direct_host_resolve=false` and
+`--metal_direct_host_resolve_exact=false`. The runtime log confirmed
+`direct_host_resolve_exact=false direct_host_resolve_full=false`; the saved
+TOML dump still printed its older `metal_direct_host_resolve=true` value, but
+the command-line override was effective.
+
+The control reproduced the severe CPU-side stalls:
+
+- maximum frame interval: 199.03 ms (exact-only run: 201.06 ms);
+- maximum command-buffer CPU: 222.42 ms (exact-only: 193.66 ms);
+- average render-encoder CPU: 18.61 ms (exact-only: 20.35 ms).
+
+Therefore exact direct resolve did **not** cause this run's stuttering. No
+Metal HUD shader compilations occurred in either capture.
+
+The exact-only run did show lower steady GPU work than this control:
+
+- command-buffer GPU: 22.44 vs. 24.04 ms;
+- encoder GPU: 14.28 vs. 15.17 ms;
+- compute GPU: 5.16 vs. 5.58 ms;
+- sub-40-ms frame average: 24.14 vs. 25.06 ms;
+- median frame interval: 23.73 vs. 24.87 ms.
+
+This suggests about a 1 ms steady-frame benefit, but the render/resolve counts
+and scene mix were not identical. Keep exact-only resolve default-off pending
+an intro/menu correctness A/B and a more tightly matched driving capture.
+
+The user subsequently confirmed that the intro video remained broken in this
+direct-resolve-off control. The intro/menu regression therefore predates and
+is independent of `metal_direct_host_resolve_exact`; exact-only resolve is
+exonerated for that symptom. Gameplay colors remained correct with exact-only
+resolve enabled.
+
+### Saved-frame resolve validation and narrow FLOAT10 experiment
+
+The trace dump tool replayed `scratch/gpu/4D5309C9_12072.xtr` four ways and
+dumped 4 MiB of guest resolve memory starting at `0x1BDB1000`:
+
+- fallback direct resolve disabled;
+- exact-only direct resolve;
+- the legacy full direct-resolve path; and
+- a new narrow FLOAT10-to-UNORM10 direct-resolve path.
+
+All four dumps had the same SHA-256:
+
+`768d1be90d07beac5312d7f033a0af0300955876f9fc56853eec856bdf958048`
+
+The trace replay has known `ExecutePacketType3 overflow` warnings, so it is
+not a general rendering-correctness test. However, those warnings are
+identical across the A/B runs, and the byte-for-byte guest-memory comparison
+directly validates the resolve output for the replayed frame.
+
+The legacy full path now matching fallback suggests that the earlier
+overexposure was likely fixed by the July 28 correction to the MSL 7e3
+denormal decode (`first_one_bit_high_xe`). It is still too broad to re-enable
+without live validation.
+
+A temporary default-off `--metal_direct_host_resolve_float10` mode was
+implemented for only the dominant Forza conversion class:
+
+- 1xMSAA `k_2_10_10_10_FLOAT` render target;
+- one selected source sample;
+- `k_2_10_10_10` resolve destination;
+- destination exponent bias -4 or -2; and
+- native 1x draw resolution.
+
+This mode creates only the single unscaled, floating-source, 1xMSAA,
+full-32bpp Metal pipeline it needs. All other format conversions continue
+through the fallback path. With telemetry enabled for the saved trace, it
+attempted 65 direct resolves and completed 64; the resulting guest-memory
+dump remained byte-identical to fallback.
+
+With exact-only and FLOAT10 modes enabled together, the trace attempted 83
+direct resolves and completed 81 (one format rejection); its dump was also
+byte-identical to fallback.
+
+### Live rejection of the FLOAT10 experiment
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_29_22_35_22_5s.html`.
+
+The user observed slight background flickering that was not present in the
+earlier exact-only test. The path was heavily exercised:
+
+- `XeniaDirectHostResolveEncoder`: 25,252 occurrences over 196 frames
+  (128.8/frame), 23.21 us average GPU;
+- `XeniaResolveCopyFallback`: 3,128 occurrences (16.0/frame), 108.14 us
+  average GPU; and
+- approximately 89% of labeled resolve copies were routed directly.
+
+Despite the much higher direct coverage, performance did not improve:
+
+- median frame interval: 27.21 ms (exact-only: 23.73 ms);
+- average frame interval: 25.48 ms;
+- command-buffer GPU: 24.91 ms (exact-only: 22.44 ms, direct-off baseline:
+  23.29 ms);
+- compute GPU: 5.63 ms (exact-only and baseline: 5.16 ms); and
+- summed labeled direct plus fallback resolve GPU time was approximately
+  4.72 ms/frame, effectively equal to the 4.78 ms/frame direct-off baseline.
+
+This demonstrates why the saved single-frame byte comparison was necessary
+but insufficient: it did not cover the live temporal behavior. The FLOAT10
+mode was removed from the active source after this result. Exact-only direct
+resolve remains available. Earlier Vulkan measurements found only three
+consecutive resolves per frame, so cross-resolve batching is not assumed to
+be useful; the next performance work should reduce work inside the fallback
+without bypassing its conversion semantics.
+
+### Same-route exact-only control and requirements for a future fused path
+
+Control capture:
+`libMTLHud_xenia_canary_2026_07_29_22_44_26_5s.html`.
+
+The same route was repeated after removing FLOAT10 direct conversion while
+keeping exact-only direct resolve. The background flicker disappeared. This
+isolates the visual regression to the FLOAT10 conversion experiment rather
+than exact direct copies, shader compilation (both captures compiled zero
+shaders), or a pre-existing scene effect.
+
+The two same-route captures were close in overall workload:
+
+| Metric | FLOAT10 + exact | Exact only |
+| --- | ---: | ---: |
+| Average frame interval | 25.48 ms | 25.48 ms |
+| Median frame interval | 27.21 ms | 26.82 ms |
+| Command-buffer GPU | 24.91 ms | 24.56 ms |
+| Compute GPU | 5.63 ms | 5.76 ms |
+| Direct resolves/frame | 128.8 | 26.0 |
+| Fallback resolves/frame | 16.0 | 117.3 |
+| Approx. labeled resolve GPU/frame | 4.72 ms | 4.84 ms |
+
+Routing roughly five times as many resolves directly therefore saved only
+about 0.12 ms in the summed labeled resolve work and did not produce a
+meaningful frame-time improvement. Any future work on this conversion must
+solve correctness without assuming that the old direct structure has enough
+performance upside by itself.
+
+#### Why a one-frame match could still flicker live
+
+The fallback is a two-stage semantic operation:
+
+1. the host RGBA16Float render target is quantized and packed into exact Xbox
+   7e3 RGB plus 2-bit alpha in `edram_buffer_`; then
+2. the normal resolve shader reads those packed EDRAM bits, decodes them,
+   applies sample selection/averaging, exponent bias, swap and endian rules,
+   and writes guest memory.
+
+The rejected direct shader fused the numeric pack/decode/convert expression
+for the final guest-memory write, but skipped materializing the packed value
+in `edram_buffer_`. Matching one captured destination window proves that the
+arithmetic can agree for that frame; it does not prove that later EDRAM
+aliases, partial ownership ranges, resolve clears, or subsequent transfers
+observe the same state. A second possible source is values crossing a 7e3 or
+UNORM10 rounding boundary on successive frames: a direct expression must use
+the exact packed integer as the intermediate, with identical NaN, clamp,
+round-to-nearest-even and denormal behavior, rather than relying on an
+algebraically equivalent floating-point expression.
+
+The direct path also changes resource dependencies: it reads the host texture
+and writes shared memory without the normal host-texture -> EDRAM producer and
+EDRAM -> shared-memory consumer chain. Any untracked-resource fence or
+ownership transition that is implicit in the fallback must be reproduced
+explicitly.
+
+#### Theoretical design required to make FLOAT10 fusion safe
+
+A future implementation should be a **materializing fused resolve**, not the
+rejected destination-only direct resolve:
+
+- fetch the host render-target sample once;
+- compute the exact packed 7e3/alpha integer with the same function used by
+  the EDRAM dump;
+- write that integer to its wrapped, tiled EDRAM address;
+- decode and convert from that exact integer for the guest destination;
+- preserve the same EDRAM ownership bookkeeping, resolve clears, shared-memory
+  provenance, fence updates/waits, and texture invalidation as fallback; and
+- fall back whenever the complete EDRAM span is not represented by compatible
+  host ownership rectangles.
+
+Validation must extend beyond a final-frame hash:
+
+1. GPU-side or completion-handler A/B comparison of both the materialized
+   EDRAM span and guest destination against fallback;
+2. multi-frame comparisons covering both dominant biases (-4 and -2), values
+   around every 7e3/UNORM10 rounding boundary, NaN/Inf, zeros and denormals;
+3. overlapping EDRAM ownership, partial rectangles, wraparound, copy+clear and
+   later render-target reload tests;
+4. a live same-route flicker test; and
+5. a performance gate requiring a measurable reduction in total resolve GPU
+   time, not merely a larger direct-resolve count.
+
+Until those conditions are met, the format-converting direct path must remain
+absent.
+
+## 2026-07-29: native-resolution EDRAM dump group addressing
+
+The same-route exact-only control still spends approximately 4.84 ms/frame in
+labeled direct plus fallback resolve encoders. Because the failed FLOAT10
+experiment showed little upside from bypassing the dump and violated temporal
+semantics, the next experiment keeps the normal host RT -> EDRAM -> guest
+memory chain intact.
+
+The hand-written Metal EDRAM dump kernel previously reconstructed an EDRAM
+tile coordinate and sample-in-tile coordinate by exact floating reciprocal
+division of `thread_position_in_grid` for every invocation. At native
+resolution the dispatch already has a fixed 40x16 threadgroup shape:
+
+- a 32bpp 80x16 EDRAM tile is exactly two adjacent threadgroups; and
+- a 64bpp 40x16 EDRAM tile is exactly one threadgroup.
+
+A default-off `--metal_edram_dump_unscaled_group_addressing` specialization
+now derives the same values directly:
+
+- 32bpp tile X = group X / 2;
+- 32bpp sample X = local X + (group X mod 2) * 40;
+- 64bpp tile/sample X = group/local X; and
+- tile/sample Y = group/local Y for both.
+
+This removes the two global-coordinate quotient/remainder operations without
+changing the source texture, packed EDRAM value, destination resolve shader,
+resource ownership, encoder boundaries or fences. Scaled rendering always
+uses the established generic coordinate path even if the flag is requested.
+
+Validation:
+
+- Release `xenia_canary` and `xenia-gpu-metal-trace-dump` built successfully.
+- Saved trace `4D5309C9_12072.xtr` replayed with all direct resolves disabled,
+  once with the specialization off and once on.
+- Both 4 MiB guest-memory dumps had SHA-256
+  `768d1be90d07beac5312d7f033a0af0300955876f9fc56853eec856bdf958048`
+  and were byte-identical.
+- Enabling exact-only direct resolve together with the specialization
+  completed 17 of 18 direct attempts and produced the same hash, confirming
+  the exact and optimized fallback routes compose correctly.
+
+The optimization changes address instruction cost rather than dispatch count,
+so its acceptance criterion is lower `XeniaResolveCopyFallback` average GPU
+time and lower total compute/command-buffer GPU time on the same route. It
+must be reverted if those remain flat or increase.
+
+### Live acceptance result
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_29_23_02_15_5s.html`.
+
+Compared with the 22:44 exact-only same-route control, the optimized capture
+had nearly identical resolve traffic but consistently lower GPU work:
+
+| Metric | Exact-only control | Group addressing |
+| --- | ---: | ---: |
+| Frames sampled | 195 | 209 |
+| Direct resolves/frame | 26.0 | 23.3 |
+| Fallback resolves/frame | 117.3 | 115.4 |
+| Fallback resolve average GPU | 30.87 us | 28.67 us |
+| Approx. labeled direct + fallback GPU/frame | 4.84 ms | 4.40 ms |
+| Compute GPU | 5.76 ms | 5.11 ms |
+| Command-buffer GPU | 24.56 ms | 23.34 ms |
+| Median frame interval | 26.82 ms | 23.59 ms |
+| Frames above 40 ms | 5 | 0 |
+
+The route-normalized labeled resolve cost decreased by approximately
+0.44 ms/frame, or 9%. The larger changes in whole-frame and CPU statistics
+may partly reflect natural scene/run variance, but the lower per-dispatch
+fallback GPU time directly measures the shader that changed and satisfies the
+acceptance criterion. Keep the specialization; it remains default-off while
+the Metal path is being tuned.
+
+## 2026-07-29: native-resolution EDRAM dump source addressing
+
+After group addressing removed the two global-coordinate div/mod operations,
+one `XeFastDivMod` remained in every EDRAM dump invocation to convert the
+linear EDRAM tile index to source texture tile X/Y. The value is identical
+across every thread processing a tile.
+
+A temporary default-off specialization,
+`--metal_edram_dump_unscaled_source_addressing`, precomputed the source tile
+origin once on the CPU for a dispatch when:
+
+- rendering is at native resolution;
+- source and destination tile pitches are equal; and
+- the dispatch X span does not cross a source row.
+
+The shader then obtains the source tile by adding its existing dispatch tile
+coordinate to this origin. If any precondition fails, it runs the unchanged
+`XeFastDivMod` path. This preserves the host RT -> packed EDRAM -> guest
+memory sequence and changes neither packing nor resolve conversion.
+
+Validation:
+
+- Release `xenia_canary` and `xenia-gpu-metal-trace-dump` built successfully.
+- In the saved Forza trace, all 96 dumped ownership rectangles had equal
+  source/destination pitches, so this is not a dead specialization for the
+  target workload.
+- Replaying `4D5309C9_12072.xtr` with accepted group addressing enabled and
+  source addressing alternately disabled/enabled produced byte-identical
+  4 MiB guest-memory dumps with SHA-256
+  `768d1be90d07beac5312d7f033a0af0300955876f9fc56853eec856bdf958048`.
+- Enabling exact-only direct resolve together with both addressing
+  specializations produced the same hash.
+
+The live acceptance gate is an additional reduction in
+`XeniaResolveCopyFallback` average GPU time relative to the 23:02 group-only
+capture (28.67 us), accompanied by lower route-normalized resolve or compute
+GPU time. A flat result means the Metal compiler already hoisted the uniform
+division and the specialization should be removed.
+
+### Live rejection
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_29_23_19_16_5s.html`.
+
+The new run had slightly more resolve traffic, so its larger whole-frame GPU
+times are not an appropriate direct comparison. Normalizing the labeled
+routes shows that the source specialization itself was effectively flat:
+
+| Metric | Group only | Group + source |
+| --- | ---: | ---: |
+| Direct resolves/frame | 23.3 | 26.6 |
+| Fallback resolves/frame | 115.4 | 118.3 |
+| Fallback resolve average GPU | 28.67 us | 28.51 us |
+| Approx. labeled resolve GPU/frame | 4.40 ms | 4.63 ms |
+| Compute GPU | 5.11 ms | 5.66 ms |
+| Command-buffer GPU | 23.34 ms | 24.50 ms |
+
+Applying the new per-dispatch costs to the earlier run's route counts yields
+approximately 4.39 ms/frame versus its original 4.40 ms/frame, only about
+0.01 ms difference. The 0.16 us fallback-dispatch change is too small to
+distinguish from run variance. This strongly suggests that Metal already
+hoists or scalarizes the uniform source-tile division after group addressing.
+
+The source-addressing cvar, constants and shader branch were therefore
+removed. The accepted group-addressing specialization remains.
+
+## 2026-07-29: FLOAT10 EDRAM dump format specialization
+
+With source-tile addressing rejected, the remaining opportunity inside the
+fallback dump is its runtime packing-format switch. Debug trace logging shows
+that 76 of the saved Forza frame's 96 dumped ownership rectangles use
+`k_2_10_10_10_FLOAT` (67 at 1x MSAA, 6 at 2x and 3 at 4x).
+
+A default-off `--metal_edram_dump_float10_specialization` experiment adds
+three FLOAT10-specific pipelines, one per MSAA mode. They invoke the exact
+same `XePackColorRGB10A2Float` implementation as the generic shader, but its
+format is a compile-time definition. This lets Metal remove the runtime
+switch and all unrelated 32bpp pack cases, potentially reducing instructions
+and register pressure. Other formats continue using the generic pipelines.
+Unlike the rejected direct FLOAT10 resolve, this only specializes the normal
+host RT -> packed EDRAM producer; it does not bypass EDRAM materialization,
+resolve conversion, ownership or synchronization.
+
+Validation:
+
+- Release `xenia_canary` and `xenia-gpu-metal-trace-dump` built successfully.
+- The specialized pipelines compiled without errors.
+- The saved trace was replayed with accepted group addressing and exact-only
+  direct resolve, once with the format specialization off and once on.
+- Both 4 MiB guest-memory dumps were byte-identical with SHA-256
+  `768d1be90d07beac5312d7f033a0af0300955876f9fc56853eec856bdf958048`.
+
+The live gate is a meaningful reduction from the accepted group-only
+fallback cost (28.67 us), with route-normalized resolve and compute GPU time
+used to control for scene traffic. As with source addressing, a flat result
+means the compiler had already optimized the uniform switch and the
+experiment should be removed.
+
+### Live acceptance result
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_29_23_33_22_5s.html`.
+
+Compared with the clean 23:02 group-only baseline, the specialized run had
+approximately 4% more labeled resolve traffic, but lower per-dispatch and
+route-normalized cost:
+
+| Metric | Group only | Group + FLOAT10 specialization |
+| --- | ---: | ---: |
+| Frames sampled | 209 | 205 |
+| Direct resolves/frame | 23.3 | 26.3 |
+| Fallback resolves/frame | 115.4 | 117.9 |
+| Fallback resolve average GPU | 28.67 us | 26.16 us |
+| Approx. labeled resolve GPU/frame | 4.40 ms | 4.21 ms |
+| Compute GPU | 5.11 ms | 5.26 ms |
+| Command-buffer GPU | 23.34 ms | 23.80 ms |
+| Median frame interval | 23.59 ms | 24.11 ms |
+| Frames above 40 ms | 0 | 0 |
+
+The fallback encoder itself improved by 2.51 us, or 8.8%. Applying the new
+fallback cost to the baseline's route counts while retaining its direct cost
+predicts approximately 4.11 ms/frame of labeled resolve work, around
+0.29 ms/frame lower than baseline. The observed total was 4.21 ms despite the
+heavier route traffic. This satisfies the acceptance gate; keep the
+specialized pipelines.
+
+## 2026-07-29: two-sample FLOAT10 dump and unretained command buffers
+
+The user explicitly authorized larger, non-incremental performance changes.
+Two opt-in experiments are being tested together first; both remain
+independently switchable for isolation if the combined live result regresses.
+
+### Two FLOAT10 samples per thread
+
+`--metal_edram_dump_float10_two_samples_per_thread` changes only the
+native-resolution specialized FLOAT10 producer. A 32bpp EDRAM tile is 80x16
+samples while the fixed threadgroup is 40x16. Instead of dispatching two
+threadgroups for the left/right tile halves, one threadgroup now processes
+both corresponding samples per thread. This halves threadgroup/invocation and
+tile-coordinate overhead while preserving both exact packed EDRAM writes.
+Generic formats, scaled rendering and runs without accepted group/format
+specialization retain the established dispatch.
+
+### Unretained command-buffer resource references
+
+The much larger remaining gap is CPU encoding. In the 23:33 Metal capture:
+
+- command-buffer CPU was 15.27 ms;
+- render-encoder CPU was 9.09 ms; and
+- the original Vulkan HUD reported 5.25 and 1.29 ms respectively.
+
+The local macOS 26.5 SDK exposes MTL4, which is the architectural answer to
+the HUD warning, but full adoption replaces command-buffer creation, queue
+commit, and all render/compute/blit encoder interfaces. As an immediately
+testable bridge, `--metal_command_buffer_unretained_references` creates main,
+sync and standalone legacy Metal command buffers without making a strong
+reference to every resource encoded into them. Xenia already owns resources
+through caches, upload pools, submission retirement, completion callbacks and
+the queue residency set. This may remove substantial retain/release work, but
+live multi-frame testing is required to prove that no transient allocation is
+retired too early.
+
+Validation:
+
+- Release `xenia_canary` and `xenia-gpu-metal-trace-dump` built successfully.
+- The two-sample FLOAT10 pipelines compiled without errors.
+- The saved trace produced the same 4 MiB guest-memory SHA-256 with
+  two-sample mode off/on.
+- Enabling two-sample mode and unretained command buffers together also
+  produced the same hash:
+  `768d1be90d07beac5312d7f033a0af0300955876f9fc56853eec856bdf958048`.
+- No Metal command-buffer error was reported during the combined replay.
+
+Live acceptance requires:
+
+1. no flicker, corruption, crash or delayed failure while playing and
+   quitting;
+2. lower `XeniaResolveCopyFallback` GPU cost for two-sample dispatch; and
+3. materially lower command-buffer/render-encoder CPU time for unretained
+   references.
+
+If the combined result has a correctness problem, isolate unretained
+references first because it changes lifetime behavior; two-sample dispatch
+does not change resource ownership.
+
+### Combined live result
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_30_00_14_03_5s.html`.
+
+The run had nearly identical encoder counts and slightly more labeled resolve
+traffic than the accepted 23:33 format-specialized baseline.
+
+| Metric | Format specialization | + two-sample + unretained |
+| --- | ---: | ---: |
+| Fallback resolve average GPU | 26.16 us | 25.43 us |
+| Compute GPU | 5.26 ms | 5.08 ms |
+| Command-buffer GPU | 23.80 ms | 23.57 ms |
+| Command-buffer CPU | 15.27 ms | 16.09 ms |
+| Render-encoder CPU | 9.09 ms | 10.45 ms |
+| `XeniaRenderEncoder` average CPU | 67.88 us | 83.05 us |
+| Median frame interval | 24.11 ms | 24.04 ms |
+| Frames above 40 ms | 0 | 0 |
+
+Two-sample dispatch passes: fallback cost fell another 0.73 us (2.8%), and
+compute GPU decreased by 0.18 ms despite slightly more traffic. Keep it.
+
+Unretained command buffers fail their explicit CPU gate. The run also
+contained a 75.53 ms command-buffer CPU outlier, but the aggregate per-render-
+encoder CPU cost across 40,595 occurrences worsened by 22%, so the result
+cannot be explained by only one outlier. The unretained cvar and command
+buffer factory changes were removed. Resource retain/release behavior is not
+the source of Metal's encoding gap.
+
+## 2026-07-30: remove diagnostic and redundant render-encoder CPU work
+
+The 00:14 result confirms that the remaining gap is not command-buffer
+resource retention. Compared with the original Vulkan sample, Metal now has
+lower command-buffer GPU time (23.57 vs. 28.66 ms), but much higher
+render-encoder CPU time (10.45 vs. 1.29 ms). The next pass therefore targets
+Metal calls made once or more per resolve or render encoder without changing
+the emulated draw.
+
+### Per-resolve encoder debug groups
+
+The fallback resolve path was unconditionally doing all of the following for
+every resolve:
+
+- formatting detailed strings with `fmt::format`;
+- creating temporary `NSString` objects;
+- pushing a debug group around the EDRAM dump;
+- pushing a second group around the resolve copy; and
+- popping both groups.
+
+These groups are useful when inspecting an Xcode GPU capture, but they are not
+needed for execution and occur on a route that runs roughly 118 times per
+frame in the representative Forza capture. They are now controlled by
+`--metal_encoder_debug_groups`, default false. Top-level command-buffer and
+encoder labels remain enabled, so Metal HUD route timing remains available.
+Enable the new flag only when detailed nested Xcode capture labels are needed.
+
+### Deferred initial viewport and scissor
+
+Every newly created guest render encoder currently receives a full-target
+viewport and scissor, then marks both states dirty so the first guest draw
+immediately replaces them. At about 225 render encoders per frame, this emits
+about 450 redundant Metal state calls. Pending in-pass transfer draws already
+set their own viewport/scissor before drawing, and normal guest draws call
+`ApplyDrawDynamicState` before dispatch.
+
+`--metal_defer_initial_viewport_scissor` skips that initial pair while
+retaining the existing dirty-state application before the first guest draw.
+It is default-off until live visual validation. This experiment changes no
+shader, resource lifetime, attachment, resolve data or draw ordering.
+
+### Why MTL4 is not a selector swap
+
+The local macOS 26.5 SDK supports MTL4 on Apple7/M1-class hardware, and the HUD
+correctly identifies it as the architectural route to lower encoding
+overhead. However, MTL4 command buffers and render/compute encoders are
+independent interfaces: legacy per-stage buffer/texture calls are replaced by
+argument tables, command allocators must be recycled, and queue submission is
+different. A real migration therefore needs a staged encoder abstraction,
+argument-table ABI mapping, residency coverage and explicit cross-API event
+ordering. The legacy diagnostic/state-call reductions above are safe,
+measurable work while that larger path is developed; the rejected unretained
+experiment is not a substitute for MTL4.
+
+### Combined live result
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_30_00_31_33_5s.html`.
+
+This run combined disabled detailed debug groups with deferred initial
+viewport/scissor:
+
+| Metric | 00:14 baseline | Combined CPU pass |
+| --- | ---: | ---: |
+| Fallback resolve average CPU | 2.94 us | 2.37 us |
+| Direct resolve average CPU | 3.61 us | 3.38 us |
+| Render-encoder CPU | 10.45 ms | 12.70 ms |
+| `XeniaRenderEncoder` average CPU | 83.05 us | 100.89 us |
+| Command-buffer CPU | 16.09 ms | 18.86 ms |
+| Command-buffer GPU | 23.57 ms | 24.13 ms |
+| Median frame interval | 24.07 ms | 25.06 ms |
+| 99th-percentile frame interval | 30.98 ms | 34.95 ms |
+| Frames above 40 ms | 0 | 0 |
+
+The debug-group change passes its local CPU gate. It directly removes work
+from the labeled resolve encoders, and their CPU costs fell by 19.4% for
+fallback and 6.4% for direct resolves. Keep detailed encoder debug groups
+default-off.
+
+Deferred initial viewport/scissor fails its render-CPU and frame-time gates.
+The result indicates that explicitly establishing the full-target state is
+cheaper than leaving Metal to resolve the initial state lazily, or that the
+explicit state avoids a more expensive first guest-state transition. The cvar
+and conditional path were removed; render encoders again establish the
+full-target viewport and scissor when opened.
+
+### Debug-group-only live acceptance
+
+Isolation capture:
+`libMTLHud_xenia_canary_2026_07_30_01_49_46_5s.html`.
+
+With normal initial viewport/scissor restored and only detailed debug groups
+disabled, resolve CPU and frame pacing improved:
+
+| Metric | 00:14 baseline | Debug groups off |
+| --- | ---: | ---: |
+| Fallback resolve average CPU | 2.94 us | 2.27 us |
+| Direct resolve average CPU | 3.61 us | 3.13 us |
+| Compute-encoder CPU | 0.59 ms | 0.56 ms |
+| Compute GPU | 5.08 ms | 5.03 ms |
+| Command-buffer GPU | 23.57 ms | 23.50 ms |
+| Median frame interval | 24.07 ms | 24.16 ms |
+| 90th-percentile frame interval | 26.50 ms | 26.02 ms |
+| 95th-percentile frame interval | 28.69 ms | 28.19 ms |
+| 99th-percentile frame interval | 30.98 ms | 30.36 ms |
+| Frames above 33.3 ms | 1 | 0 |
+| Frames above 40 ms | 0 | 0 |
+
+Fallback resolve encoding is 22.8% cheaper and direct resolve encoding is
+13.3% cheaper than the 00:14 baseline. The aggregate render-encoder CPU
+average remains noisy because the capture contains CPU-side outliers, but its
+minimum is back to 3.44 ms and those outliers do not appear in frame pacing:
+the P90/P95/P99 values all improved and no frame exceeded 33.3 ms. This
+satisfies the acceptance gate. Keep `metal_encoder_debug_groups` default-off.

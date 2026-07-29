@@ -328,6 +328,8 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   MTL::ComputePipelineState*
       edram_dump_color_pipelines_[kEdramDumpBppCount][kEdramDumpSourceCount]
                                  [kEdramDumpMsaaCount] = {};
+  MTL::ComputePipelineState*
+      edram_dump_float10_pipelines_[kEdramDumpMsaaCount] = {};
   MTL::ComputePipelineState* edram_dump_depth_pipelines_[kEdramDumpMsaaCount] =
       {};
 
@@ -653,7 +655,9 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   // EDRAM compute shader setup
   bool InitializeEdramComputeShaders();
   void ShutdownEdramComputeShaders();
-  void InitializeDirectHostResolvePipelines(bool draw_resolution_scaled);
+  void InitializeDirectHostResolvePipelines(bool draw_resolution_scaled,
+                                            bool initialize_exact,
+                                            bool initialize_full_color);
   void ResetDirectHostResolvePipelines(bool release_existing);
 
   // Transfer pipeline setup for host RT ownership transfers. The shader keys
@@ -730,8 +734,8 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
       const draw_util::ResolveCopyShaderConstants& copy_constants,
       draw_util::ResolveCopyShaderIndex copy_shader, uint32_t dump_base,
       uint32_t dump_row_length_used, uint32_t dump_rows, uint32_t dump_pitch,
-      MTL::CommandBuffer* command_buffer, uint32_t& written_address,
-      uint32_t& written_length);
+      bool allow_full_color, MTL::CommandBuffer* command_buffer,
+      uint32_t& written_address, uint32_t& written_length);
   struct ResolveDestinationBuffer {
     MTL::Buffer* buffer = nullptr;
     size_t offset = 0;
