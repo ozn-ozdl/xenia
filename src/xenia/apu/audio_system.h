@@ -103,7 +103,12 @@ class AudioSystem {
   std::unique_ptr<xe::threading::Event> shutdown_event_;
   xe::threading::WaitHandle* wait_handles_[kMaximumClientCount + 1];
 
-  bool paused_ = false;
+  // Atomic: Pause()/Resume() run on arbitrary threads (e.g. the exception
+  // handler) while the worker reads this after waking from shutdown_event_.
+  // A plain bool here allowed the worker to consume the shutdown event
+  // without ever observing paused_ == true, hanging pause_fence_.Wait()
+  // in Pause() forever.
+  std::atomic<bool> paused_{false};
   threading::Fence pause_fence_;
   std::unique_ptr<threading::Event> resume_event_;
 };

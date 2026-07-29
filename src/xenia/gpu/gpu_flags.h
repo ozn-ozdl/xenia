@@ -60,17 +60,23 @@ DECLARE_bool(gpu_3d_to_2d_texture);
 DECLARE_bool(occlusion_query_log);
 
 DECLARE_bool(metal_shader_disk_cache);
+DECLARE_bool(metal_msc_debug_validation);
+DECLARE_bool(metal_native_msl_debug_validation);
+DECLARE_bool(metal_native_msl_fast_math);
+DECLARE_int32(metal_native_msl_max_control_flow_cases);
 DECLARE_bool(metal_pipeline_binary_archive);
 DECLARE_int32(metal_draw_ring_count);
 DECLARE_bool(metal_use_heaps);
 DECLARE_int32(metal_heap_min_bytes);
 DECLARE_bool(metal_texture_cache_use_private);
 DECLARE_bool(metal_texture_upload_via_blit);
-DECLARE_bool(metal_constant_payload_cache);
 DECLARE_string(metal_residency_sets);
 DECLARE_bool(metal_backend_telemetry);
 DECLARE_int32(metal_backend_telemetry_interval);
 DECLARE_bool(metal_root_rebuild_detail_telemetry);
+DECLARE_bool(metal_disable_broken_optimizations);
+
+DECLARE_bool(ac6_ground_fix);
 
 DECLARE_bool(vulkan_debug_draw_log);
 
@@ -87,6 +93,10 @@ DECLARE_int32(vulkan_debug_interpolator_sampling_override);
 DECLARE_uint32(vulkan_debug_interpolator_center_mask);
 
 DECLARE_bool(vulkan_debug_force_1x_msaa);
+DECLARE_bool(metal_debug_force_1x_msaa);
+
+DECLARE_bool(edram_float10_stats);
+DECLARE_bool(resolve_dest_stats);
 
 DECLARE_bool(vulkan_debug_force_1x_msaa_shader_state);
 

@@ -697,8 +697,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
     return result == 0;
   }
 
-  void Terminate(int exit_code) {
-    bool is_current_thread = pthread_self() == thread_;
+  bool PrepareExit(int exit_code, bool is_current_thread) {
     {
       std::unique_lock lock(state_mutex_);
       if (state_ == State::kFinished) {
@@ -710,7 +709,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
             // Wait for pthread_cancel() to actually happen.
           }
         }
-        return;
+        return false;
       }
       state_ = State::kFinished;
     }
@@ -725,6 +724,14 @@ class PosixCondition<Thread> final : public PosixConditionBase {
         std::lock_guard mult_lock(wait_multiple_mutex_);
         wait_multiple_cond_.notify_all();
       }
+    }
+    return true;
+  }
+
+  void Terminate(int exit_code) {
+    bool is_current_thread = pthread_equal(pthread_self(), thread_) != 0;
+    if (!PrepareExit(exit_code, is_current_thread)) {
+      return;
     }
     if (is_current_thread) {
       pthread_exit(reinterpret_cast<void*>(exit_code));
@@ -1041,6 +1048,8 @@ class PosixThread final : public PosixConditionHandle<Thread> {
 
   void Terminate(int exit_code) override { handle_.Terminate(exit_code); }
 
+  void PrepareExit(int exit_code) { handle_.PrepareExit(exit_code, true); }
+
   void WaitSuspended() { handle_.WaitSuspended(); }
 
  private:
@@ -1136,6 +1145,16 @@ void Thread::Exit(int exit_code) {
   }
   // Function must not return
   assert_always();
+}
+
+void Thread::ExitWithCleanup(int exit_code, void (*cleanup)(void*),
+                             void* cleanup_context) {
+  if (current_thread_) {
+    current_thread_->PrepareExit(exit_code);
+    current_thread_ = nullptr;
+  }
+  cleanup(cleanup_context);
+  pthread_exit(reinterpret_cast<void*>(exit_code));
 }
 
 void set_name(const std::string_view name) {

@@ -14,8 +14,19 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/profiling.h"
+#include "xenia/base/xxhash.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/shared_memory.h"
+#include "xenia/memory.h"
+
+DEFINE_bool(
+    texture_cache_revalidate_unchanged, true,
+    "Skip texture reloads caused only by host-page false sharing when guest "
+    "texture bytes have not changed.",
+    "GPU");
+DEFINE_uint32(texture_cache_revalidate_size_limit, 1048576,
+              "Largest texture part eligible for content revalidation.",
+              "GPU");
 
 DEFINE_int32(
     draw_resolution_scale_x, 1,
@@ -298,7 +309,8 @@ void TextureCache::BeginFrame() {
 }
 
 void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
-                                       uint32_t length_unscaled) {
+                                       uint32_t length_unscaled,
+                                       ResolveProvenanceSource source) {
   if (length_unscaled == 0) {
     return;
   }
@@ -326,7 +338,26 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
 
   // Invalidate textures. Toggling individual textures between scaled and
   // unscaled also relies on invalidation through shared memory.
+  TextureWatchInvalidationSource previous_watch_invalidation_source =
+      texture_watch_invalidation_source_;
+  uint32_t previous_watch_invalidation_range_start =
+      texture_watch_invalidation_range_start_;
+  uint32_t previous_watch_invalidation_range_length =
+      texture_watch_invalidation_range_length_;
+  ResolveProvenanceSource previous_watch_resolve_source =
+      texture_watch_resolve_source_;
+  texture_watch_invalidation_source_ =
+      TextureWatchInvalidationSource::kGpuResolve;
+  texture_watch_invalidation_range_start_ = start_unscaled;
+  texture_watch_invalidation_range_length_ = length_unscaled;
+  texture_watch_resolve_source_ = source;
   shared_memory().RangeWrittenByGpu(start_unscaled, length_unscaled);
+  texture_watch_invalidation_source_ = previous_watch_invalidation_source;
+  texture_watch_invalidation_range_start_ =
+      previous_watch_invalidation_range_start;
+  texture_watch_invalidation_range_length_ =
+      previous_watch_invalidation_range_length;
+  texture_watch_resolve_source_ = previous_watch_resolve_source;
 }
 
 uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle,
@@ -358,6 +389,7 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask, bool load_data) {
   // Clear the aggregate flag, but invalidate only actually used outdated
   // bindings below to avoid resyncing all slots on unrelated texture updates.
   texture_became_outdated_.exchange(false, std::memory_order_acquire);
+  TryRevalidateUsedOutdatedTextures(used_texture_mask);
   InvalidateUsedOutdatedBindings(used_texture_mask);
 
   // Update the texture keys and the textures.
@@ -485,7 +517,6 @@ bool TextureCache::MayRequestTexturesLoadData(
                        texture->mips_outdated_lockless());
   };
   auto key_may_need_load = [this, &is_texture_outdated](TextureKey key) {
-    key = GetHostTextureKey(key);
     auto texture_it = textures_.find(key);
     if (texture_it == textures_.end()) {
       return true;
@@ -627,9 +658,9 @@ uint32_t TextureCache::GetUsedTextureRangeOverlapMask(
       layout = &computed_layout;
     }
     if (key.base_page &&
-        overlaps(
-            key.base_page << 12,
-            xe::align(layout->base.level_data_extent_bytes, UINT32_C(16)))) {
+        overlaps(key.base_page << 12,
+                 xe::align(layout->base.level_data_extent_bytes,
+                           UINT32_C(16)))) {
       overlap_mask |= index_bit;
       continue;
     }
@@ -640,6 +671,38 @@ uint32_t TextureCache::GetUsedTextureRangeOverlapMask(
     }
   }
   return overlap_mask;
+}
+
+void TextureCache::TryRevalidateUsedOutdatedTextures(
+    uint32_t used_texture_mask) {
+  if (!cvars::texture_cache_revalidate_unchanged) {
+    return;
+  }
+  Texture* candidates[64];
+  uint32_t candidate_count = 0;
+  uint32_t remaining_bits = used_texture_mask;
+  uint32_t index = 0;
+  while (xe::bit_scan_forward(remaining_bits, &index)) {
+    remaining_bits = xe::clear_lowest_bit(remaining_bits);
+    const TextureBinding& binding = texture_bindings_[index];
+    if (!binding.key.is_valid) {
+      continue;
+    }
+    for (Texture* texture : {binding.texture, binding.texture_signed}) {
+      if (texture && candidate_count < xe::countof(candidates) &&
+          (texture->base_outdated_lockless() ||
+           texture->mips_outdated_lockless())) {
+        candidates[candidate_count++] = texture;
+      }
+    }
+  }
+  if (!candidate_count) {
+    return;
+  }
+  auto global_lock = global_critical_region_.Acquire();
+  for (uint32_t i = 0; i < candidate_count; ++i) {
+    candidates[i]->TryRevalidateCpuInvalidation(global_lock);
+  }
 }
 
 bool TextureCache::IsBindingOutdatedForUse(
@@ -794,6 +857,69 @@ void TextureCache::Texture::MakeLoadedDataUpToDateAndWatch(
   }
 }
 
+void TextureCache::Texture::StoreCpuContentHashes(
+    const global_unique_lock_type& global_lock, bool loaded_base,
+    bool loaded_mips) {
+  if (!cvars::texture_cache_revalidate_unchanged) {
+    base_content_hash_valid_ = false;
+    mips_content_hash_valid_ = false;
+    return;
+  }
+  Memory& memory = texture_cache().shared_memory().memory();
+  uint32_t size_limit = cvars::texture_cache_revalidate_size_limit;
+  if (loaded_base) {
+    uint32_t base_size = GetGuestBaseSize();
+    base_content_hash_valid_ = base_size && base_size <= size_limit;
+    if (base_content_hash_valid_) {
+      base_content_hash_ = XXH3_64bits(
+          memory.TranslatePhysical(key().base_page << 12), base_size);
+    }
+  }
+  if (loaded_mips) {
+    uint32_t mips_size = GetGuestMipsSize();
+    mips_content_hash_valid_ = mips_size && mips_size <= size_limit;
+    if (mips_content_hash_valid_) {
+      mips_content_hash_ = XXH3_64bits(
+          memory.TranslatePhysical(key().mip_page << 12), mips_size);
+    }
+  }
+}
+
+bool TextureCache::Texture::TryRevalidateCpuInvalidation(
+    const global_unique_lock_type& global_lock) {
+  Memory& memory = texture_cache().shared_memory().memory();
+  bool base_match = false;
+  if (base_outdated_ && base_content_hash_valid_) {
+    if (XXH3_64bits(memory.TranslatePhysical(key().base_page << 12),
+                    GetGuestBaseSize()) == base_content_hash_) {
+      base_match = true;
+    } else {
+      base_content_hash_valid_ = false;
+    }
+  }
+  bool mips_match = false;
+  if (mips_outdated_ && mips_content_hash_valid_) {
+    if (XXH3_64bits(memory.TranslatePhysical(key().mip_page << 12),
+                    GetGuestMipsSize()) == mips_content_hash_) {
+      mips_match = true;
+    } else {
+      mips_content_hash_valid_ = false;
+    }
+  }
+  if (base_match || mips_match) {
+    MakeLoadedDataUpToDateAndWatch(global_lock, base_match, mips_match);
+    if (base_match) {
+      texture_cache().RecordTextureContentRevalidation(false,
+                                                       GetGuestBaseSize());
+    }
+    if (mips_match) {
+      texture_cache().RecordTextureContentRevalidation(true,
+                                                       GetGuestMipsSize());
+    }
+  }
+  return !base_outdated_ && !mips_outdated_;
+}
+
 void TextureCache::Texture::MarkAsUsed() {
   // Textures not in usage tracking (track_usage=false) should not be linked.
   if (!in_usage_list_) {
@@ -825,15 +951,31 @@ void TextureCache::Texture::MarkAsUsed() {
 }
 
 void TextureCache::Texture::WatchCallback(
-    [[maybe_unused]] const global_unique_lock_type& global_lock, bool is_mip) {
+    [[maybe_unused]] const global_unique_lock_type& global_lock, bool is_mip,
+    TextureWatchInvalidationSource source, uint32_t source_start,
+    uint32_t source_length, ResolveProvenanceSource resolve_source) {
   if (is_mip) {
     assert_not_zero(GetGuestMipsSize());
     mips_outdated_ = true;
     mips_watch_handle_ = nullptr;
+    last_mips_watch_invalidation_source_ = source;
+    last_mips_watch_invalidation_range_start_ = source_start;
+    last_mips_watch_invalidation_range_length_ = source_length;
+    last_mips_watch_resolve_source_ = resolve_source;
+    if (source != TextureWatchInvalidationSource::kCpu) {
+      mips_content_hash_valid_ = false;
+    }
   } else {
     assert_not_zero(GetGuestBaseSize());
     base_outdated_ = true;
     base_watch_handle_ = nullptr;
+    last_base_watch_invalidation_source_ = source;
+    last_base_watch_invalidation_range_start_ = source_start;
+    last_base_watch_invalidation_range_length_ = source_length;
+    last_base_watch_resolve_source_ = resolve_source;
+    if (source != TextureWatchInvalidationSource::kCpu) {
+      base_content_hash_valid_ = false;
+    }
   }
 }
 
@@ -841,7 +983,29 @@ void TextureCache::WatchCallback(const global_unique_lock_type& global_lock,
                                  void* context, void* data, uint64_t argument,
                                  bool invalidated_by_gpu) {
   Texture& texture = *static_cast<Texture*>(context);
-  texture.WatchCallback(global_lock, argument != 0);
+  bool is_mip = argument != 0;
+  uint32_t byte_count =
+      is_mip ? texture.GetGuestMipsSize() : texture.GetGuestBaseSize();
+  TextureWatchInvalidationSource source =
+      invalidated_by_gpu
+          ? texture.texture_cache().texture_watch_invalidation_source_
+          : TextureWatchInvalidationSource::kCpu;
+  uint32_t source_start =
+      invalidated_by_gpu
+          ? texture.texture_cache().texture_watch_invalidation_range_start_
+          : 0;
+  uint32_t source_length =
+      invalidated_by_gpu
+          ? texture.texture_cache().texture_watch_invalidation_range_length_
+          : 0;
+  ResolveProvenanceSource resolve_source =
+      source == TextureWatchInvalidationSource::kGpuResolve
+          ? texture.texture_cache().texture_watch_resolve_source_
+          : ResolveProvenanceSource::kUnknown;
+  texture.texture_cache().RecordTextureWatchInvalidation(
+      texture, is_mip, source, byte_count);
+  texture.WatchCallback(global_lock, is_mip, source, source_start,
+                        source_length, resolve_source);
   texture.texture_cache().texture_became_outdated_.store(
       true, std::memory_order_release);
 }
@@ -873,7 +1037,7 @@ bool TextureCache::DestroyOldestTextureIfUnused(
   return true;
 }
 
-TextureCache::TextureKey TextureCache::GetHostTextureKey(TextureKey key) const {
+TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   // Check if the texture is a scaled resolve texture.
   if (IsDrawResolutionScaled() && key.tiled &&
       IsScaledResolveSupportedForFormat(key)) {
@@ -890,11 +1054,6 @@ TextureCache::TextureKey TextureCache::GetHostTextureKey(TextureKey key) const {
       key.scaled_resolve = 1;
     }
   }
-  return key;
-}
-
-TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
-  key = GetHostTextureKey(key);
 
   uint32_t host_width = key.GetWidth();
   uint32_t host_height = key.GetHeight();
@@ -1091,7 +1250,8 @@ void TextureCache::LoadTexturesData(Texture** textures, uint32_t n_textures) {
   if (nkept == 0) {
     return;
   }
-  if (!PrepareTextureDataLoadRanges(textures, n_textures, index_base_outdated,
+  if (!PrepareTextureDataLoadRanges(textures, n_textures,
+                                    index_base_outdated,
                                     index_mips_outdated)) {
     return;
   }
@@ -1205,9 +1365,9 @@ bool TextureCache::LoadTextureData(Texture& texture) {
 
   TextureKey texture_key = texture.key();
   Texture* texture_to_load = &texture;
-  if (!PrepareTextureDataLoadRanges(&texture_to_load, 1,
-                                    base_outdated ? UINT64_C(1) : 0,
-                                    mips_outdated ? UINT64_C(1) : 0)) {
+  if (!PrepareTextureDataLoadRanges(
+          &texture_to_load, 1, base_outdated ? UINT64_C(1) : 0,
+          mips_outdated ? UINT64_C(1) : 0)) {
     return false;
   }
 
@@ -1227,14 +1387,16 @@ bool TextureCache::LoadTextureData(Texture& texture) {
   // TODO(Triang3l): Load unscaled parts.
   if (base_outdated) {
     if (!RequestTextureDataRange(
-            texture, TextureDataRangeSource::kBase, texture_key.base_page << 12,
+            texture, TextureDataRangeSource::kBase,
+            texture_key.base_page << 12,
             xe::align(texture.GetGuestBaseSize(), UINT32_C(16)))) {
       return false;
     }
   }
   if (mips_outdated) {
     if (!RequestTextureDataRange(
-            texture, TextureDataRangeSource::kMips, texture_key.mip_page << 12,
+            texture, TextureDataRangeSource::kMips,
+            texture_key.mip_page << 12,
             xe::align(texture.GetGuestMipsSize(), UINT32_C(16)))) {
       return false;
     }
@@ -1404,7 +1566,7 @@ void TextureCache::UpdateTexturesTotalHostMemoryUsage(uint64_t add,
 }
 
 bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled,
-                                         uint32_t length_unscaled) const {
+                                         uint32_t length_unscaled) {
   if (!IsDrawResolutionScaled()) {
     return false;
   }

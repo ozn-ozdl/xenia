@@ -155,6 +155,9 @@ class CommandProcessor {
       const reg::DC_LUT_30_COLOR* new_gamma_ramp_256_entry_table,
       const reg::DC_LUT_PWL_DATA* new_gamma_ramp_pwl_rgb,
       uint32_t new_gamma_ramp_rw_component);
+  void RestoreShader(xenos::ShaderType shader_type,
+                     const uint32_t* guest_endian_ucode,
+                     uint32_t dword_count);
   virtual void RestoreEdramSnapshot(const void* snapshot) = 0;
 
   void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
@@ -309,6 +312,12 @@ class CommandProcessor {
   virtual void PumpQueryResolves() {}
   virtual bool AwaitQueryResolve(ReportHandle report_handle,
                                  uint64_t wait_for_submission) {
+    return false;
+  }
+  // Virtual so backends that defer draw encoding can flush deferred draws
+  // before the logical query state changes.
+  virtual bool BeginZPDReport(uint32_t report_address) { return false; }
+  virtual bool EndZPDReport(uint32_t report_address, bool guest_forced_end) {
     return false;
   }
   void OnZPDQueryResolved(ReportHandle, uint64_t) {}

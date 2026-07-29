@@ -15,9 +15,14 @@
 #include <utility>
 
 #include "xenia/base/assert.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/gpu/metal/metal_command_processor.h"
 #include "xenia/gpu/metal/metal_upload_buffer_pool.h"
+
+DECLARE_bool(metal_native_msl_expand_rectangle_lists);
+DECLARE_bool(metal_native_msl_primitive_mesh);
+DECLARE_bool(metal_native_msl_render);
 
 namespace xe {
 namespace gpu {
@@ -32,15 +37,26 @@ MetalPrimitiveProcessor::MetalPrimitiveProcessor(
 MetalPrimitiveProcessor::~MetalPrimitiveProcessor() { Shutdown(true); }
 
 bool MetalPrimitiveProcessor::Initialize() {
-  // MSC path uses mesh shaders / geometry shaders for point sprites and
-  // rectangle lists, so no vertex-shader expansion is needed.
-  if (!InitializeCommon(true,   // full_32bit_vertex_indices_supported
-                        false,  // primitive_reset_always_enabled
-                        false,  // triangle_fans_supported (will convert)
-                        false,  // line_loops_supported (will convert)
-                        false,  // quad_lists_supported (will convert)
-                        true,   // point_sprites_without_expansion
-                        true))  // rect_lists_without_expansion
+  const bool native_msl_render = cvars::metal_native_msl_render;
+  const bool native_msl_mesh_primitive_lists =
+      native_msl_render && cvars::metal_native_msl_primitive_mesh &&
+      command_processor_.IsMeshShaderSupported();
+  const bool native_msl_expand_rectangle_lists =
+      native_msl_render && cvars::metal_native_msl_expand_rectangle_lists;
+  // Keep the legacy helper-backed path unchanged for non-native rendering. In
+  // native MSL mode, expose raw point and quad lists to IssueDraw only when the
+  // device can run Metal mesh shaders, where they are expanded by native mesh
+  // entry points. Rectangle-list policy remains controlled by the bring-up cvar:
+  // when requested, the common processor performs the existing VS expansion and
+  // IssueDraw maps that host type back onto the native rectangle mesh wrapper.
+  if (!InitializeCommon(
+          true,   // full_32bit_vertex_indices_supported
+          false,  // primitive_reset_always_enabled
+          false,  // triangle_fans_supported (will convert)
+          false,  // line_loops_supported (will convert)
+          native_msl_mesh_primitive_lists,  // quad_lists_supported
+          !native_msl_render || native_msl_mesh_primitive_lists,
+          !native_msl_expand_rectangle_lists))  // rect expansion
   {
     Shutdown();
     return false;
@@ -50,7 +66,14 @@ bool MetalPrimitiveProcessor::Initialize() {
       std::max(size_t(kMinRequiredConvertedIndexBufferSize),
                ui::GraphicsUploadBufferPool::kDefaultPageSize));
 
-  XELOGI("MetalPrimitiveProcessor initialized (MSC path)");
+  XELOGI("MetalPrimitiveProcessor initialized ({})",
+         native_msl_render
+             ? (native_msl_mesh_primitive_lists
+                    ? "native MSL primitive mesh path"
+                    : (native_msl_expand_rectangle_lists
+                           ? "native MSL VS primitive expansion path"
+                           : "native MSL helper-limited path"))
+             : "MSC path");
   return true;
 }
 
@@ -72,8 +95,15 @@ void MetalPrimitiveProcessor::Shutdown(bool from_destructor) {
 void MetalPrimitiveProcessor::BeginFrame() {
   converted_index_buffers_.clear();
   if (frame_index_buffer_pool_) {
+    // Reclaim by completed FRAME, not by completed submission.  The converted-
+    // index cache (converted_index_buffers_) lives for the whole guest frame:
+    // a later submission in the same frame can still reference a page that was
+    // tagged with an earlier submission's index.  Using GetCompletedFrame()
+    // mirrors D3D12's frame_index_buffer_pool_->Reclaim(GetCompletedFrame())
+    // and ensures a page is only returned to the pool once the frame that
+    // allocated it is fully retired.
     frame_index_buffer_pool_->Reclaim(
-        command_processor_.GetCompletedSubmission());
+        command_processor_.GetCompletedFrame());
   }
 }
 
@@ -151,8 +181,11 @@ void* MetalPrimitiveProcessor::RequestHostConvertedIndexBufferForCurrentFrame(
   MTL::Buffer* buffer = nullptr;
   size_t offset = 0;
   uint64_t gpu_address = 0;
+  // Tag pages with the frame index so Reclaim(GetCompletedFrame()) releases
+  // them at the right granularity.  This matches the constant_buffer_pool_
+  // pattern in MetalCommandProcessor and D3D12's frame-tagged index pool.
   uint8_t* mapping = frame_index_buffer_pool_->Request(
-      command_processor_.GetCurrentSubmission(), request_size, index_size,
+      command_processor_.GetCurrentFrame(), request_size, index_size,
       &buffer, offset, gpu_address);
   if (!mapping || !buffer) {
     XELOGE("Failed to allocate Metal index buffer for primitive conversion");

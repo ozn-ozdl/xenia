@@ -121,6 +121,7 @@ elseif(APPLE)
   target_link_libraries(xenia-app PRIVATE
     xenia-apu-sdl
     xenia-gpu-metal
+    xenia-hid-gip
     xenia-ui-metal
     SDL2
     iconv

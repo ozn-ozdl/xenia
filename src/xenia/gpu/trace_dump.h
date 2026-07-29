@@ -46,6 +46,7 @@ class TraceDump {
  private:
   bool Setup();
   bool Load(const std::filesystem::path& trace_file_path);
+  void InitializeShaderStorage();
   int Run();
 
   std::filesystem::path trace_file_path_;

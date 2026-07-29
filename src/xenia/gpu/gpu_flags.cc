@@ -217,6 +217,30 @@ DEFINE_bool(metal_shader_disk_cache, true,
             "Cache translated Metal shader artifacts and binding metadata in "
             "the packed Metal artifact store.",
             "Metal");
+DEFINE_bool(
+    metal_msc_debug_validation, false,
+    "Enable conservative Metal Shader Converter diagnostics while developing "
+    "the DXIL translator. This forces MSC validation-all, enables the known "
+    "runtime compatibility flags, and targets macOS / Metal3 for converted "
+    "shader code.",
+    "Metal");
+DEFINE_bool(
+    metal_native_msl_debug_validation, false,
+    "Compile generated native MSL with Metal shader logging, safe math, and "
+    "invariance preservation for diagnosing native MSL translator issues. "
+    "Off for normal use; math stays in safe mode either way.",
+    "Metal");
+DEFINE_bool(metal_native_msl_fast_math, false,
+            "Use Metal global fast-math when compiling generated native MSL "
+            "outside debug validation. This can violate Xenos NaN/Inf "
+            "semantics; the default optimized path uses Metal safe math mode "
+            "with fast floating-point functions instead.",
+            "Metal");
+DEFINE_int32(
+    metal_native_msl_max_control_flow_cases, 80,
+    "Maximum flattened switch cases allowed in a native MSL shader before "
+    "falling back to the MSC path. Set to 0 to disable the temporary cap.",
+    "Metal");
 DEFINE_bool(metal_pipeline_binary_archive, true,
             "Use MTLBinaryArchive for Metal pipeline compilation caching. "
             "Requires store_shaders and a compatible OS/driver.",
@@ -241,15 +265,24 @@ DEFINE_bool(
     "change histograms and CBV resource identity details. Leave disabled for "
     "normal profiling.",
     "Metal");
-DEFINE_bool(metal_constant_payload_cache, false,
-            "Reuse identical Metal constant/descriptor payload uploads across "
-            "draws within a frame.",
-            "Metal");
+DEFINE_bool(
+    metal_disable_broken_optimizations, true,
+    "Disable Metal direct host resolves, gamma presentation, and resolve "
+    "load-action clears, which currently cause overexposed, white, or black "
+    "guest output in Forza Horizon. Set false only when debugging those "
+    "optimizations.",
+    "Metal");
 DEFINE_string(
     metal_residency_sets, "auto",
     "Use Metal residency sets for stable Metal allocations where supported. "
     "Use: [auto, true, false].",
     "Metal");
+
+DEFINE_bool(
+    ac6_ground_fix, false,
+    "This fixes(hide) issues with black ground in AC6. Use only in AC6. "
+    "Might cause issues in other titles.",
+    "HACKS");
 
 DEFINE_bool(vulkan_debug_draw_log, false,
             "Log Vulkan guest draw primitive, host primitive, pipeline, render "
@@ -307,6 +340,14 @@ DEFINE_bool(vulkan_debug_force_1x_msaa, false,
             "Temporary Vulkan render diagnostic override. Forces guest MSAA "
             "sample count handling to 1x in render target, pipeline and shader "
             "state.",
+            "GPU");
+
+DEFINE_bool(metal_debug_force_1x_msaa, false,
+            "Temporary Metal render diagnostic override. Forces guest MSAA "
+            "sample count handling to 1x in render target, pipeline and shader "
+            "state. Note that resolves still describe their sources with the "
+            "guest sample count, so multisampled resolves will read 1x data "
+            "and may show their own artifacts.",
             "GPU");
 
 DEFINE_bool(vulkan_debug_force_1x_msaa_shader_state, false,

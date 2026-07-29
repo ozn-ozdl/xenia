@@ -9,6 +9,15 @@
 
 #include "xenia/gpu/trace_dump.h"
 
+#include <cstdio>
+#include <cstdlib>
+
+#if XE_PLATFORM_WIN32
+#include <stdlib.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "third_party/stb/stb_image_write.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
@@ -37,6 +46,29 @@
 
 DEFINE_path(target_trace_file, "", "Specifies the trace file to load.", "GPU");
 DEFINE_path(trace_dump_path, "", "Output path for dumped files.", "GPU");
+DEFINE_bool(
+    trace_dump_shader_cache, true,
+    "Initialize persistent shader storage before replaying (using the same "
+    "default cache root as the game), so repeat trace dumps reuse compiled "
+    "shaders instead of recompiling everything from scratch every run.",
+    "GPU");
+DEFINE_bool(
+    trace_dump_fast_exit, true,
+    "Exit the process immediately after writing outputs, skipping emulator "
+    "teardown, which can hang in GraphicsSystem shutdown for headless "
+    "replays. Persistent shader artifacts are flushed as they are stored, so "
+    "the shader cache survives the early exit.",
+    "GPU");
+DEFINE_int32(trace_dump_capture_delay_ms, 0,
+             "Sleep this many milliseconds after playback completes before "
+             "capturing the framebuffer, to let in-flight GPU work drain "
+             "before the readback (diagnostic for capture races).",
+             "GPU");
+DEFINE_string(trace_dump_memory, "",
+              "If set to 'hex_base,hex_length', dump that guest physical "
+              "memory range to <output>.mem after playback (diagnostic for "
+              "verifying resolve output placement).",
+              "GPU");
 
 namespace xe {
 namespace gpu {
@@ -104,12 +136,16 @@ bool TraceDump::Setup() {
   emulator_ = std::make_unique<Emulator>("", "", "", "");
   X_STATUS result = emulator_->Setup(
       nullptr, nullptr, false, nullptr,
-      [this]() { return CreateGraphicsSystem(); }, nullptr);
+      [this]() { return CreateGraphicsSystem(); }, nullptr, true);
   if (XFAILED(result)) {
     XELOGE("Failed to setup emulator: {:08X}", result);
     return false;
   }
   graphics_system_ = emulator_->graphics_system();
+  // Trace tools don't run a title, so the kernel never supplies the display
+  // aspect ratio. A zero aspect disables the presenter's guest-output mailbox
+  // and makes the otherwise successful replay impossible to capture.
+  graphics_system_->SetScaledAspectRatio(16, 9);
   player_ = std::make_unique<TracePlayer>(graphics_system_);
   return true;
 }
@@ -122,7 +158,34 @@ bool TraceDump::Load(const std::filesystem::path& trace_file_path) {
     return false;
   }
 
+  InitializeShaderStorage();
   return true;
+}
+
+void TraceDump::InitializeShaderStorage() {
+  if (!cvars::trace_dump_shader_cache || !graphics_system_) {
+    return;
+  }
+  // Trace tools never launch a title, so Emulator never initializes shader
+  // storage - without this, every run recompiles all shaders from scratch.
+  // Use the same default cache root as xenia_main (storage root/cache_host)
+  // so replays share the shader cache with live game runs.
+  uint32_t title_id = 0;
+  auto file = filesystem::OpenFile(trace_file_path_, "rb");
+  if (file) {
+    TraceHeader header = {};
+    if (std::fread(&header, sizeof(header), 1, file) == 1) {
+      title_id = header.title_id;
+    }
+    std::fclose(file);
+  }
+  std::filesystem::path cache_root =
+      xe::filesystem::GetUserFolder() / "Xenia" / "cache_host";
+  XELOGI("TraceDump: initializing shader storage at {} (title {:08X})",
+         xe::path_to_utf8(cache_root), title_id);
+  // Block until cached pipelines are prewarmed so the replay itself hits the
+  // cache deterministically.
+  graphics_system_->InitializeShaderStorage(cache_root, title_id, true);
 }
 
 int TraceDump::Run() {
@@ -132,6 +195,11 @@ int TraceDump::Run() {
       static_cast<int>(player_->current_frame()->commands.size() - 1));
   player_->WaitOnPlayback();
   EndHostCapture();
+
+  if (cvars::trace_dump_capture_delay_ms > 0) {
+    xe::threading::Sleep(
+        std::chrono::milliseconds(cvars::trace_dump_capture_delay_ms));
+  }
 
   // Capture.
   int result = 0;
@@ -151,6 +219,36 @@ int TraceDump::Run() {
     fclose(handle);
   } else {
     result = 1;
+  }
+
+  if (!cvars::trace_dump_memory.empty()) {
+    uint32_t mem_base = 0;
+    uint32_t mem_length = 0;
+    if (std::sscanf(cvars::trace_dump_memory.c_str(), "%x,%x", &mem_base,
+                    &mem_length) == 2 &&
+        mem_length) {
+      auto mem_path = base_output_path_.replace_extension(".mem");
+      if (auto mem_handle = filesystem::OpenFile(mem_path, "wb")) {
+        const uint8_t* translated =
+            graphics_system_->memory()->TranslatePhysical(mem_base);
+        std::fwrite(translated, 1, mem_length, mem_handle);
+        std::fclose(mem_handle);
+        XELOGI("TraceDump: wrote {} bytes of guest memory at 0x{:08X} to {}",
+               mem_length, mem_base, xe::path_to_utf8(mem_path));
+      }
+    }
+  }
+
+  if (cvars::trace_dump_fast_exit) {
+    // GraphicsSystem::Shutdown can hang waiting on a condition that is never
+    // signaled for headless replays, adding minutes or blocking the tool
+    // entirely. Outputs (and the shader cache, which is flushed per store)
+    // are already on disk at this point.
+    XELOGI("TraceDump: fast exit, skipping emulator teardown");
+    xe::ShutdownLogging();
+    std::fflush(stdout);
+    std::fflush(stderr);
+    _exit(result);
   }
 
   player_.reset();

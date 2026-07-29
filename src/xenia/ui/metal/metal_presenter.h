@@ -89,7 +89,9 @@ class MetalPresenter : public Presenter {
   bool CopyTextureToGuestOutput(MTL::Texture* source_texture, id dest_texture,
                                 uint32_t source_width, uint32_t source_height,
                                 bool force_swap_rb, bool use_pwl_gamma_ramp,
-                                uint64_t* submission_out = nullptr);
+                                uint64_t* submission_out = nullptr,
+                                MTL::SharedEvent* wait_event = nullptr,
+                                uint64_t wait_event_value = 0);
 
   bool UpdateGammaRamp(const void* table_data, size_t table_bytes,
                        const void* pwl_data, size_t pwl_bytes);
@@ -162,6 +164,8 @@ class MetalPresenter : public Presenter {
   id gamma_ramp_table_texture_ = nullptr;  // id<MTLTexture>
   id gamma_ramp_pwl_texture_ = nullptr;    // id<MTLTexture>
   uint32_t gamma_ramp_buffer_size_ = 0;
+  uint32_t gamma_ramp_pwl_buffer_offset_ = 0;
+  uint32_t gamma_ramp_pwl_buffer_size_ = 0;
   bool gamma_ramp_table_valid_ = false;
   bool gamma_ramp_pwl_valid_ = false;
   PresenterTextureViewCacheEntry linear_presenter_view_;

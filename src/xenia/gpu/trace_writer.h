@@ -30,6 +30,8 @@
 namespace xe {
 namespace gpu {
 
+class Shader;
+
 class TraceWriter {
  public:
 #if XE_ENABLE_TRACE_WRITER_INSTRUMENTATION == 1
@@ -61,6 +63,7 @@ class TraceWriter {
   void WriteGammaRamp(const reg::DC_LUT_30_COLOR* gamma_ramp_256_entry_table,
                       const reg::DC_LUT_PWL_DATA* gamma_ramp_pwl_rgb,
                       uint32_t gamma_ramp_rw_component);
+  void WriteShader(const Shader& shader);
 
  private:
   void WriteMemoryCommand(TraceCommandType type, uint32_t base_ptr,
@@ -113,6 +116,7 @@ class TraceWriter {
       const reg::DC_LUT_30_COLOR* gamma_ramp_256_entry_table,
       const reg::DC_LUT_PWL_DATA* gamma_ramp_pwl_rgb,
       uint32_t gamma_ramp_rw_component) {}
+  static constexpr void WriteShader(const Shader& shader) {}
 
 #endif
 };

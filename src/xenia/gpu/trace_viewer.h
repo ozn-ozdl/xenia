@@ -137,6 +137,7 @@ class TraceViewer : public xe::ui::WindowedApp {
   std::unique_ptr<xe::ui::ImmediateDrawer> immediate_drawer_;
   std::unique_ptr<xe::ui::ImGuiDrawer> imgui_drawer_;
   std::unique_ptr<TraceViewerDialog> trace_viewer_dialog_;
+  bool auto_end_pending_ = false;
 };
 
 }  // namespace gpu

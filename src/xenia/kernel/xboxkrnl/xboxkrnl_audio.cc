@@ -30,7 +30,11 @@ dword_result_t XAudioGetVoiceCategoryVolumeChangeMask_entry(
     lpunknown_t driver_ptr, lpdword_t out_ptr) {
   assert_true((driver_ptr.guest_address() & 0xFFFF0000) == 0x41550000);
 
+#if !XE_PLATFORM_APPLE
+  // Darwin rounds this tiny sleep up enough to repeatedly deschedule a
+  // high-frequency guest audio poller, adding latency to the guest main loop.
   xe::threading::NanoSleep(1000);
+#endif
 
   // Checking these bits to see if any voice volume changed.
   // I think.

@@ -9,17 +9,21 @@
 
 #include "xenia/gpu/trace_writer.h"
 
+#include <bit>
 #include <cstring>
+#include <vector>
 
 #include "third_party/snappy/snappy-sinksource.h"
 #include "third_party/snappy/snappy.h"
 
 #include "version.h"
 #include "xenia/base/assert.h"
+#include "xenia/base/byte_order.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string.h"
 #include "xenia/gpu/registers.h"
+#include "xenia/gpu/shader.h"
 #include "xenia/gpu/xenos.h"
 
 namespace xe {
@@ -359,6 +363,46 @@ void TraceWriter::WriteGammaRamp(
     fwrite(gamma_ramp_256_entry_table, 1, k256EntryTableUncompressedLength,
            file_);
     fwrite(gamma_ramp_pwl_rgb, 1, kPWLUncompressedLength, file_);
+  }
+}
+
+void TraceWriter::WriteShader(const Shader& shader) {
+  if (!file_ || !shader.ucode_dword_count()) {
+    return;
+  }
+
+  std::vector<uint32_t> guest_endian_ucode(shader.ucode_dword_count());
+  if constexpr (std::endian::native == std::endian::big) {
+    std::memcpy(guest_endian_ucode.data(), shader.ucode_dwords(),
+                guest_endian_ucode.size() * sizeof(uint32_t));
+  } else {
+    xe::copy_and_swap(guest_endian_ucode.data(), shader.ucode_dwords(),
+                      guest_endian_ucode.size());
+  }
+
+  ShaderCommand cmd = {};
+  cmd.type = TraceCommandType::kShader;
+  cmd.shader_type = uint32_t(shader.type());
+  cmd.dword_count = uint32_t(guest_endian_ucode.size());
+  const uint32_t byte_count = cmd.dword_count * sizeof(uint32_t);
+  if (compress_output_ && byte_count > compression_threshold_) {
+    long header_position = std::ftell(file_);
+    cmd.encoding_format = MemoryEncodingFormat::kSnappy;
+    fwrite(&cmd, 1, sizeof(cmd), file_);
+    snappy::ByteArraySource source(
+        reinterpret_cast<const char*>(guest_endian_ucode.data()), byte_count);
+    SnappySink sink(file_);
+    cmd.encoded_length =
+        static_cast<uint32_t>(snappy::Compress(&source, &sink));
+    std::fseek(file_, header_position, SEEK_SET);
+    fwrite(&cmd, 1, sizeof(cmd), file_);
+    std::fseek(file_, header_position + sizeof(cmd) + cmd.encoded_length,
+               SEEK_SET);
+  } else {
+    cmd.encoding_format = MemoryEncodingFormat::kNone;
+    cmd.encoded_length = byte_count;
+    fwrite(&cmd, 1, sizeof(cmd), file_);
+    fwrite(guest_endian_ucode.data(), 1, byte_count, file_);
   }
 }
 #endif

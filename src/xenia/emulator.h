@@ -189,7 +189,8 @@ class Emulator {
       std::function<std::unique_ptr<gpu::GraphicsSystem>()>
           graphics_system_factory,
       std::function<std::vector<std::unique_ptr<hid::InputDriver>>(ui::Window*)>
-          input_driver_factory);
+          input_driver_factory,
+      bool with_presentation_without_window = false);
 
   // Terminates the currently running title.
   X_STATUS TerminateTitle();

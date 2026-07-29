@@ -11,7 +11,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cmath>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -57,6 +60,14 @@ DEFINE_bool(
     metal_allow_gamma_unorm16, false,
     "Allow gamma_render_target_as_unorm16 on Metal despite known issues",
     "Metal");
+DEFINE_bool(
+    metal_resolve_pair_stats, false,
+    "For sampled Metal color resolves, read the EDRAM source and the resolve "
+    "destination after GPU completion and log per-channel observed vs. "
+    "expected (saturate(7e3 * 2^exp_bias)) means, plus a wrap-around "
+    "comparison, to verify the resolve transform end to end. Implies "
+    "CPU-visible EDRAM (like --edram_float10_stats).",
+    "Metal");
 DEFINE_bool(metal_transfer_fast_divmod, true,
             "Use fast exact div/mod in Metal transfer shaders", "Metal");
 DEFINE_bool(metal_transfer_native_stencil_output, true,
@@ -69,10 +80,31 @@ DEFINE_bool(
 DEFINE_bool(metal_transfer_in_draw_pass, true,
             "Encode eligible color ownership transfers in the guest draw pass",
             "Metal");
-DEFINE_bool(metal_direct_host_resolve, true,
+DEFINE_bool(metal_direct_host_resolve, false,
             "Resolve eligible fast color/depth copies directly from Metal host "
-            "render targets to shared/scaled resolve memory",
+            "render targets to shared/scaled resolve memory. Disabled by "
+            "default while direct resolves produce overexposed EDRAM content "
+            "in games such as Forza Horizon.",
             "Metal");
+DEFINE_bool(metal_resolve_clear_via_load_action, false,
+            "Perform resolve clears that cover the entire destination render "
+            "target with render pass clear load actions instead of clear "
+            "draws, merging depth and color clears of one resolve into a "
+            "single render pass. Disabled by default because this optimization "
+            "can produce black title and menu output in Forza Horizon.",
+            "Metal");
+DEFINE_bool(metal_debug_resolve_msaa_compensate, false,
+            "Debug: reduce each color resolve's destination exponent bias by "
+            "the number of MSAA sample doublings the resolve averages over. "
+            "Tests whether the multisample averaging factor is being lost.",
+            "Metal");
+
+DEFINE_int32(metal_debug_resolve_exp_bias_extra, 0,
+             "Debug: add this to every color resolve's destination exponent "
+             "bias (each step is a factor of two). Used to measure a constant "
+             "brightness error in the resolve path; 0 disables.",
+             "Metal");
+
 DEFINE_bool(metal_use_heaps, true,
             "Use MTLHeap-backed texture allocations in Metal to reduce "
             "allocation overhead and fragmentation.",
@@ -718,6 +750,18 @@ bool MetalRenderTargetCache::Initialize() {
     XELOGE("MetalRenderTargetCache: No Metal device available");
     return false;
   }
+  XELOGI(
+      "MetalRenderTargetCache: runtime paths direct_host_resolve={} "
+      "(requested={}) "
+      "transfer_in_draw_pass={} fast_divmod={} native_stencil={} "
+      "msaa_sample_id={}",
+      !cvars::metal_disable_broken_optimizations &&
+          ::cvars::metal_direct_host_resolve,
+      ::cvars::metal_direct_host_resolve,
+      ::cvars::metal_transfer_in_draw_pass,
+      ::cvars::metal_transfer_fast_divmod,
+      ::cvars::metal_transfer_native_stencil_output,
+      ::cvars::metal_transfer_msaa_sample_id);
 
   // 2x msaa and unorm16 support virtually guarunteed as minimum OS target /
   // Metal version currently is MacOS 15 / Metal 3
@@ -736,9 +780,10 @@ bool MetalRenderTargetCache::Initialize() {
     size_t min_heap_bytes = std::max<int32_t>(0, ::cvars::metal_heap_min_bytes);
     render_target_heap_pool_ = std::make_unique<MetalHeapPool>(
         device_, MTL::StorageModePrivate, min_heap_bytes, "XeniaRT");
-    render_target_heap_pool_->SetHeapCreatedCallback([this](MTL::Heap* heap) {
-      command_processor_.AddResidencySetHeap(heap);
-    });
+    render_target_heap_pool_->SetHeapCreatedCallback(
+        [this](MTL::Heap* heap) {
+          command_processor_.AddResidencySetHeap(heap);
+        });
   }
 
   // Create the EDRAM buffer.
@@ -754,7 +799,8 @@ bool MetalRenderTargetCache::Initialize() {
                               size_t(xenos::kEdramTileHeightSamples) *
                               size_t(scale_x) * size_t(scale_y);
   const size_t edram_size_bytes = edram_dwords * sizeof(uint32_t);
-  const bool edram_cpu_visible = false;
+  const bool edram_cpu_visible =
+      cvars::edram_float10_stats || cvars::metal_resolve_pair_stats;
   const MTL::ResourceOptions edram_storage_mode =
       edram_cpu_visible ? MTL::ResourceStorageModeShared
                         : MTL::ResourceStorageModePrivate;
@@ -1678,6 +1724,8 @@ void MetalRenderTargetCache::ClearCache() {
   }
   current_depth_target_ = nullptr;
   MarkRenderPassDescriptorDirty();
+  // The base ClearCache below may delete the render targets these point to.
+  cached_render_pass_descriptor_pending_clears_.fill(nullptr);
 
   dummy_color_target_owner_.reset();
   dummy_color_target_ = nullptr;
@@ -1695,6 +1743,20 @@ void MetalRenderTargetCache::BeginFrame() {
   RenderTargetCache::BeginFrame();
 }
 
+void MetalRenderTargetCache::LogEdramFloat10Stats(
+    const draw_util::ResolveInfo& resolve_info, uint32_t dump_base) {
+  if (!edram_buffer_) {
+    return;
+  }
+  // Reads whatever the previous submission left behind rather than
+  // synchronizing, which is accurate enough to compare magnitudes.
+  size_t total_dwords = size_t(edram_buffer_->length()) / sizeof(uint32_t);
+  RenderTargetCache::LogEdramFloat10Stats(
+      resolve_info, dump_base,
+      reinterpret_cast<const uint32_t*>(edram_buffer_->contents()),
+      total_dwords);
+}
+
 MTL::ComputePipelineState* MetalRenderTargetCache::GetResolvePipeline(
     draw_util::ResolveCopyShaderIndex copy_shader, bool scaled) const {
   size_t scaled_index = scaled ? 1u : 0u;
@@ -1710,7 +1772,8 @@ MTL::ComputePipelineState* MetalRenderTargetCache::GetResolvePipeline(
 }
 
 bool MetalRenderTargetCache::Update(
-    bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
+    bool is_rasterization_done,
+    reg::RB_DEPTHCONTROL normalized_depth_control,
     uint32_t normalized_color_mask, const Shader& vertex_shader) {
   // Pending draw-pass transfers are ownership-visible already. If control
   // reaches another RT update before the command processor encoded them,
@@ -2831,7 +2894,12 @@ MTL::PixelFormat MetalRenderTargetCache::GetColorResourcePixelFormat(
                                              : MTL::PixelFormatRGBA8Unorm;
     case xenos::ColorRenderTargetFormat::k_2_10_10_10:
     case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10:
-      return MTL::PixelFormatRGB10A2Unorm;
+      // Match the Vulkan FBO workaround. Native RGB10A2 host storage changes
+      // fixed-function blending for titles that use this format heavily (Forza
+      // Horizon gameplay) and causes progressive over-brightening / washed-out
+      // pastel corruption. Store as RGBA8 and re-pack to 10:10:10:2 on EDRAM
+      // dump via kColorRGB10A2Unorm.
+      return MTL::PixelFormatRGBA8Unorm;
     case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
     case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16:
       // Match D3D12 behavior: store as RGBA16F and pack to float10 on dump.
@@ -2971,6 +3039,8 @@ MTL::RenderPassDescriptor* MetalRenderTargetCache::GetRenderPassDescriptor(
   cached_render_pass_descriptor_fallback_depth_required_ =
       fallback_depth_attachment_required;
   render_pass_descriptor_dirty_ = false;
+  ++render_pass_descriptor_build_id_;
+  cached_render_pass_descriptor_pending_clears_.fill(nullptr);
 
   AttachmentPlan attachment_plan;
   if (!BuildCurrentAttachmentPlan(expected_sample_count, attachment_plan)) {
@@ -2998,8 +3068,10 @@ MTL::RenderPassDescriptor* MetalRenderTargetCache::GetRenderPassDescriptor(
     SetAttachmentLoadStoreActions(depth_attachment, depth_load_store);
     if (depth_needs_clear) {
       depth_attachment->setClearDepth(GetDepthTargetClearDepth());
-      depth_plan.render_target->SetNeedsInitialClear(false);
-      MarkRenderPassDescriptorDirty();
+      // Consumed only when an encoder is actually created from this
+      // descriptor - see ConsumeRenderPassDescriptorClears.
+      cached_render_pass_descriptor_pending_clears_[0] =
+          depth_plan.render_target;
     }
 
     // If the depth texture includes stencil, bind the same texture to the
@@ -3044,8 +3116,8 @@ MTL::RenderPassDescriptor* MetalRenderTargetCache::GetRenderPassDescriptor(
       if (color_needs_clear) {
         color_attachment->setClearColor(
             MTL::ClearColor::Make(0.0, 0.0, 0.0, 0.0));
-        color_plan.render_target->SetNeedsInitialClear(false);
-        MarkRenderPassDescriptorDirty();
+        cached_render_pass_descriptor_pending_clears_[1 + i] =
+            color_plan.render_target;
       }
 
       has_any_color_target = true;
@@ -3201,9 +3273,32 @@ MTL::RenderPassDescriptor* MetalRenderTargetCache::GetRenderPassDescriptor(
     SetAttachmentLoadStoreActions(depth_attachment,
                                   GetTransientAttachmentLoadStoreActions());
     fallback_depth_texture->release();
+
   }
 
   return cached_render_pass_descriptor_;
+}
+
+void MetalRenderTargetCache::ConsumeRenderPassDescriptorClears(
+    MTL::RenderPassDescriptor* pass_descriptor) {
+  if (!pass_descriptor || pass_descriptor != cached_render_pass_descriptor_) {
+    return;
+  }
+  bool any_consumed = false;
+  for (MetalRenderTarget*& render_target :
+       cached_render_pass_descriptor_pending_clears_) {
+    if (!render_target) {
+      continue;
+    }
+    render_target->SetNeedsInitialClear(false);
+    render_target = nullptr;
+    any_consumed = true;
+  }
+  if (any_consumed) {
+    // The cached descriptor still has clear load actions baked in; the next
+    // pass must rebuild it so the cleared contents are loaded, not re-cleared.
+    MarkRenderPassDescriptorDirty();
+  }
 }
 
 bool MetalRenderTargetCache::IsRenderPassDescriptorCompatible(
@@ -3217,8 +3312,7 @@ bool MetalRenderTargetCache::IsRenderPassDescriptorCompatible(
     return true;
   }
   return IsRenderPassDescriptorCompatibleSlow(
-      pass_descriptor, expected_sample_count,
-      fallback_depth_attachment_required);
+      pass_descriptor, expected_sample_count, fallback_depth_attachment_required);
 }
 
 bool MetalRenderTargetCache::IsRenderPassDescriptorCompatibleSlow(
@@ -3364,7 +3458,7 @@ double MetalRenderTargetCache::GetDepthTargetClearDepth() const {
 void MetalRenderTargetCache::DumpRenderTargets(
     uint32_t dump_base, uint32_t dump_row_length_used, uint32_t dump_rows,
     uint32_t dump_pitch, MTL::CommandBuffer* command_buffer,
-    const char* encoder_label) {
+    const char* encoder_label, MTL::ComputeCommandEncoder* encoder) {
   assert_true(GetPath() == Path::kHostRenderTargets);
 
   XELOGGPU(
@@ -3410,30 +3504,38 @@ void MetalRenderTargetCache::DumpRenderTargets(
     uint32_t padding;
   };
 
-  ScopedAutoreleasePool autorelease_pool;
+  const bool owns_encoder = encoder == nullptr;
+  // Local pool only when this function creates and ends the encoder itself.
+  std::optional<ScopedAutoreleasePool> autorelease_pool;
+  if (owns_encoder) {
+    autorelease_pool.emplace();
+  }
   bool standalone = false;
   MTL::CommandBuffer* cmd = command_buffer;
-  if (!cmd) {
-    cmd = command_processor_.CreateStandaloneTransferCommandBuffer(
-        "XeniaCB reason=rt-dump");
+  if (owns_encoder) {
     if (!cmd) {
-      XELOGE("MetalRenderTargetCache::DumpRenderTargets: no command buffer");
+      cmd = command_processor_.CreateStandaloneTransferCommandBuffer(
+          "XeniaCB reason=rt-dump");
+      if (!cmd) {
+        XELOGE("MetalRenderTargetCache::DumpRenderTargets: no command buffer");
+        return;
+      }
+      standalone = true;
+    }
+    EndSharedMemoryUploadBlitEncoderForCommandBuffer(command_processor_, cmd);
+    encoder = cmd->computeCommandEncoder();
+    if (!encoder) {
+      XELOGE("MetalRenderTargetCache::DumpRenderTargets: no compute encoder");
+      if (standalone) {
+        cmd->release();
+      }
       return;
     }
-    standalone = true;
+    SetEncoderLabel(encoder,
+                    encoder_label ? encoder_label : "XeniaEDRAMDumpEncoder");
   }
+  assert_not_null(encoder);
 
-  EndSharedMemoryUploadBlitEncoderForCommandBuffer(command_processor_, cmd);
-  MTL::ComputeCommandEncoder* encoder = cmd->computeCommandEncoder();
-  if (!encoder) {
-    XELOGE("MetalRenderTargetCache::DumpRenderTargets: no compute encoder");
-    if (standalone) {
-      cmd->release();
-    }
-    return;
-  }
-  SetEncoderLabel(encoder,
-                  encoder_label ? encoder_label : "XeniaEDRAMDumpEncoder");
   PushEncoderDebugGroup(
       encoder,
       fmt::format("{} base={} rows={} pitch={}",
@@ -3615,6 +3717,10 @@ void MetalRenderTargetCache::DumpRenderTargets(
   }
 
   encoder->popDebugGroup();
+  if (!owns_encoder) {
+    // Caller owns the encoder (dump+copy reuse within Resolve).
+    return;
+  }
   encoder->endEncoding();
   if (standalone) {
     command_processor_.CommitStandaloneAndWait(cmd);
@@ -3904,6 +4010,7 @@ MTL::RenderPipelineState* MetalRenderTargetCache::GetOrCreateEdramLoadPipeline(
 bool MetalRenderTargetCache::PrepareResolvePlan(Memory& memory,
                                                 ResolvePlan& plan_out) {
   plan_out = ResolvePlan();
+  ++telemetry_.resolve_plan.total;
   const RegisterFile& regs = register_file();
 
   // Fixed16 formats may be truncated to -1..1 when backed by SNORM.
@@ -3919,6 +4026,7 @@ bool MetalRenderTargetCache::PrepareResolvePlan(Memory& memory,
                                  draw_resolution_scale_x(),
                                  draw_resolution_scale_y(), fixed_rg16_trunc,
                                  fixed_rgba16_trunc, plan_out.resolve_info)) {
+    ++telemetry_.resolve_plan.invalid;
     XELOGE("MetalRenderTargetCache::Resolve: GetResolveInfo failed");
     return false;
   }
@@ -3928,11 +4036,21 @@ bool MetalRenderTargetCache::PrepareResolvePlan(Memory& memory,
   plan_out.noop =
       !resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8;
   if (plan_out.noop) {
+    ++telemetry_.resolve_plan.noop;
     return true;
   }
   plan_out.needs_copy_export = resolve_info.copy_dest_extent_length != 0;
   plan_out.needs_resolve_clear =
       resolve_info.IsClearingDepth() || resolve_info.IsClearingColor();
+  if (plan_out.needs_copy_export && plan_out.needs_resolve_clear) {
+    ++telemetry_.resolve_plan.copy_and_clear;
+  } else if (plan_out.needs_copy_export) {
+    ++telemetry_.resolve_plan.copy_only;
+  } else if (plan_out.needs_resolve_clear) {
+    ++telemetry_.resolve_plan.clear_only;
+  } else {
+    ++telemetry_.resolve_plan.neither;
+  }
   // TODO (xenios-jp): Add a queued resolve-clear system for clear-only resolves
   // that can be materialized before the next observer. Full clears could become
   // descriptor-time loadActionClear in the next render pass, avoiding an
@@ -3947,6 +4065,105 @@ bool MetalRenderTargetCache::PrepareResolvePlan(Memory& memory,
     plan_out.written_length = resolve_info.copy_dest_extent_length;
   }
   return true;
+}
+
+// Compares the resolve destination against the EDRAM source transformed by
+// the expected resolve math (saturate(7e3 * 2^exp_bias)), per channel. Runs
+// from a command-buffer completion handler, so both regions reflect this
+// resolve's own output. `frac` accumulates the unsaturated fractional part,
+// which matches the observed destination if the pack wraps instead of
+// clipping.
+struct MetalResolvePairSample {
+  const uint32_t* edram;
+  size_t edram_dwords;
+  const uint32_t* dest;
+  size_t dest_dwords;
+  uint32_t edram_begin_dword;
+  int32_t exp_bias;
+  xenos::ColorFormat dest_format;
+  uint32_t endian;
+  uint32_t standalone;
+  uint32_t index;
+};
+
+static void LogMetalResolvePairSample(const MetalResolvePairSample& s) {
+  uint32_t channel_shift;
+  uint32_t channel_mask;
+  float channel_scale;
+  switch (s.dest_format) {
+    case xenos::ColorFormat::k_2_10_10_10:
+      channel_shift = 10;
+      channel_mask = 0x3FFu;
+      channel_scale = 1.0f / 1023.0f;
+      break;
+    case xenos::ColorFormat::k_8_8_8_8:
+      channel_shift = 8;
+      channel_mask = 0xFFu;
+      channel_scale = 1.0f / 255.0f;
+      break;
+    default:
+      return;
+  }
+  constexpr size_t kMaxDwords = 4096;
+  size_t src_count =
+      s.edram_begin_dword < s.edram_dwords
+          ? std::min(kMaxDwords, s.edram_dwords - s.edram_begin_dword)
+          : 0;
+  size_t n = std::min(src_count, std::min(s.dest_dwords, kMaxDwords));
+  if (!n) {
+    return;
+  }
+  const float scale = std::ldexp(1.0f, s.exp_bias);
+  double sum_exp[3] = {};
+  double sum_obs[3] = {};
+  double sum_frac[3] = {};
+  uint32_t clip_exp[3] = {};
+  uint32_t clip_obs[3] = {};
+  const xenos::Endian dest_endian = xenos::Endian(s.endian);
+  for (size_t i = 0; i < n; ++i) {
+    uint32_t src_packed = s.edram[s.edram_begin_dword + i];
+    uint32_t dest_packed = xenos::GpuSwap(s.dest[i], dest_endian);
+    for (uint32_t c = 0; c < 3; ++c) {
+      float value =
+          xenos::Float7e3To32((src_packed >> (c * 10)) & 0x3FFu) * scale;
+      float saturated = std::min(value, 1.0f);
+      sum_exp[c] += saturated;
+      sum_frac[c] += value - std::floor(value);
+      if (saturated >= 1.0f) {
+        ++clip_exp[c];
+      }
+      uint32_t raw = (dest_packed >> (c * channel_shift)) & channel_mask;
+      float observed = float(raw) * channel_scale;
+      sum_obs[c] += observed;
+      if (raw == channel_mask) {
+        ++clip_obs[c];
+      }
+    }
+  }
+  double inv_n = 1.0 / double(n);
+  double log2_ratio[3];
+  for (uint32_t c = 0; c < 3; ++c) {
+    double mean_exp = sum_exp[c] * inv_n;
+    double mean_obs = sum_obs[c] * inv_n;
+    log2_ratio[c] = mean_exp > 1e-6 && mean_obs > 1e-6
+                        ? std::log2(mean_obs / mean_exp)
+                        : 0.0;
+  }
+  uint32_t src_raw[2] = {s.edram[s.edram_begin_dword],
+                         s.edram[s.edram_begin_dword + 1]};
+  uint32_t dest_raw[2] = {s.dest[0], s.dest[1]};
+  XELOGI(
+      "ResolvePair[{}]: bias={} n={} st={} | exp={:.4f}/{:.4f}/{:.4f} "
+      "obs={:.4f}/{:.4f}/{:.4f} frac={:.4f}/{:.4f}/{:.4f} | "
+      "log2={:+.2f}/{:+.2f}/{:+.2f} clipE={}/{}/{} clipO={}/{}/{} | "
+      "src={:08X} {:08X} dest={:08X} {:08X}",
+      s.index, s.exp_bias, n, s.standalone, sum_exp[0] * inv_n,
+      sum_exp[1] * inv_n, sum_exp[2] * inv_n, sum_obs[0] * inv_n,
+      sum_obs[1] * inv_n, sum_obs[2] * inv_n, sum_frac[0] * inv_n,
+      sum_frac[1] * inv_n, sum_frac[2] * inv_n, log2_ratio[0], log2_ratio[1],
+      log2_ratio[2], clip_exp[0], clip_exp[1], clip_exp[2], clip_obs[0],
+      clip_obs[1], clip_obs[2], src_raw[0], src_raw[1], dest_raw[0],
+      dest_raw[1]);
 }
 
 bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
@@ -3990,7 +4207,35 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
           resolve_info.GetCopyShader(draw_resolution_scale_x(),
                                      draw_resolution_scale_y(), copy_constants,
                                      group_count_x, group_count_y);
-      bool direct_host_resolve_enabled = ::cvars::metal_direct_host_resolve;
+      int32_t debug_exp_bias_extra = cvars::metal_debug_resolve_exp_bias_extra;
+      if (cvars::metal_debug_resolve_msaa_compensate) {
+        switch (copy_constants.dest_relative.dest_coordinate_info
+                    .copy_sample_select) {
+          case xenos::CopySampleSelect::k01:
+          case xenos::CopySampleSelect::k23:
+            debug_exp_bias_extra -= 1;
+            break;
+          case xenos::CopySampleSelect::k0123:
+            debug_exp_bias_extra -= 2;
+            break;
+          default:
+            break;
+        }
+      }
+      if (debug_exp_bias_extra && !resolve_info.IsCopyingDepth()) {
+        int32_t biased =
+            int32_t(
+                copy_constants.dest_relative.dest_info.copy_dest_exp_bias) +
+            debug_exp_bias_extra;
+        biased = std::max(-32, std::min(31, biased));
+        copy_constants.dest_relative.dest_info.copy_dest_exp_bias = biased;
+      }
+      // Keep the compatibility override authoritative even if an older config
+      // file persisted metal_direct_host_resolve=true from before the unsafe
+      // optimization was disabled by default.
+      bool direct_host_resolve_enabled =
+          !cvars::metal_disable_broken_optimizations &&
+          ::cvars::metal_direct_host_resolve;
       bool direct_host_rt_candidate =
           direct_host_resolve_enabled &&
           IsResolveDirectHostRTCandidate(copy_shader);
@@ -4010,24 +4255,38 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
                                    written_length)) {
         copy_succeeded = true;
       } else {
-        DumpRenderTargets(dump_base, dump_row_length_used, dump_rows,
-                          dump_pitch, command_buffer,
-                          ResolveDumpEncoderLabel(direct_host_rt_candidate));
+        // Dump host RTs into EDRAM, then copy EDRAM→shared memory in the same
+        // compute encoder. Opening a fresh encoder for each stage was creating
+        // ~2× resolve compute encoders per frame (see Metal HUD
+        // XeniaEDRAMDumpResolveFallback + XeniaResolveCopyFallback) and large
+        // GPU bubbles between them.
+        //
+        // Destination prep / shared-memory residency can open a blit encoder,
+        // so all of that must finish before the dump compute encoder is
+        // created. Dump and copy then run back-to-back with no other encoders
+        // in between.
+        ScopedAutoreleasePool autorelease_pool;
+        bool standalone = false;
+        MTL::CommandBuffer* cmd = command_buffer;
+        if (!cmd) {
+          cmd = command_processor_.CreateStandaloneTransferCommandBuffer(
+              "XeniaCB reason=resolve-compute");
+          if (!cmd) {
+            XELOGE(
+                "MetalRenderTargetCache::Resolve: failed to get command "
+                "buffer for GPU path");
+          }
+          standalone = (cmd != nullptr);
+        }
+
+        if (cvars::edram_float10_stats) {
+          LogEdramFloat10Stats(resolve_info, dump_base);
+        }
 
         uint32_t dest_base = resolve_info.copy_dest_base;
-        uint32_t dest_local_start =
-            resolve_info.copy_dest_extent_start - dest_base;
-        uint32_t dest_local_end =
-            dest_local_start + resolve_info.copy_dest_extent_length;
-
         command_processor_.SetSwapDestSwap(
             dest_base, resolve_info.copy_dest_info.copy_dest_swap);
 
-        // For now, only apply the 8888 restriction to color resolves; depth
-        // resolves may use different destination formats.
-        uint32_t bytes_per_pixel = 4;
-
-        // Select the appropriate Metal pipeline for this shader.
         MTL::ComputePipelineState* pipeline =
             GetResolvePipeline(copy_shader, draw_resolution_scaled);
         if (draw_resolution_scaled && !pipeline) {
@@ -4040,113 +4299,180 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
           }
         }
 
-        if (pipeline && group_count_x && group_count_y) {
-          ResolveDestinationBuffer destination = {};
-          if (!PrepareResolveDestinationBuffer(
-                  resolve_info, draw_resolution_scaled, destination)) {
-            XELOGE(
-                "MetalRenderTargetCache::Resolve: failed to prepare resolve "
-                "destination for 0x{:08X} len {}",
-                resolve_info.copy_dest_extent_start,
-                resolve_info.copy_dest_extent_length);
-            return false;
+        ResolveDestinationBuffer destination = {};
+        if (!cmd || !pipeline || !group_count_x || !group_count_y) {
+          if (standalone && cmd) {
+            cmd->release();
+          }
+        } else if (!PrepareResolveDestinationBuffer(
+                       resolve_info, draw_resolution_scaled, destination)) {
+          XELOGE(
+              "MetalRenderTargetCache::Resolve: failed to prepare resolve "
+              "destination for 0x{:08X} len {}",
+              resolve_info.copy_dest_extent_start,
+              resolve_info.copy_dest_extent_length);
+          if (standalone) {
+            cmd->release();
+          }
+          return false;
+        } else {
+          if (cvars::resolve_dest_stats && !draw_resolution_scaled &&
+              destination.buffer) {
+            // Reads whatever the previous resolve to this region left behind
+            // rather than synchronizing, which is accurate enough to compare
+            // magnitudes, and matches what the EDRAM statistics report.
+            const uint8_t* shared_memory_contents =
+                static_cast<const uint8_t*>(destination.buffer->contents());
+            uint64_t shared_memory_length = destination.buffer->length();
+            uint64_t stats_begin = resolve_info.copy_dest_extent_start;
+            if (shared_memory_contents && stats_begin < shared_memory_length) {
+              size_t stats_dwords = std::min<uint64_t>(
+                  resolve_info.copy_dest_extent_length / sizeof(uint32_t),
+                  (shared_memory_length - stats_begin) / sizeof(uint32_t));
+              LogResolveDestStats(
+                  resolve_info,
+                  reinterpret_cast<const uint32_t*>(shared_memory_contents +
+                                                    stats_begin),
+                  stats_dwords);
+            }
           }
 
-          {
-            ScopedAutoreleasePool autorelease_pool;
-            bool standalone = false;
-            MTL::CommandBuffer* cmd = command_buffer;
-            if (!cmd) {
-              cmd = command_processor_.CreateStandaloneTransferCommandBuffer(
-                  "XeniaCB reason=resolve-compute");
-              if (!cmd) {
-                XELOGE(
-                    "MetalRenderTargetCache::Resolve: failed to get command "
-                    "buffer for GPU path");
-              }
-              standalone = (cmd != nullptr);
+          // Any shared-memory upload blit from destination prep must end
+          // before we open the resolve compute encoder.
+          EndSharedMemoryUploadBlitEncoderForCommandBuffer(command_processor_,
+                                                           cmd);
+
+          MTL::ComputeCommandEncoder* encoder = cmd->computeCommandEncoder();
+          if (!encoder) {
+            XELOGE(
+                "MetalRenderTargetCache::Resolve: failed to get compute "
+                "encoder for GPU path");
+            if (standalone) {
+              cmd->release();
             }
-            if (cmd) {
-              EndSharedMemoryUploadBlitEncoderForCommandBuffer(
-                  command_processor_, cmd);
-              MTL::ComputeCommandEncoder* encoder =
-                  cmd->computeCommandEncoder();
-              if (!encoder) {
-                XELOGE(
-                    "MetalRenderTargetCache::Resolve: failed to get compute "
-                    "encoder for GPU path");
-                if (standalone) {
-                  cmd->release();
-                }
-              } else {
-                SetEncoderLabel(
-                    encoder, ResolveCopyEncoderLabel(direct_host_rt_candidate));
-                PushEncoderDebugGroup(
-                    encoder,
-                    fmt::format(
-                        "{} shader=\"{}\" direct_host_rt_candidate={} "
-                        "source=edram_buffer dest={}",
-                        ResolveCopyEncoderLabel(direct_host_rt_candidate),
-                        copy_shader_info.debug_name,
-                        direct_host_rt_candidate ? 1 : 0,
-                        draw_resolution_scaled ? "scaled_resolve_memory"
-                                               : "shared_memory"));
-                encoder->setComputePipelineState(pipeline);
+          } else {
+            SetEncoderLabel(encoder,
+                            ResolveCopyEncoderLabel(direct_host_rt_candidate));
+            DumpRenderTargets(dump_base, dump_row_length_used, dump_rows,
+                              dump_pitch, cmd,
+                              ResolveDumpEncoderLabel(direct_host_rt_candidate),
+                              encoder);
 
-                // Buffer 0: push constants
-                if (draw_resolution_scaled) {
-                  encoder->setBytes(&copy_constants.dest_relative,
-                                    sizeof(copy_constants.dest_relative), 0);
-                } else {
-                  encoder->setBytes(&copy_constants, sizeof(copy_constants), 0);
-                }
+            PushEncoderDebugGroup(
+                encoder,
+                fmt::format(
+                    "{} shader=\"{}\" direct_host_rt_candidate={} "
+                    "source=edram_buffer dest={}",
+                    ResolveCopyEncoderLabel(direct_host_rt_candidate),
+                    copy_shader_info.debug_name,
+                    direct_host_rt_candidate ? 1 : 0,
+                    draw_resolution_scaled ? "scaled_resolve_memory"
+                                           : "shared_memory"));
+            encoder->setComputePipelineState(pipeline);
 
-                // Buffer 1: destination memory (shared or scaled resolve).
-                encoder->setBuffer(destination.buffer, destination.offset, 1);
+            // Buffer 0: push constants
+            if (draw_resolution_scaled) {
+              encoder->setBytes(&copy_constants.dest_relative,
+                                sizeof(copy_constants.dest_relative), 0);
+            } else {
+              encoder->setBytes(&copy_constants, sizeof(copy_constants), 0);
+            }
 
-                // Buffer 2: EDRAM source buffer.
-                encoder->setBuffer(edram_buffer_, 0, 2);
-                encoder->useResource(destination.buffer,
-                                     MTL::ResourceUsageWrite);
-                encoder->useResource(edram_buffer_, MTL::ResourceUsageRead);
+            // Buffer 1: destination memory (shared or scaled resolve).
+            encoder->setBuffer(destination.buffer, destination.offset, 1);
 
-                encoder->dispatchThreadgroups(
-                    MTL::Size::Make(group_count_x, group_count_y, 1),
-                    MTL::Size::Make(8, 8, 1));
+            // Buffer 2: EDRAM source buffer.
+            encoder->setBuffer(edram_buffer_, 0, 2);
+            encoder->useResource(destination.buffer, MTL::ResourceUsageWrite);
+            encoder->useResource(edram_buffer_, MTL::ResourceUsageRead);
 
-                if (!draw_resolution_scaled) {
-                  command_processor_.MarkSharedMemoryComputeWritePending(
-                      resolve_info.copy_dest_extent_start,
-                      resolve_info.copy_dest_extent_length, encoder);
-                  if (auto* shared_memory =
-                          command_processor_.shared_memory()) {
-                    shared_memory->MarkGpuAccess(
-                        resolve_info.copy_dest_extent_start,
-                        resolve_info.copy_dest_extent_length,
-                        command_processor_.GetCurrentSubmission());
-                  }
-                }
+            encoder->dispatchThreadgroups(
+                MTL::Size::Make(group_count_x, group_count_y, 1),
+                MTL::Size::Make(8, 8, 1));
 
-                encoder->popDebugGroup();
-                encoder->endEncoding();
-                if (standalone) {
-                  command_processor_.CommitStandaloneAndWait(cmd);
-                }
-
-                written_address = resolve_plan.written_address;
-                written_length = resolve_plan.written_length;
-
-                // Mark the range as resolved in the texture cache so that any
-                // textures overlapping this range will be reloaded from the
-                // updated shared memory. This matches D3D12/Vulkan behavior.
-                if (auto* tex_cache = command_processor_.texture_cache()) {
-                  tex_cache->MarkRangeAsResolved(written_address,
-                                                 written_length);
-                }
-
-                copy_succeeded = true;
+            if (!draw_resolution_scaled) {
+              command_processor_.MarkSharedMemoryComputeWritePending(
+                  resolve_info.copy_dest_extent_start,
+                  resolve_info.copy_dest_extent_length, encoder);
+              if (auto* shared_memory = command_processor_.shared_memory()) {
+                shared_memory->MarkGpuAccess(
+                    resolve_info.copy_dest_extent_start,
+                    resolve_info.copy_dest_extent_length,
+                    command_processor_.GetCurrentSubmission());
               }
             }
+
+            encoder->popDebugGroup();
+            encoder->endEncoding();
+
+            if (cvars::metal_resolve_pair_stats && !draw_resolution_scaled &&
+                !resolve_info.IsCopyingDepth() &&
+                xenos::ColorRenderTargetFormat(
+                    resolve_info.color_edram_info.format) ==
+                    xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT &&
+                edram_buffer_->storageMode() != MTL::StorageModePrivate &&
+                destination.buffer &&
+                destination.buffer->storageMode() !=
+                    MTL::StorageModePrivate) {
+              static std::atomic<uint32_t> pair_sample_counter{0};
+              if ((pair_sample_counter.fetch_add(1,
+                                                 std::memory_order_relaxed) %
+                   256) == 0) {
+                constexpr size_t kEdramTileDwords =
+                    size_t(xenos::kEdramTileWidthSamples) *
+                    size_t(xenos::kEdramTileHeightSamples);
+                MetalResolvePairSample sample = {};
+                sample.edram =
+                    static_cast<const uint32_t*>(edram_buffer_->contents());
+                sample.edram_dwords =
+                    size_t(edram_buffer_->length()) / sizeof(uint32_t);
+                uint64_t dest_begin = resolve_info.copy_dest_extent_start;
+                uint64_t dest_length = destination.buffer->length();
+                if (dest_begin < dest_length) {
+                  sample.dest = reinterpret_cast<const uint32_t*>(
+                      static_cast<const uint8_t*>(
+                          destination.buffer->contents()) +
+                      dest_begin);
+                  sample.dest_dwords =
+                      std::min<uint64_t>(resolve_info.copy_dest_extent_length,
+                                         dest_length - dest_begin) /
+                      sizeof(uint32_t);
+                  sample.edram_begin_dword =
+                      dump_base * uint32_t(kEdramTileDwords);
+                  sample.exp_bias =
+                      int32_t(resolve_info.copy_dest_info.copy_dest_exp_bias);
+                  sample.dest_format =
+                      resolve_info.copy_dest_info.copy_dest_format;
+                  sample.endian =
+                      uint32_t(resolve_info.copy_dest_info.copy_dest_endian);
+                  sample.standalone = standalone ? 1u : 0u;
+                  sample.index =
+                      pair_sample_counter.load(std::memory_order_relaxed) /
+                      256;
+                  cmd->addCompletedHandler([sample](MTL::CommandBuffer*) {
+                    LogMetalResolvePairSample(sample);
+                  });
+                }
+              }
+            }
+
+            if (standalone) {
+              command_processor_.CommitStandaloneAndWait(cmd);
+            }
+
+            written_address = resolve_plan.written_address;
+            written_length = resolve_plan.written_length;
+
+            // Mark the range as resolved in the texture cache so that any
+            // textures overlapping this range will be reloaded from the
+            // updated shared memory. This matches D3D12/Vulkan behavior.
+            if (auto* tex_cache = command_processor_.texture_cache()) {
+              tex_cache->MarkRangeAsResolved(
+                  written_address, written_length,
+                  TextureCache::ResolveProvenanceSource::kRenderTarget);
+            }
+
+            copy_succeeded = true;
           }
         }
       }
@@ -4190,6 +4516,95 @@ bool MetalRenderTargetCache::Resolve(Memory& memory, uint32_t& written_address,
       "MetalRenderTargetCache::Resolve: no valid GPU resolve shader / pipeline "
       "for this configuration");
   return false;
+}
+
+bool MetalRenderTargetCache::GetResolveClearLoadActionValues(
+    RenderTargetKey dest_key, uint64_t clear_value,
+    MTL::ClearColor& clear_color_out, double& clear_depth_out,
+    uint32_t& clear_stencil_out) const {
+  if (dest_key.is_depth) {
+    uint32_t depth_guest_clear_value = (uint32_t(clear_value) >> 8) & 0xFFFFFF;
+    switch (dest_key.GetDepthFormat()) {
+      case xenos::DepthRenderTargetFormat::kD24S8:
+        clear_depth_out = xenos::UNorm24To32(depth_guest_clear_value);
+        break;
+      case xenos::DepthRenderTargetFormat::kD24FS8:
+        // Taking [0, 2) -> [0, 1) remapping into account.
+        clear_depth_out = xenos::Float20e4To32(depth_guest_clear_value) * 0.5f;
+        break;
+      default:
+        return false;
+    }
+    clear_stencil_out = uint32_t(clear_value) & 0xFF;
+    return true;
+  }
+  float color[4] = {};
+  bool clear_via_drawing = false;
+  switch (dest_key.GetColorFormat()) {
+    case xenos::ColorRenderTargetFormat::k_8_8_8_8: {
+      for (uint32_t j = 0; j < 4; ++j) {
+        color[j] = ((clear_value >> (j * 8)) & 0xFF) * (1.0f / 0xFF);
+      }
+    } break;
+    case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA: {
+      for (uint32_t j = 0; j < 4; ++j) {
+        color[j] = ((clear_value >> (j * 8)) & 0xFF) * (1.0f / 0xFF);
+      }
+      if (gamma_render_target_as_unorm16_) {
+        for (uint32_t j = 0; j < 3; ++j) {
+          color[j] = xenos::PWLGammaToLinear(color[j]);
+        }
+      }
+    } break;
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10: {
+      for (uint32_t j = 0; j < 3; ++j) {
+        color[j] = ((clear_value >> (j * 10)) & 0x3FF) * (1.0f / 0x3FF);
+      }
+      color[3] = ((clear_value >> 30) & 0x3) * (1.0f / 0x3);
+    } break;
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16: {
+      for (uint32_t j = 0; j < 3; ++j) {
+        color[j] = xenos::Float7e3To32((clear_value >> (j * 10)) & 0x3FF);
+      }
+      color[3] = ((clear_value >> 30) & 0x3) * (1.0f / 0x3);
+    } break;
+    case xenos::ColorRenderTargetFormat::k_16_16:
+    case xenos::ColorRenderTargetFormat::k_16_16_FLOAT: {
+      for (uint32_t j = 0; j < 2; ++j) {
+        color[j] = float((clear_value >> (j * 16)) & 0xFFFF);
+      }
+    } break;
+    case xenos::ColorRenderTargetFormat::k_16_16_16_16:
+    case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT: {
+      for (uint32_t j = 0; j < 4; ++j) {
+        color[j] = float((clear_value >> (j * 16)) & 0xFFFF);
+      }
+    } break;
+    case xenos::ColorRenderTargetFormat::k_32_FLOAT: {
+      color[0] = float(uint32_t(clear_value));
+      if (uint64_t(color[0]) != uint32_t(clear_value)) {
+        clear_via_drawing = true;
+      }
+    } break;
+    case xenos::ColorRenderTargetFormat::k_32_32_FLOAT: {
+      color[0] = float(uint32_t(clear_value));
+      color[1] = float(uint32_t(clear_value >> 32));
+      if (uint64_t(color[0]) != uint32_t(clear_value) ||
+          uint64_t(color[1]) != uint32_t(clear_value >> 32)) {
+        clear_via_drawing = true;
+      }
+    } break;
+  }
+  bool clear_is_uint = false;
+  GetColorOwnershipTransferPixelFormat(dest_key.GetColorFormat(),
+                                       &clear_is_uint);
+  if (clear_is_uint || clear_via_drawing) {
+    return false;
+  }
+  clear_color_out = MTL::ClearColor(color[0], color[1], color[2], color[3]);
+  return true;
 }
 
 bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
@@ -4404,6 +4819,136 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
     }
   }
 
+  // When one resolve clears both a depth and a color render target, and both
+  // clears can ride clear load actions (which write "a value to every pixel
+  // in the attachment at the start of the render pass" per Apple's
+  // MTLLoadAction.clear documentation), both attachments can be cleared by a
+  // single render pass instead of two single-attachment passes - on
+  // tile-based GPUs each pass is a full tile load/store round trip.
+  // Fully-covering clears never have transfer rectangles (the clear rectangle
+  // is cut out of them), so this pass has no draws.
+  std::array<bool, 1 + xenos::kMaxColorRenderTargets>
+      resolve_clear_done_via_merged_pass = {};
+  if (resolve_clear_needed && !use_active_render_encoder &&
+      !cvars::metal_disable_broken_optimizations &&
+      ::cvars::metal_resolve_clear_via_load_action) {
+    uint32_t merged_clear_depth_index = UINT32_MAX;
+    uint32_t merged_clear_color_index = UINT32_MAX;
+    MTL::Texture* merged_clear_depth_texture = nullptr;
+    MTL::Texture* merged_clear_color_texture = nullptr;
+    MTL::ClearColor merged_clear_color = MTL::ClearColor(0.0, 0.0, 0.0, 0.0);
+    double merged_clear_depth = 1.0;
+    uint32_t merged_clear_stencil = 0;
+    for (uint32_t i = 0; i < render_target_count; ++i) {
+      RenderTarget* dest_rt = render_targets[i];
+      if (!dest_rt) {
+        continue;
+      }
+      const std::vector<TransferRectanglePlan>* target_transfer_rectangles =
+          transfer_rectangle_plans[i];
+      if (target_transfer_rectangles && !target_transfer_rectangles->empty()) {
+        continue;
+      }
+      auto* dest_metal_rt = static_cast<MetalRenderTarget*>(dest_rt);
+      RenderTargetKey dest_key = dest_metal_rt->key();
+      MTL::Texture* dest_texture = dest_key.is_depth
+                                       ? dest_metal_rt->texture()
+                                       : dest_metal_rt->transfer_texture();
+      if (!dest_texture) {
+        continue;
+      }
+      // The clear rectangle must cover every pixel of the destination, since
+      // the load action clears the entire attachment.
+      if (resolve_clear_rectangle->x_pixels ||
+          resolve_clear_rectangle->y_pixels ||
+          resolve_clear_rectangle->width_pixels * scale_x <
+              uint32_t(dest_texture->width()) ||
+          resolve_clear_rectangle->height_pixels * scale_y <
+              uint32_t(dest_texture->height())) {
+        continue;
+      }
+      MTL::ClearColor load_action_clear_color =
+          MTL::ClearColor(0.0, 0.0, 0.0, 0.0);
+      double load_action_clear_depth = 1.0;
+      uint32_t load_action_clear_stencil = 0;
+      if (!GetResolveClearLoadActionValues(
+              dest_key, render_target_resolve_clear_values[i],
+              load_action_clear_color, load_action_clear_depth,
+              load_action_clear_stencil)) {
+        continue;
+      }
+      if (dest_key.is_depth) {
+        if (merged_clear_depth_index == UINT32_MAX) {
+          merged_clear_depth_index = i;
+          merged_clear_depth_texture = dest_texture;
+          merged_clear_depth = load_action_clear_depth;
+          merged_clear_stencil = load_action_clear_stencil;
+        }
+      } else {
+        if (merged_clear_color_index == UINT32_MAX) {
+          merged_clear_color_index = i;
+          merged_clear_color_texture = dest_texture;
+          merged_clear_color = load_action_clear_color;
+        }
+      }
+    }
+    // Attachments of one render pass must have matching dimensions and sample
+    // counts; resolve clear destinations share the pitch and MSAA mode, so
+    // this normally holds - fall back to per-target passes otherwise.
+    if (merged_clear_depth_index != UINT32_MAX &&
+        merged_clear_color_index != UINT32_MAX &&
+        merged_clear_depth_texture->width() ==
+            merged_clear_color_texture->width() &&
+        merged_clear_depth_texture->height() ==
+            merged_clear_color_texture->height() &&
+        merged_clear_depth_texture->sampleCount() ==
+            merged_clear_color_texture->sampleCount()) {
+      MTL::RenderPassDescriptor* merged_clear_pass =
+          MTL::RenderPassDescriptor::renderPassDescriptor();
+      auto* color_attachment =
+          merged_clear_pass->colorAttachments()->object(0);
+      color_attachment->setTexture(merged_clear_color_texture);
+      color_attachment->setLoadAction(MTL::LoadActionClear);
+      color_attachment->setStoreAction(MTL::StoreActionStore);
+      color_attachment->setClearColor(merged_clear_color);
+      auto* depth_attachment = merged_clear_pass->depthAttachment();
+      depth_attachment->setTexture(merged_clear_depth_texture);
+      depth_attachment->setLoadAction(MTL::LoadActionClear);
+      depth_attachment->setStoreAction(MTL::StoreActionStore);
+      depth_attachment->setClearDepth(merged_clear_depth);
+      MTL::PixelFormat merged_clear_depth_format =
+          merged_clear_depth_texture->pixelFormat();
+      if (merged_clear_depth_format == MTL::PixelFormatDepth32Float_Stencil8 ||
+          merged_clear_depth_format == MTL::PixelFormatDepth24Unorm_Stencil8) {
+        auto* stencil_attachment = merged_clear_pass->stencilAttachment();
+        stencil_attachment->setTexture(merged_clear_depth_texture);
+        stencil_attachment->setLoadAction(MTL::LoadActionClear);
+        stencil_attachment->setStoreAction(MTL::StoreActionStore);
+        stencil_attachment->setClearStencil(merged_clear_stencil);
+      }
+      EndSharedMemoryUploadBlitEncoderForCommandBuffer(command_processor_, cmd);
+      MTL::RenderCommandEncoder* merged_clear_encoder =
+          cmd->renderCommandEncoder(merged_clear_pass);
+      if (merged_clear_encoder) {
+        SetEncoderLabel(merged_clear_encoder, "XeniaResolveClearEncoder");
+        // The clear load actions perform all the work of this pass.
+        merged_clear_encoder->endEncoding();
+        auto consume_merged_clear = [&](uint32_t index) {
+          auto* merged_metal_rt =
+              static_cast<MetalRenderTarget*>(render_targets[index]);
+          if (merged_metal_rt->needs_initial_clear()) {
+            merged_metal_rt->SetNeedsInitialClear(false);
+            MarkRenderPassDescriptorDirty();
+          }
+          resolve_clear_done_via_merged_pass[index] = true;
+        };
+        consume_merged_clear(merged_clear_depth_index);
+        consume_merged_clear(merged_clear_color_index);
+        ++telemetry_.resolve_clear.load_action_merged_passes;
+      }
+    }
+  }
+
   for (uint32_t i = 0; i < render_target_count; ++i) {
     RenderTarget* dest_rt = render_targets[i];
     if (!dest_rt) {
@@ -4414,7 +4959,7 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
     const std::vector<TransferRectanglePlan>* target_transfer_rectangles =
         transfer_rectangle_plans[i];
     if ((!target_transfer_rectangles || target_transfer_rectangles->empty()) &&
-        !resolve_clear_needed) {
+        (!resolve_clear_needed || resolve_clear_done_via_merged_pass[i])) {
       continue;
     }
 
@@ -4700,114 +5245,23 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
           is_full_target_rectangle(*resolve_clear_rectangle);
     }
 
-    bool resolve_clear_via_load_action = false;
+    // A clear that covers every pixel of the destination can be performed by
+    // the pass's clear load action instead of a clear draw - per Apple's
+    // MTLLoadAction.clear documentation, "the GPU writes a value to every
+    // pixel in the attachment at the start of the render pass". The clear
+    // rectangle is cut out of the transfer rectangles, so a fully-covering
+    // clear also implies this pass has no transfer draws and the load action
+    // is its only work.
     MTL::ClearColor resolve_clear_color = MTL::ClearColor(0.0, 0.0, 0.0, 0.0);
     double resolve_clear_depth = 1.0;
     uint32_t resolve_clear_stencil = 0;
-    if (resolve_clear_needed && resolve_clear_fully_overwrites_target) {
-      const uint64_t clear_value = render_target_resolve_clear_values[i];
-      if (dest_is_depth) {
-        uint32_t depth_guest_clear_value =
-            (uint32_t(clear_value) >> 8) & 0xFFFFFF;
-        switch (dest_key.GetDepthFormat()) {
-          case xenos::DepthRenderTargetFormat::kD24S8:
-            resolve_clear_depth = xenos::UNorm24To32(depth_guest_clear_value);
-            resolve_clear_via_load_action = true;
-            break;
-          case xenos::DepthRenderTargetFormat::kD24FS8:
-            resolve_clear_depth =
-                xenos::Float20e4To32(depth_guest_clear_value) * 0.5f;
-            resolve_clear_via_load_action = true;
-            break;
-        }
-        resolve_clear_stencil = uint32_t(clear_value) & 0xFF;
-      } else {
-        TransferClearColorFloatConstants float_constants = {};
-        bool clear_via_drawing = false;
-        switch (dest_key.GetColorFormat()) {
-          case xenos::ColorRenderTargetFormat::k_8_8_8_8: {
-            for (uint32_t j = 0; j < 4; ++j) {
-              float_constants.color[j] =
-                  ((clear_value >> (j * 8)) & 0xFF) * (1.0f / 0xFF);
-            }
-          } break;
-          case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA: {
-            for (uint32_t j = 0; j < 4; ++j) {
-              float_constants.color[j] =
-                  ((clear_value >> (j * 8)) & 0xFF) * (1.0f / 0xFF);
-            }
-            if (gamma_render_target_as_unorm16_) {
-              for (uint32_t j = 0; j < 3; ++j) {
-                float_constants.color[j] =
-                    xenos::PWLGammaToLinear(float_constants.color[j]);
-              }
-            }
-          } break;
-          case xenos::ColorRenderTargetFormat::k_2_10_10_10:
-          case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10: {
-            for (uint32_t j = 0; j < 3; ++j) {
-              float_constants.color[j] =
-                  ((clear_value >> (j * 10)) & 0x3FF) * (1.0f / 0x3FF);
-            }
-            float_constants.color[3] =
-                ((clear_value >> 30) & 0x3) * (1.0f / 0x3);
-          } break;
-          case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
-          case xenos::ColorRenderTargetFormat::
-              k_2_10_10_10_FLOAT_AS_16_16_16_16: {
-            for (uint32_t j = 0; j < 3; ++j) {
-              float_constants.color[j] =
-                  xenos::Float7e3To32((clear_value >> (j * 10)) & 0x3FF);
-            }
-            float_constants.color[3] =
-                ((clear_value >> 30) & 0x3) * (1.0f / 0x3);
-          } break;
-          case xenos::ColorRenderTargetFormat::k_16_16:
-          case xenos::ColorRenderTargetFormat::k_16_16_FLOAT: {
-            for (uint32_t j = 0; j < 2; ++j) {
-              float_constants.color[j] =
-                  float((clear_value >> (j * 16)) & 0xFFFF);
-            }
-          } break;
-          case xenos::ColorRenderTargetFormat::k_16_16_16_16:
-          case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT: {
-            for (uint32_t j = 0; j < 4; ++j) {
-              float_constants.color[j] =
-                  float((clear_value >> (j * 16)) & 0xFFFF);
-            }
-          } break;
-          case xenos::ColorRenderTargetFormat::k_32_FLOAT: {
-            float_constants.color[0] = float(uint32_t(clear_value));
-            if (uint64_t(float_constants.color[0]) != uint32_t(clear_value)) {
-              clear_via_drawing = true;
-            }
-          } break;
-          case xenos::ColorRenderTargetFormat::k_32_32_FLOAT: {
-            float_constants.color[0] = float(uint32_t(clear_value));
-            float_constants.color[1] = float(uint32_t(clear_value >> 32));
-            if (uint64_t(float_constants.color[0]) != uint32_t(clear_value) ||
-                uint64_t(float_constants.color[1]) !=
-                    uint32_t(clear_value >> 32)) {
-              clear_via_drawing = true;
-            }
-          } break;
-        }
-
-        bool clear_is_uint = false;
-        GetColorOwnershipTransferPixelFormat(dest_key.GetColorFormat(),
-                                             &clear_is_uint);
-        if (!clear_is_uint && !clear_via_drawing) {
-          resolve_clear_color = MTL::ClearColor(
-              float_constants.color[0], float_constants.color[1],
-              float_constants.color[2], float_constants.color[3]);
-          resolve_clear_via_load_action = true;
-        }
-      }
-    }
-    if (resolve_clear_via_load_action &&
-        transfer_plan_indices_for_shaders.empty()) {
-      resolve_clear_via_load_action = false;
-    }
+    bool resolve_clear_via_load_action =
+        resolve_clear_needed && resolve_clear_fully_overwrites_target &&
+        !cvars::metal_disable_broken_optimizations &&
+        ::cvars::metal_resolve_clear_via_load_action &&
+        GetResolveClearLoadActionValues(
+            dest_key, render_target_resolve_clear_values[i],
+            resolve_clear_color, resolve_clear_depth, resolve_clear_stencil);
 
     // Depth transfers that fully overwrite the destination still need a clean
     // stencil surface before the per-bit stencil draws run. A load-action
@@ -5507,7 +5961,16 @@ bool MetalRenderTargetCache::PerformTransfersAndResolveClears(
       }
     }
 
-    if (resolve_clear_needed && !resolve_clear_via_load_action) {
+    if (resolve_clear_needed && resolve_clear_via_load_action) {
+      // The clear is performed entirely by this pass's clear load action.
+      // Fully-covering clears never have transfer draws, so explicitly create
+      // the otherwise-empty pass that carries the load action - without an
+      // encoder, the clear would silently never happen.
+      if (ensure_transfer_encoder()) {
+        ++telemetry_.resolve_clear.load_action_single_target;
+      }
+    } else if (resolve_clear_needed) {
+      ++telemetry_.resolve_clear.draw_clears;
       uint64_t clear_value = render_target_resolve_clear_values[i];
       if (dest_is_depth) {
         uint32_t depth_guest_clear_value =
@@ -7984,7 +8447,8 @@ MTL::Buffer* MetalRenderTargetCache::GetTransferDummyBuffer() {
   return transfer_dummy_buffer_;
 }
 
-MTL::DepthStencilState* MetalRenderTargetCache::BuildTransferDepthStencilState(
+MTL::DepthStencilState*
+MetalRenderTargetCache::BuildTransferDepthStencilState(
     MTL::CompareFunction depth_compare, bool depth_write, bool stencil_enable,
     uint32_t stencil_write_mask) {
   MTL::DepthStencilDescriptor* desc =

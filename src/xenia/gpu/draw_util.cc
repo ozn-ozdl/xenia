@@ -19,6 +19,12 @@
 #include "xenia/gpu/texture_cache.h"
 #include "xenia/ui/graphics_util.h"
 
+DEFINE_bool(resolve_log, false,
+            "Log every resolve's source/destination parameters. Emitted from "
+            "backend-independent code so logs from different graphics "
+            "backends can be diffed directly.",
+            "GPU");
+
 // Very prominent in 545407F2.
 DEFINE_bool(
     resolve_resolution_scale_fill_half_pixel_offset, true,
@@ -1302,18 +1308,28 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
   info_out.rb_color_clear = regs[XE_GPU_REG_RB_COLOR_CLEAR];
   info_out.rb_color_clear_lo = regs[XE_GPU_REG_RB_COLOR_CLEAR_LO];
 
-#if 0
-  XELOGD(
-      "Resolve: {},{} <= x,y < {},{}, {} -> {} at 0x{:08X} (potentially "
-      "modified memory range 0x{:08X} to 0x{:08X})",
-      x0, y0, x1, y1,
-      is_depth ? xenos::GetDepthRenderTargetFormatName(
-                     xenos::DepthRenderTargetFormat(depth_edram_info.format))
-               : xenos::GetColorRenderTargetFormatName(
-                     xenos::ColorRenderTargetFormat(color_edram_info.format)),
-      FormatInfo::GetName(dest_format), rb_copy_dest_base, copy_dest_extent_start,
-      copy_dest_extent_end);
-#endif
+  if (cvars::resolve_log) {
+    static uint32_t resolve_log_index = 0;
+    const ResolveEdramInfo& src_info =
+        is_depth ? depth_edram_info : color_edram_info;
+    XELOGI(
+        "Resolve[{}]: src={} base_tiles={} pitch_tiles={} msaa={} 64bpp={} | "
+        "rect={},{}..{},{} | dest=0x{:08X} fmt={} exp_bias={} swap={} "
+        "endian={} sample_select={} | range=0x{:08X}..0x{:08X}",
+        resolve_log_index++,
+        is_depth ? xenos::GetDepthRenderTargetFormatName(
+                       xenos::DepthRenderTargetFormat(src_info.format))
+                 : xenos::GetColorRenderTargetFormatName(
+                       xenos::ColorRenderTargetFormat(src_info.format)),
+        uint32_t(src_info.base_tiles), uint32_t(src_info.pitch_tiles),
+        uint32_t(src_info.msaa_samples), uint32_t(src_info.format_is_64bpp),
+        x0, y0, x1, y1, rb_copy_dest_base, FormatInfo::GetName(dest_format),
+        int32_t(info_out.copy_dest_info.copy_dest_exp_bias),
+        uint32_t(info_out.copy_dest_info.copy_dest_swap),
+        uint32_t(info_out.copy_dest_info.copy_dest_endian),
+        uint32_t(info_out.copy_dest_coordinate_info.copy_sample_select),
+        copy_dest_extent_start, copy_dest_extent_end);
+  }
   return true;
 }
 XE_MSVC_OPTIMIZE_REVERT()

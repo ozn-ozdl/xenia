@@ -559,6 +559,11 @@ int main(int argc, char** argv) {
         "-D",
         "SHADING_LANGUAGE_MSL_XE=1",
         "-w",
+        // xcrun metal defaults to fast math with denormals flushed to zero,
+        // unlike the SPIR-V and DXBC builds of the same sources. The resolve and
+        // EDRAM shaders depend on exact float bit patterns and on denormals in
+        // the 7e3 and 20e4 formats, so the relaxation is not safe here.
+        "-fno-fast-math",
     };
     if (metal_debug) {
       // Record preprocessed MSL source and line tables into the AIR/metallib

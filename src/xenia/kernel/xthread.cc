@@ -563,10 +563,17 @@ X_STATUS XThread::Exit(int exit_code) {
   xe::Profiler::ThreadExit();
 
   running_ = false;
+#if XE_PLATFORM_MAC
+  xe::threading::Thread::ExitWithCleanup(
+      exit_code,
+      [](void* context) { static_cast<XThread*>(context)->ReleaseHandle(); },
+      this);
+#else
   ReleaseHandle();
 
   // NOTE: this does not return!
   xe::threading::Thread::Exit(exit_code);
+#endif
   return X_STATUS_SUCCESS;
 }
 
@@ -583,8 +590,15 @@ X_STATUS XThread::Terminate(int exit_code) {
 
   running_ = false;
   if (XThread::IsInThread(this)) {
+#if XE_PLATFORM_MAC
+    xe::threading::Thread::ExitWithCleanup(
+        exit_code,
+        [](void* context) { static_cast<XThread*>(context)->ReleaseHandle(); },
+        this);
+#else
     ReleaseHandle();
     xe::threading::Thread::Exit(exit_code);
+#endif
   } else {
     thread_->Terminate(exit_code);
     ReleaseHandle();

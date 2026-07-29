@@ -5810,3 +5810,514 @@ preserving explicit user overrides. The defaults remain unchanged on non-macOS
 hosts. Rejected or inconclusive experiments, including in-render resolves,
 dynamic uniform constants, proactive missing-texture creation, and specialized
 texture-load kernels, remain disabled.
+
+## Metal Backend Washed-Out Colour Investigation, 2026-07-28
+
+This session investigated a correctness bug rather than a performance one, and
+it did not find the root cause. The section records what was measured, what was
+conclusively eliminated, and the single most informative next experiment, so
+that a later session does not repeat the eliminations.
+
+### Symptom
+
+Under `--gpu=metal`, Forza Horizon gameplay renders with a heavy pastel wash:
+very low contrast, brightness pushed towards white, hue shifts that make the
+car read as pinkish-white, and rainbow colour fringing on high-contrast edges.
+HUD elements render correctly in the same frame, which rules out a global gamma
+or present-side error. Under `--gpu=vulkan` the same scene is correct. The wash
+is consistent from the first gameplay frame and does not progressively worsen,
+which rules out feedback through an accumulating buffer.
+
+The most diagnostic observation came from `--metal_debug_resolve_exp_bias_extra`,
+which offsets every colour resolve's destination exponent bias. At `-2` the
+colours become correct but the image is too dark. At `-1` the image shows
+false-colour posterization. At `0` and `+1` the wash is present and worsens.
+A single additional factor of four in the resolve destination therefore removes
+the artefact entirely.
+
+### Diagnostics added
+
+These are all opt-in and remain in the tree for reuse.
+
+| Flag | Scope | Purpose |
+| --- | --- | --- |
+| `--resolve_log` | shared, `draw_util.cc` | Logs every resolve's source and destination parameters. Emitted from backend-independent code so Metal and Vulkan logs diff directly. |
+| `--edram_float10_stats` | shared, `render_target_cache.cc` | Logs decoded 7e3 value statistics for the EDRAM region each colour resolve reads. Metal makes its EDRAM buffer CPU-visible; Vulkan copies its device-local EDRAM buffer into a persistently mapped readback buffer after each render-target dump. Both read one submission behind rather than stalling, which is accurate enough for magnitude comparison. |
+| `--metal_debug_resolve_exp_bias_extra` | Metal | Adds a constant to every colour resolve's destination exponent bias. |
+| `--metal_debug_resolve_msaa_compensate` | Metal | Reduces the destination exponent bias by the number of MSAA sample doublings the resolve averages over. |
+| `--metal_debug_force_1x_msaa` | Metal | Forces 1x sample handling in render target, pipeline and shader state. |
+
+The statistics computation for `--edram_float10_stats` lives in
+`RenderTargetCache` rather than in either backend, so the two backends cannot
+disagree because of a difference in the diagnostic itself. Each backend only
+supplies a pointer to its EDRAM contents. Note that the helper decodes every
+sample as 7e3, so its output is meaningless for
+`k_2_10_10_10_FLOAT_AS_16_16_16_16` sources, which are 64bpp; those rows must be
+discarded when reading the logs.
+
+### What the dominant resolve actually is
+
+From a `--resolve_log` capture of roughly five seconds of gameplay
+(`41 000` resolves):
+
+| Source format | Destination format | Exponent bias | Count |
+| --- | --- | --- | --- |
+| `k_2_10_10_10_FLOAT` | `k_2_10_10_10` | -4 | 19776 |
+| `k_2_10_10_10_FLOAT` | `k_2_10_10_10` | -2 | 10771 |
+| `k_8_8_8_8` | `k_8_8_8_8` | 0 | 3560 |
+| `kD24FS8` | `k_24_8_FLOAT` | 0 | 1961 |
+| `kD24S8` | `k_24_8` | 0 | 1373 |
+
+Two thirds of all resolves read a 7e3 float render target whose range is 0 to
+31.875 and write a `k_2_10_10_10` **UNORM** texture whose range is 0 to 1,
+relying on the exponent bias to bring the values down. With a bias of -4 the
+brightest representable source value maps to `31.875 / 16 = 1.99`, so the
+shader's `saturate` before packing is the only thing preventing values from
+carrying into the neighbouring channel of the packed 10-bit destination.
+
+This single fact predicts the whole symptom set. Bit carry in a packed 10-bit
+format does not clip gracefully; it produces exactly the observed combination of
+raised brightness, hue shift and rainbow fringing. It also predicts the
+exponent-bias sweep: at `-2` extra the maximum becomes `31.875 / 64 = 0.498`, so
+nothing can overflow and colour is correct but the image is dark; at `-1` extra
+the maximum becomes `0.996`, right on the boundary, which is where the
+false-colour posterization appears.
+
+### Conclusively eliminated
+
+**EDRAM contents are correct.** Grouping `--edram_float10_stats` samples by
+resolve shape and comparing only matching shapes:
+
+| Base tiles | Bias | n (Vulkan) | n (Metal) | Vulkan mean | Metal mean | Ratio |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | -4 | 29666 | 66666 | 7.4966 | 7.4985 | 1.000 |
+| 0 | -2 | 14103 | 28628 | 0.2958 | 0.3241 | 1.096 |
+| 0 | 0 | 1108 | 2478 | 0.2837 | 0.3250 | 1.146 |
+
+The dominant shape agrees to a ratio of 1.000. Saturation behaviour matches, and
+the exponent-bias mix is proportionally identical in both runs at roughly 67 per
+cent at -4, 30 per cent at -2 and 2.5 per cent at 0. Everything upstream of
+EDRAM is therefore correct: pixel shaders, blending, and the host render target
+to EDRAM dump.
+
+Beware that the ungrouped percentiles are misleading. Metal logged 98 939
+samples to Vulkan's 45 737 because the runs differed in length and resolve mix,
+which made Metal's overall median mean appear as `0.54` against Vulkan's `4.10`.
+That difference vanishes entirely once samples are matched by shape.
+
+**MSAA sample averaging is not involved.** From the same `--resolve_log`
+capture, `35 731` of `41 000` resolves are 1x MSAA with `sample_select=0`:
+
+| MSAA | `sample_select` | Count |
+| --- | --- | --- |
+| 1x | 0 | 35731 |
+| 2x | `k01` | 2349 |
+| 4x | `k0123` | 1617 |
+| 4x | 0 | 1617 |
+
+There is no sample averaging to lose on 87 per cent of the traffic. This also
+explains why `--metal_debug_resolve_msaa_compensate` had no visible effect: it
+only acts when `sample_select` is `k01`, `k23` or `k0123`, so it was a no-op on
+almost all resolves.
+
+**Resolve parameters are identical.** `--resolve_log` output from both backends
+matched on 48 unique resolve shapes in live gameplay, and matched exactly under
+trace replay. The bug is in Metal's execution of resolves, not in the parameters
+it computes for them.
+
+**Shader translation of guest shaders is not involved.**
+`--metal_native_msl_render=true` switches guest shader compilation from the
+DXIL and Metal Shader Converter path to the native MSL translator. All shaders
+compiled successfully and the wash was identical.
+
+**The Metal direct-host-resolve path is not involved.** It would have been a
+genuine structural divergence, since it reads the host render target texture
+instead of EDRAM, but `metal_direct_host_resolve` defaults to false and is
+additionally gated behind `metal_disable_broken_optimizations`. Both backends
+run the same EDRAM path. The `resolve_direct_*` and `resolve_host_*` metallibs
+are built but unused at runtime.
+
+**Texture format mapping matches.** Metal maps `k_2_10_10_10` to
+`MTL::PixelFormatRGB10A2Unorm` and Vulkan maps it to
+`VK_FORMAT_A2B10G10R10_UNORM_PACK32`. These have identical bit layouts, matching
+the guest layout, and both use the raw 32-bits-per-block load shader with an
+RGBA swizzle.
+
+**All nine Metal optimization cvars are innocent.** Disabling the EDRAM transfer
+path group did not affect the wash. Disabling the memory and texture path group
+(`metal_use_heaps`, `metal_texture_cache_use_private`,
+`metal_texture_upload_via_blit`, `metal_shared_memory_direct_write`) produces a
+black screen, so one of those four is load-bearing for basic rendering; that
+bisection was deferred and is still open.
+
+### Fast math divergence, found and fixed, but not the cause
+
+`xcrun metal` enables fast math and flushes denormals to zero by default, while
+the SPIR-V and DXBC builds of the same `.xesli` sources do neither. The compiled
+`resolve_full_32bpp_cs` metallib confirmed this, emitting `air.fast_saturate`
+under `air.compile.fast_math_enable`. That is the relaxed form of precisely the
+clamp that guards the packed 10-bit destination write, which made it a strong
+suspect.
+
+`tools/build/shader_cc.cc` now passes `-fno-fast-math` for Metal shader
+compilation. The rebuilt metallib emits `air.saturate` under
+`fast_math_disable`, confirming the change took effect. **The wash was
+unchanged.** The flag has been kept because it is a real correctness divergence
+from the other backends on shaders that depend on exact float bit patterns, but
+it should be A/B tested for cost before the next performance pass, and it is not
+the bug. `denorms_disable` remains, as Apple GPUs flush denormals in hardware.
+
+### Remaining candidates, in priority order
+
+The input to the resolve is proven correct and the output is proven wrong, so
+the fault is inside the resolve copy shader or in what happens to its output.
+
+1. **The resolve copy shader's destination packing.** Highest priority. The
+   `saturate` before the 10-bit pack is present in the source
+   (`pixel_formats.xesli` line 119) and survives to the compiled AIR, but it has
+   not been verified to actually execute on the values in question.
+2. **The exponent bias bitfield extraction in MSL.** `resolve.xesli` line 135
+   builds the bias factor by sign-extending a 6-bit field out of `dest_info` and
+   injecting it into a float exponent:
+   `int_bits_to_float_xe((int(dest_info) << 10 >> 26 << 23) + float_bits_to_int_xe(1.0f))`.
+   This depends on `>>` being arithmetic on a signed int. An extraction that is
+   off by one bit position would read -4 as -2 and -2 as -1, which is a factor
+   of four on the dominant resolve and a factor of two on the next, and would
+   explain why a uniform `-2` correction fixes colour but overshoots into
+   darkness.
+3. **The push-constant struct layout.** The metallib expects a
+   `push_const_struct_xe` of five uints in the order `xe_resolve_edram_info`,
+   `xe_resolve_coordinate_info`, `xe_resolve_dest_info`,
+   `xe_resolve_dest_coordinate_info`, `xe_resolve_dest_base`. A host-side
+   mismatch would corrupt `dest_info`, though this would likely be catastrophic
+   rather than a clean factor of four.
+
+### Recommended next experiment
+
+Extend `--edram_float10_stats` into a destination-side equivalent that reports
+statistics on the resolve's **output** in guest shared memory, for both
+backends, exactly as the current flag does for its input. Because the input is
+already proven identical, a divergence in the output localises the fault to
+inside the resolve copy shader and distinguishes candidate 1 from candidate 2:
+a missing clamp shows as values that wrapped, while a misread exponent bias
+shows as a clean factor of four or two that tracks the per-resolve bias value.
+
+Metal's shared memory buffer may already be CPU-readable under unified memory;
+Vulkan will need the same staging-buffer treatment that this session added for
+its EDRAM buffer.
+
+### Incidental findings
+
+- **Trace replay is unreliable for this bug.** Both backends report 75
+  `ExecutePacketType3 overflow` errors and execute only 32 draws when replaying
+  the captured gameplay traces. 571 `PM4_INDIRECT_BUFFER` packets are truncated
+  in the trace, and 75 of them are followed directly by `PacketEnd`, which
+  triggers the error. Live runs show no such errors. Trace capture or replay
+  truncates indirect buffers and needs a separate fix.
+- **Metal swap texture loads black under trace replay**, which is a separate bug
+  from the wash and still open.
+- **`xenia-gpu-metal-trace-dump` hangs on shutdown** after writing its PNG
+  output, and must be killed externally.
+- **The Checked configuration stalls before anything loads**, which is why all
+  runs in this session used Release. This is worth fixing, since Checked is
+  where assertions would normally catch this class of bug.
+- **Build failures reported as `could not build module 'metal_types'` were
+  caused by a full disk**, not by shader flags. The Metal compiler cannot write
+  its module cache when the volume is full.
+
+## Metal Wash Root Cause Found and Fixed, 2026-07-28 (second session)
+
+**The pastel wash was an off-by-one in the MSL `first_one_bit_high_xe`
+macro.** In `src/xenia/ui/shaders/xesl.xesli`, the MSL implementation returned
+`32u - clz(value)` (MSB position **+ 1**) while the GLSL `findMSB` semantics it
+must match are `31u - clz(value)`. This macro is used only by the
+denormalisation paths of the 7e3 (R10G10B10A2_FLOAT) and 20e4 (depth)
+unpackers in `pixel_formats.xesli`, so on Metal every denormalised 7e3 colour
+and 20e4 depth texel decoded **2x too bright**. Forza's shadow and dark-mid
+content lives in the 7e3 denormal range (< 0.25) after its tone-map, so the
+entire image presented with lifted blacks: the "pastel wash". All 8 overloads
+(int/uint x 1/2/3/4-wide) were fixed to `31u - clz(...)`.
+
+**Verification (A/B, same binary/config, user-confirmed visually):** with the
+fix, the wash is gone; the scene is coherent with correct sky and terrain
+colour. Lighting is not yet fully correct versus the Vulkan control (slightly
+different shadow response, not yet frame-matched; the native MSL translator's
+20e4 decode in `msl_shader_translator.cc` already used the correct
+`31u - clz` form and is exonerated).
+
+### Other paths exonerated during the hunt
+
+- Push-constant struct layout host vs MSL (byte-compared).
+- Exponent-bias 6-bit signed bitfield extraction: `ashr exact` in AIR,
+  mathematically correct.
+- `saturate` before the 10-bit unorm pack: `air.saturate.v4f32` present in
+  the compiled resolve metallib IR.
+- The hand-written MSL EDRAM dump 7e3 pack (`XePreClampedFloat32To7e3`):
+  verified numerically (1.0 -> 0x180, 0.125 -> 64 denormal).
+- A pixel-aligned live probe (completion-handler readback of one resolve's
+  EDRAM source and destination) matched `saturate(7e3 * 2^bias)` **exactly**
+  for a magenta clear, endian-corrected.
+
+### New diagnostics added this session
+
+- `--resolve_dest_stats`: logs per-channel min/max/mean/clip statistics of the
+  guest-memory region a colour resolve is about to overwrite (i.e. the
+  previous resolve's output, one submission behind), decoded with the
+  resolve's destination format **and endianness**. Implemented in the shared
+  `RenderTargetCache` base; Metal reads CPU-visible shared memory directly,
+  Vulkan uses a persistently-mapped staging buffer.
+- `--metal_resolve_pair_stats` (Metal only): every 256th FLOAT-source colour
+  resolve attaches a command-buffer completion handler that reads back both
+  the EDRAM source span and the resolve destination and logs per-channel
+  observed vs expected (`saturate(7e3 * 2^exp_bias)`) means plus a
+  wrap-around comparison. Implies CPU-visible EDRAM. **Caveat: the game hangs
+  at menus with this flag enabled** (probe-only issue; suspected logging /
+  completion-handler reentrancy, not yet diagnosed). Bulk region-mean
+  statistics from this probe are only meaningful for near-uniform content
+  because the EDRAM tile span and the (tiled) destination window are not
+  pixel-aligned; the wash itself was *not* found by statistics but by the
+  source-level macro audit above.
+- `/tmp/xe_analyze.py`-style log aggregation: group ResolveDest/EdramFloat10
+  lines by (format, exp_bias) for cross-backend magnitude comparison. Note
+  that cross-run comparisons are content-confounded without frame-matched
+  captures; per-backend G-channel means suggested a 2x factor that turned out
+  to be the denormal decode bug's midtone shadow signature.
+
+### Environment notes
+
+- Cold Metal system shader caches make the first boot after a clean build
+  take >100 s before the first guest frame; an apparent "stall at boot" was
+  just cold-compile latency plus process reaping when launched from a
+  short-lived shell. Give clean builds several minutes or a warm shader
+  storage before judging.
+- Vulkan presentation is currently broken on this machine (renders into a
+  tiny top-left viewport), but its resolve pipeline still runs and logs
+  statistics, so it remains usable as a data reference even while
+  unpresentable.
+- A from-scratch CMake configure needs `-DCMAKE_SYSTEM_PROCESSOR=arm64` (or
+  clang tries `-mavx` on arm64), the Xcode `CMAKE_OSX_SYSROOT` (otherwise
+  Homebrew's `/usr/local/include/dxc/dxcapi.h` shadows the bundled one and
+  breaks `dxbc_to_dxil_converter`), and a generated `version.h` (normally
+  produced by `xenia-build.py`).
+
+## Trace Replay Tooling Fixed + Reflection Bug Is Live-Only, 2026-07-28 (third session)
+
+**Trace-dump and trace-viewer were extremely slow (~26 min/frame) and hung on
+exit.** Root causes: the trace tools create `Emulator("", "", "", "")`, which
+never initialises persistent shader storage, so every run recompiled all
+guest shaders from scratch; and `GraphicsSystem::Shutdown()` hangs in
+headless contexts. Fixes in `trace_dump.cc` / `trace_viewer.cc`:
+
+- Shader storage is now initialised on load (`--trace_dump_shader_cache` /
+  `--trace_viewer_shader_cache`, default true) using the same cache root as
+  the game (`~/.local/share/Xenia/cache_host`) with the `title_id` read from
+  the trace header. Warm replays now complete in ~2 s.
+- `trace_dump` fast-exits via `_exit()` after writing outputs
+  (`--trace_dump_fast_exit`, default true), skipping the hanging teardown.
+  Xenias log is flushed first (`xe::ShutdownLogging()`); shader artifacts
+  are flushed per store, so the cache survives.
+- New `--trace_dump_memory=hexbase,hexlength`: dumps guest physical memory
+  to `<output>.mem` after playback.
+- New `--trace_dump_capture_delay_ms`: diagnostic sleep before capture.
+
+**The presenter capture path (`CaptureGuestOutput`) is broken under trace
+replay** (both backends): captures come back flat (uniform 5/5/5 or
+27/27/27 gray) regardless of content, delays, or shader cache state. This
+made every earlier trace-dump PNG unreliable. Ground truth instead: the
+guest-memory frontbuffer after replay (`--trace_dump_memory=1BDB1000,400000`,
+Xenos-untiled + endian-swapped + sRGB EOTF decode). Verified replay executes
+the full frame: 1731 draws (backend telemetry), 26 MB resolve-copied to
+guest memory, and the frontbuffer region contains the complete showroom
+frame.
+
+**Main result: the broken-reflections/lighting bug does NOT reproduce in
+trace replay.** The frontbuffer after replay is **byte-identical** across
+Metal (DXIL/MSC path), Metal with `--metal_native_msl_render=true`, and
+Vulkan, and decodes to the correct bright/glossy showroom (floor
+reflections present, coherent lighting). Since replay reproduces the frame
+correctly while the live game shows dark/missing reflections on Metal, the
+bug lives in a **live-only path**, not in guest shader translation:
+
+- Top suspect: Metal's **real-time texture upload path** (CTX1 cubemap /
+  mip uploads mid-game leaving stale or wrong Metal-side texture contents).
+  The trace records *guest-side* memory, which is correct, so replay uploads
+  fresh data and looks right; a botched Metal-side upload in the live
+  session is invisible to the trace.
+- Also still open: presenter/gamma path differences between the two live
+  runs (replay bypasses presentation entirely).
+- Caveat for the native-MSL hypothesis: in replay only 1 guest shader went
+  through native translation (rest fell back to MSC or stayed on
+  helper-stage pipelines), so `--metal_native_msl_render=true` has limited
+  coverage; a live A/B with that flag is still worthwhile but only partial
+  evidence.
+
+**Trace replay caveats found:** ~70 `ExecutePacketType3 overflow` errors per
+frame replay (recorded ranges that end mid-packet; each aborts the remainder
+of that packet) - survivable here, but packet-level inspection in the viewer
+crashes on colour targets (both backends, open-space environment content).
+
+## Live A/B: native MSL fixes reflections, 2026-07-28 (same evening)
+
+User-verified: `./build/bin/macOS/Release/xenia_canary --metal_native_msl_render=true --gpu=metal ../forzaHorizon.iso`
+renders reflections correctly (previously: no car reflections, wrong
+taillight lighting, darker scene on the default path).
+
+**Consequences:**
+
+- The defect is in the default render path, narrowed to two candidates that
+  `--metal_native_msl_render=true` bypasses: (a) DXIL/MSC shader translation
+  (prime suspect: the exp_adjust integer trick used by CTX1 cube sampling,
+  earlier traced to 431 draw-slots in the showroom frame), or (b) the legacy
+  texture-binding machinery - native mode also swaps in the native argument
+  heaps (`InitializeNativeMslArgumentHeaps` is gated on the same flag).
+- Trace replay is blind to this bug: replay uploads texture data once from a
+  static guest-memory snapshot and renders the frame bit-identically on both
+  paths. The failure apparently needs live texture streaming churn and/or
+  live-only shader variants to manifest. Frame-exact replay A/B is therefore
+  not a valid test for this class of bug.
+- Native MSL is a **workaround, not the fix**: coverage is partial (helpers
+  stay on MSC via `--metal_native_msl_helper_msc`, per-shader fallback to MSC
+  is on by default; in replay only 1 guest shader translated natively).
+
+**Pinpoint plan:** translate the specific CTX1/exp_adjust-sampling guest
+shaders (hashes known from the earlier trace analysis) through BOTH the MSC
+and native paths and diff the generated code for the exp_adjust scaling; if
+shader output matches, the fault is in the legacy binding/heap path instead.
+
+## exp_adjust micro-benchmark through MSC: pattern is innocent, 2026-07-28 (late)
+
+Isolated repro of the exact DXIL pattern the DXBC translator emits for
+texture-fetch exp_adjust (`dxbc_shader_translator_fetch.cc`):
+`IBFE(word3, 6 bits @13, signed)` -> `IMad(e, 1<<23, 0x3F800000)` (bit pattern
+of 2^e) -> bitcast -> `fmul fast`. Fed through the bundled
+`libmetalirconverter.dylib` with xenia's exact compatibility flags (0x103 =
+ForceTextureArray | BoundsCheck | VertexPositionInfToNan) and executed on the
+GPU:
+
+- Compile-time-constant inputs (fragment shader): exp=+4/+2/0/-2 all exact.
+- Runtime cbuffer inputs (compute shader, MSC linear-layout argument buffer,
+  24-byte descriptors `{gpuAddress, 0, flags(len lo32)}` per the MSC user
+  manual): exp=+4/+2/0/-2 all exact.
+
+The fetch-constant word in real shaders is a static-index cbuffer load
+(`dxbc::Src::CB`), fully covered by the runtime-input variant. **Conclusion:
+MSC compiles the exp_adjust integer trick correctly in isolation; the trick
+itself is not the bug.** Harness preserved in /tmp/xe_msc_test (run_msc.py =
+ctypes driver for libmetalirconverter, runner.swift / frag_runner.swift =
+Metal executors).
+
+**Next discriminator (landed):** `--dxbc_exp_adjust_float_domain=true`
+re-emits the bias as `IToF`+`Exp` (exp2 in the float domain) instead of the
+IMad bit-trick. Semantically identical (2^e exact for integer e in [-32,31]),
+but changes the DXBC -> new DXIL hashes -> fresh MSC compiles keyed by content
+in the artifact store, so both variants coexist and the flag can be flipped
+freely. Live A/B outcome decides:
+
+- Reflections fixed by float-domain: MSC miscompiles the trick only in the
+  real shader context (interaction with surrounding code) -> keep float-domain.
+- Reflections still broken: the CTX1 cubemap *sample* itself is wrong in the
+  default path -> legacy texture binding / live texture churn (env probe
+  cubemap re-creation + stale handle in the emulated bindless heap), which
+  replay cannot reproduce (static snapshot, textures uploaded once).
+
+## 2026-07-29: cold-cache boot stall root-caused; persistent shader cache exonerated
+
+### Fresh-cache live test blocked by a guest crash (two xenia bugs fixed en route)
+
+Running the default Metal path with `--cache_root=<fresh>` stalls during boot
+at `\Media\Audio\UI\UIInGame` enumeration. Sampling the hung process showed
+the stall was two stacked bugs:
+
+1. A guest thread (freshly spawned audio streaming thread) takes a host
+   SIGSEGV: `PC=0x830A3F90`, `Access Violation at 0x0000000000000000`
+   (guest null-pointer dereference). Identical PC and full register state
+   across 4 runs (sdl and nop APU alike) -> deterministic under cold-cache
+   boot timing, not a random race. Guest backtrace (new): callers
+   0x823FD0A4 / 0x82F89D70, all game-internal, no kernel exports.
+2. The exception handler then deadlocked in `AudioSystem::Pause()`:
+   `pause_fence_.Wait()` hung forever because the worker could consume
+   `shutdown_event_` without ever observing `paused_ == true`
+   (plain-`bool` data race), and the crash dump was only logged *after*
+   `Pause()` returned. So the fault was invisible.
+
+Fixes landed (uncommitted): `AudioSystem::paused_` is now
+`std::atomic<bool>`; `Emulator::ExceptionCallback` logs the crash dump
+(including a new approximate guest stack backtrace walking the PPC stack
+backchain) *before* pausing; the nop APU now registers a functional
+frame-discarding driver instead of failing `CreateDriver` (the game
+`KeBugCheck`s when audio registration fails).
+
+The cold-cache boot crash itself is NOT fixed: it is a guest/HLE
+timing-sensitive null deref in Forza's audio streaming, exposed by
+multi-second cold shader-compile stalls. It reproduces with a fully-warm
+`modules/` infocache, so the trigger is shader-compile stalls, not CPU
+translation. Follow-up: identify what the streaming thread expects to be
+non-null (needs XEX-side analysis).
+
+### Persistent shader/pipeline cache is NOT the reflection bug
+
+The untested hypothesis from 2026-07-28 was that `cache_host` serves a
+stale/mistranslated metallib for the reflection shader (live uses the
+persistent cache; correct-rendering replays bypassed it via
+`--trace_dump_shader_cache=false`).
+
+Decisive A/B (no live boot needed): replay `4D5309C9_12072.xtr` (showroom
+frame) through the default MSC path, once with the warm persistent cache
+(`trace_dump_shader_cache=true`, the exact `cache_host` live runs use) and
+once with it bypassed, dumping guest framebuffer `1BDB1000,400000`:
+
+- warm-cache replay .mem MD5 = `075c86dfe178a66d5fede0512f49aba9`
+- no-cache replay  .mem MD5 = `075c86dfe178a66d5fede0512f49aba9` (identical)
+
+Note the persistent state is only the `4D5309C9.metal.artifacts` store
+(MSC-compiled metallibs keyed by content hash); pipeline/shader-ucode
+storage is not persisted (`Loaded 0 pipeline descriptions` in every run).
+Since the cached replay is byte-identical to a fresh translation and replays
+render this frame correctly, the artifact store cannot contain a bad
+reflection-shader entry. **The fresh-cache live test is moot (and was
+unrunnable due to the boot crash above).**
+
+### Current state of the reflection investigation
+
+Facts: default MSC path live = broken reflections; native MSL path live =
+fixed (user-confirmed); replay of the same frame = always correct; exp_adjust
+trick correct in isolation via MSC (microbenchmark); float-domain exp_adjust
+live = still broken; probed cubemap content, bindless SRV/sampler heap
+entries, and fetch constants (exp=+4) all identical between default and
+native live runs; persistent cache exonerated (above).
+
+What `metal_native_msl_render=true` changes (conflated): (a) guest shader
+codegen (native MSL translator vs DXBC->DXIL->MSC) and (b) resource binding
+(native argument heaps vs MSC IRDescriptorTable heap). Binding was probed
+and matches; the remaining suspect is MSC miscompilation of the actual
+env-sampling pixel shaders (something beyond the isolated exp_adjust
+pattern: LOD computation, CTX1 unpack, or surrounding code interaction).
+
+Next step: regenerate `--dump_shaders` for both paths live (warm cache
+boots fine), diff MSC output vs native MSL for the env-sampling pixel
+shaders (ucode hashes from `ProbeTexShader` logs, e.g. probe_fc.log), plus
+frame-matched screenshots of the defect for visual signature (dark=scale,
+blurry=LOD, scrambled=swizzle).
+
+## 2026-07-29 (later): resolution — native MSL render path is now the default pipeline
+
+Decision: rather than continuing to chase the suspected MSC miscompilation
+(isolated patterns all compile correctly; the defect only shows in the full
+live shader set), the native guest MSL render path was promoted from
+experimental bring-up to the default for standard VS/PS render pipelines:
+
+- `metal_native_msl_render` now defaults to true (was false/"Experimental").
+- Removed dead `metal_native_msl_compile_only` flag.
+- `metal_native_msl_debug_validation` now defaults to false (dev aid; math
+  stays in safe mode either way — only shader logging and invariance
+  preservation are dropped).
+- `metal_native_msl_helper_msc` remains on: geometry/tessellation emulation
+  stages still require the DXIL/MSC path (structural, not a shim).
+- `metal_native_msl_fallback_to_msc` remains on: shaders that fail native
+  translation (e.g. >80 flattened control-flow cases) still render via MSC.
+
+Net effect: out of the box, Forza Horizon renders with correct lighting and
+reflections on Metal; the DXIL/MSC path only serves geometry/tessellation
+helpers and translation fallbacks. The suspected MSC miscompilation of
+CTX1/env-cubemap sampling in the full live shader set remains unroot-caused
+but is no longer on the rendering path.

@@ -240,6 +240,8 @@ void CommandProcessor::RequestFrameTrace(
   }
   trace_state_ = TraceState::kSingleFrame;
   trace_frame_path_ = root_path;
+  XELOGI("GPU frame trace requested; output directory: {}",
+         std::filesystem::absolute(trace_frame_path_).string());
 }
 
 void CommandProcessor::BeginTracing(const std::filesystem::path& root_path) {
@@ -303,6 +305,28 @@ void CommandProcessor::RestoreGammaRamp(
   gamma_ramp_rw_component_ = new_gamma_ramp_rw_component;
   OnGammaRamp256EntryTableValueWritten();
   OnGammaRampPWLValueWritten();
+}
+
+void CommandProcessor::RestoreShader(xenos::ShaderType shader_type,
+                                     const uint32_t* guest_endian_ucode,
+                                     uint32_t dword_count) {
+  XELOGI("Trace restoring {} shader ({} dwords)",
+         shader_type == xenos::ShaderType::kVertex ? "vertex" : "pixel",
+         dword_count);
+  Shader* shader =
+      LoadShader(shader_type, 0, guest_endian_ucode, dword_count);
+  switch (shader_type) {
+    case xenos::ShaderType::kVertex:
+      active_vertex_shader_ = shader;
+      break;
+    case xenos::ShaderType::kPixel:
+      active_pixel_shader_ = shader;
+      break;
+    default:
+      XELOGE("Trace contains unsupported shader type {}",
+             uint32_t(shader_type));
+      break;
+  }
 }
 
 void CommandProcessor::CallInThread(std::function<void()> fn) {
@@ -902,6 +926,15 @@ void CommandProcessor::InitializeTrace() {
 
   trace_writer_.WriteGammaRamp(gamma_ramp_256_entry_table(),
                                gamma_ramp_pwl_rgb(), gamma_ramp_rw_component_);
+
+  // Shader bindings aren't registers. Forza and other titles commonly keep
+  // them bound across a swap, so include them in the initial trace state.
+  if (active_vertex_shader_) {
+    trace_writer_.WriteShader(*active_vertex_shader_);
+  }
+  if (active_pixel_shader_) {
+    trace_writer_.WriteShader(*active_pixel_shader_);
+  }
 }
 #define COMMAND_PROCESSOR CommandProcessor
 #include "pm4_command_processor_implement.h"

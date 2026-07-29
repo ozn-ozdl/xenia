@@ -121,6 +121,10 @@ class SDLInputDriver final : public InputDriver {
   std::array<X_INPUT_STATE, HID_SDL_USER_COUNT> virtual_states_;
   mutable std::mutex keyboard_state_mutex_;
   std::array<bool, 256> key_states_;
+  // Keep menu-confirm presses visible long enough for games polling XInput at
+  // a lower rate than Cocoa dispatches key-down/key-up events.
+  mutable uint16_t keyboard_button_pulse_mask_ = 0;
+  mutable uint64_t keyboard_button_pulse_deadline_ms_ = 0;
 };
 
 }  // namespace sdl

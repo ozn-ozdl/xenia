@@ -44,13 +44,20 @@ bool TraceReader::Open(const std::string_view path) {
 
   // Verify version.
   auto header = reinterpret_cast<const TraceHeader*>(trace_data_);
-  if (header->version != kTraceFormatVersion) {
+  if (header->version != kTraceFormatVersion &&
+      header->version != kTraceFormatVersionLegacy) {
     XELOGE("Trace format version mismatch, code has {}, file has {}",
            kTraceFormatVersion, header->version);
     if (header->version < kTraceFormatVersion) {
       XELOGE("You need to regenerate your trace for the latest version");
     }
     return false;
+  }
+  if (header->version == kTraceFormatVersionLegacy) {
+    XELOGW(
+        "Legacy GPU trace version 1 does not snapshot already-bound shaders; "
+        "early draws may be unavailable. Capture a new trace with this build "
+        "for deterministic replay.");
   }
 
   XELOGI("Mapped {}b trace from {}", trace_size_, path);
@@ -220,6 +227,11 @@ void TraceReader::ParseTrace() {
       }
       case TraceCommandType::kGammaRamp: {
         auto cmd = reinterpret_cast<const GammaRampCommand*>(trace_ptr);
+        trace_ptr += sizeof(*cmd) + cmd->encoded_length;
+        break;
+      }
+      case TraceCommandType::kShader: {
+        auto cmd = reinterpret_cast<const ShaderCommand*>(trace_ptr);
         trace_ptr += sizeof(*cmd) + cmd->encoded_length;
         break;
       }

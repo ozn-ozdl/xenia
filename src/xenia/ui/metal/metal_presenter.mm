@@ -20,6 +20,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
+#include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/shaders/bytecode/metal/apply_gamma_pwl_cs.h"
 #include "xenia/gpu/shaders/bytecode/metal/apply_gamma_table_cs.h"
 #include "xenia/ui/metal/metal_provider.h"
@@ -46,8 +47,12 @@
 #define XE_METALFX_AVAILABLE 0
 #endif
 
-DEFINE_bool(metal_presenter_force_10bpc, true,
+DEFINE_bool(metal_presenter_force_10bpc, false,
             "Force RGB10A2 guest output for presenter (reduces gamma conversion cost).", "Metal");
+DEFINE_bool(metal_presenter_apply_gamma, false,
+            "Apply the guest gamma ramp to 8bpc Metal guest output too. The PWL "
+            "gamma ramp required by RGB10A2 front buffers is always applied.",
+            "Metal");
 DEFINE_bool(metal_presenter_use_metalfx, false,
             "Use MetalFX spatial scaling when upscaling guest output.", "Metal");
 DEFINE_int32(metal_presenter_metalfx_color_processing, 0,
@@ -151,6 +156,8 @@ void MetalPresenter::Shutdown() {
     gamma_ramp_buffer_ = nullptr;
   }
   gamma_ramp_buffer_size_ = 0;
+  gamma_ramp_pwl_buffer_offset_ = 0;
+  gamma_ramp_pwl_buffer_size_ = 0;
   gamma_ramp_table_valid_ = false;
   gamma_ramp_pwl_valid_ = false;
   if (guest_output_pipeline_bilinear_) {
@@ -287,6 +294,7 @@ bool MetalPresenter::CaptureGuestOutput(RawImage& image_out) {
         ConsumeGuestOutput(guest_output_mailbox_index, nullptr, nullptr));
   }
   if (guest_output_mailbox_index == UINT32_MAX) {
+    XELOGW("Metal CaptureGuestOutput: no guest output mailbox is ready");
     return false;
   }
 
@@ -331,6 +339,16 @@ bool MetalPresenter::CaptureGuestOutput(RawImage& image_out) {
     XELOGE("Metal CaptureGuestOutput: Failed to create command buffer for texture readback");
     [readback_buffer release];
     return false;
+  }
+
+  // Wait for the GPU work that refreshed this guest output mailbox (tracked
+  // via guest_output_submissions_ and awaited the same way in
+  // PaintAndPresentImpl) so the readback can't race ahead of the refresh copy
+  // and return stale/black data, which made trace-dump captures flaky.
+  uint64_t await_submission = guest_output_submissions_[guest_output_mailbox_index];
+  if (await_submission && shared_event_) {
+    [copy_command_buffer encodeWaitForEvent:(id<MTLSharedEvent>)shared_event_
+                                      value:await_submission];
   }
 
   id<MTLBlitCommandEncoder> blit_encoder = [copy_command_buffer blitCommandEncoder];
@@ -926,6 +944,8 @@ bool MetalPresenter::UpdateGammaRamp(const void* table_data, size_t table_bytes,
   }
   std::memcpy(contents, table_data, table_bytes);
   std::memcpy(reinterpret_cast<uint8_t*>(contents) + table_bytes, pwl_data, pwl_bytes);
+  gamma_ramp_pwl_buffer_offset_ = static_cast<uint32_t>(table_bytes);
+  gamma_ramp_pwl_buffer_size_ = static_cast<uint32_t>(pwl_bytes);
 
   if (!gamma_ramp_table_texture_) {
     constexpr uint32_t kGammaRampTableWidth = 256;
@@ -961,7 +981,9 @@ bool MetalPresenter::UpdateGammaRamp(const void* table_data, size_t table_bytes,
   }
 
   gamma_ramp_table_valid_ = gamma_ramp_table_texture_ != nullptr;
-  gamma_ramp_pwl_valid_ = gamma_ramp_pwl_texture_ != nullptr;
+  gamma_ramp_pwl_valid_ =
+      gamma_ramp_buffer_ != nullptr &&
+      gamma_ramp_pwl_buffer_size_ >= 128 * 3 * sizeof(uint32_t);
   return gamma_ramp_table_valid_ && gamma_ramp_pwl_valid_;
 }
 
@@ -1162,8 +1184,78 @@ bool MetalPresenter::EnsureApplyGammaPipelines() {
                         "apply_gamma_table_cs");
   }
   if (!apply_gamma_pwl_pipeline_) {
-    apply_gamma_pwl_pipeline_ = create_pipeline(
-        apply_gamma_pwl_cs_metallib, sizeof(apply_gamma_pwl_cs_metallib), "apply_gamma_pwl_cs");
+    static const char kApplyGammaPwlShaderSource[] = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct ApplyGammaConstants {
+  uint width;
+  uint height;
+  uint flags;
+};
+
+static float ApplyPwlGamma(uint input_value, ushort2 ramp_value) {
+  float output =
+      (float(ramp_value.x) +
+       float((input_value & 7u) * uint(ramp_value.y)) * (1.0f / 8.0f)) *
+      (1.0f / (64.0f * 1023.0f));
+  return saturate(output);
+}
+
+kernel void apply_gamma_pwl_buffer(
+    texture2d<float, access::read> source [[texture(0)]],
+    texture2d<float, access::write> dest [[texture(1)]],
+    constant ApplyGammaConstants& constants [[buffer(0)]],
+    device const ushort2* ramp [[buffer(1)]],
+    uint2 pixel [[thread_position_in_grid]]) {
+  if (pixel.x >= constants.width || pixel.y >= constants.height) {
+    return;
+  }
+
+  float4 source_color = source.read(pixel);
+  uint3 input = uint3(source_color.rgb * 1023.0f + 0.5f);
+  float3 output;
+  output.r = ApplyPwlGamma(input.r, ramp[(input.r >> 3u) * 3u]);
+  output.g = ApplyPwlGamma(input.g, ramp[(input.g >> 3u) * 3u + 1u]);
+  output.b = ApplyPwlGamma(input.b, ramp[(input.b >> 3u) * 3u + 2u]);
+  if ((constants.flags & 1u) != 0u) {
+    output = output.bgr;
+  }
+  dest.write(float4(output, 1.0f), pixel);
+}
+)METAL";
+
+    NSError* error = nil;
+    NSString* source =
+        [[NSString alloc] initWithBytes:kApplyGammaPwlShaderSource
+                                length:sizeof(kApplyGammaPwlShaderSource) - 1
+                              encoding:NSUTF8StringEncoding];
+    id<MTLLibrary> library =
+        [mtl_device newLibraryWithSource:source options:nil error:&error];
+    [source release];
+    if (!library) {
+      XELOGE("MetalPresenter::EnsureApplyGammaPipelines: failed to compile "
+             "buffer-backed PWL shader: {}",
+             error ? error.localizedDescription.UTF8String : "unknown");
+    } else {
+      id<MTLFunction> function =
+          [library newFunctionWithName:@"apply_gamma_pwl_buffer"];
+      if (!function) {
+        XELOGE("MetalPresenter::EnsureApplyGammaPipelines: missing "
+               "apply_gamma_pwl_buffer");
+      } else {
+        apply_gamma_pwl_pipeline_ =
+            [mtl_device newComputePipelineStateWithFunction:function
+                                                      error:&error];
+        if (!apply_gamma_pwl_pipeline_) {
+          XELOGE("MetalPresenter::EnsureApplyGammaPipelines: failed to create "
+                 "buffer-backed PWL pipeline: {}",
+                 error ? error.localizedDescription.UTF8String : "unknown");
+        }
+        [function release];
+      }
+      [library release];
+    }
   }
   return apply_gamma_table_pipeline_ && apply_gamma_pwl_pipeline_;
 }
@@ -1298,7 +1390,9 @@ bool MetalPresenter::EnsureGuestOutputPaintResources(uint32_t pixel_format) {
 bool MetalPresenter::CopyTextureToGuestOutput(MTL::Texture* source_texture, id dest_texture,
                                               uint32_t source_width, uint32_t source_height,
                                               bool force_swap_rb, bool use_pwl_gamma_ramp,
-                                              uint64_t* submission_out) {
+                                              uint64_t* submission_out,
+                                              MTL::SharedEvent* wait_event,
+                                              uint64_t wait_event_value) {
   if (!source_texture || !dest_texture) {
     XELOGE("MetalPresenter::CopyTextureToGuestOutput: Invalid textures");
     return false;
@@ -1312,6 +1406,10 @@ bool MetalPresenter::CopyTextureToGuestOutput(MTL::Texture* source_texture, id d
     XELOGE("MetalPresenter::CopyTextureToGuestOutput: Failed to create "
            "command buffer");
     return false;
+  }
+  if (wait_event && wait_event_value) {
+    [copy_command_buffer encodeWaitForEvent:(id<MTLSharedEvent>)wait_event
+                                      value:wait_event_value];
   }
   if (cvars::metal_presenter_debug_markers) {
     copy_command_buffer.label = @"XeniaGuestOutputCopy";
@@ -1499,12 +1597,23 @@ bool MetalPresenter::CopyTextureToGuestOutput(MTL::Texture* source_texture, id d
     encode_srgb = true;
   }
 
-  bool apply_gamma = EnsureApplyGammaPipelines() &&
+  // The Xbox 360 display controller uses the PWL ramp for RGB10A2
+  // frontbuffers. Forza switches to RGB10A2 only when entering gameplay, so
+  // omitting this stage leaves the linear/HDR image severely washed out.
+  // Keep the experimental table-ramp path opt-in for 8bpc output, but always
+  // apply the required PWL ramp. This mirrors the Vulkan swap path.
+  bool apply_gamma = (use_pwl_gamma_ramp ||
+                      cvars::metal_presenter_apply_gamma) &&
+                     EnsureApplyGammaPipelines() &&
                      (use_pwl_gamma_ramp ? gamma_ramp_pwl_valid_ : gamma_ramp_table_valid_);
   if (apply_gamma) {
+    bool swap_rb_after_gamma = force_swap_rb && !swizzle_view_used;
     id<MTLTexture> gamma_dest_texture = dest_metal_texture;
     bool needs_gamma_convert = false;
-    if (!is_rgb10a2_format(dst_format)) {
+    // The buffer-backed PWL pass writes normalized color directly to any
+    // writable guest-output format. The table shader still has a fixed
+    // RGB10A2 output format and needs the intermediate conversion.
+    if (!use_pwl_gamma_ramp && !is_rgb10a2_format(dst_format)) {
       if (!gamma_output_texture_ || gamma_output_width_ != copy_width ||
           gamma_output_height_ != copy_height) {
         if (gamma_output_texture_) {
@@ -1545,9 +1654,8 @@ bool MetalPresenter::CopyTextureToGuestOutput(MTL::Texture* source_texture, id d
 
     id<MTLComputePipelineState> pipeline =
         use_pwl_gamma_ramp ? apply_gamma_pwl_pipeline_ : apply_gamma_table_pipeline_;
-    id<MTLTexture> ramp_texture =
-        use_pwl_gamma_ramp ? gamma_ramp_pwl_texture_ : gamma_ramp_table_texture_;
-    if (!pipeline || !ramp_texture) {
+    id<MTLTexture> ramp_texture = gamma_ramp_table_texture_;
+    if (!pipeline || (use_pwl_gamma_ramp ? !gamma_ramp_buffer_ : !ramp_texture)) {
       XELOGE("MetalPresenter::CopyTextureToGuestOutput: missing gamma pipeline");
       return false;
     }
@@ -1555,14 +1663,24 @@ bool MetalPresenter::CopyTextureToGuestOutput(MTL::Texture* source_texture, id d
     struct ApplyGammaConstants {
       uint32_t width;
       uint32_t height;
+      uint32_t flags;
     } constants;
     constants.width = copy_width;
     constants.height = copy_height;
+    constants.flags = swap_rb_after_gamma ? 1u : 0u;
 
     [compute_encoder setComputePipelineState:pipeline];
-    [compute_encoder setTexture:ramp_texture atIndex:0];
-    [compute_encoder setTexture:(__bridge id<MTLTexture>)sample_texture atIndex:1];
-    [compute_encoder setTexture:gamma_dest_texture atIndex:2];
+    if (use_pwl_gamma_ramp) {
+      [compute_encoder setTexture:(__bridge id<MTLTexture>)sample_texture atIndex:0];
+      [compute_encoder setTexture:gamma_dest_texture atIndex:1];
+      [compute_encoder setBuffer:gamma_ramp_buffer_
+                          offset:gamma_ramp_pwl_buffer_offset_
+                         atIndex:1];
+    } else {
+      [compute_encoder setTexture:ramp_texture atIndex:0];
+      [compute_encoder setTexture:(__bridge id<MTLTexture>)sample_texture atIndex:1];
+      [compute_encoder setTexture:gamma_dest_texture atIndex:2];
+    }
     [compute_encoder setBytes:&constants length:sizeof(constants) atIndex:0];
 
     const MTLSize threads_per_threadgroup = MTLSizeMake(16, 8, 1);
@@ -1582,8 +1700,8 @@ bool MetalPresenter::CopyTextureToGuestOutput(MTL::Texture* source_texture, id d
       last_used_shader = true;
     }
 
-    bool swap_rb_after_gamma = force_swap_rb && !swizzle_view_used;
-    if (needs_gamma_convert || swap_rb_after_gamma) {
+    if (needs_gamma_convert ||
+        (swap_rb_after_gamma && !use_pwl_gamma_ramp)) {
       if (!EnsureCopyTextureConvertPipelines()) {
         return false;
       }
@@ -1633,10 +1751,14 @@ bool MetalPresenter::CopyTextureToGuestOutput(MTL::Texture* source_texture, id d
   // manifest as diagonal splits / corrupted colors in captures.
   bool needs_shader = src_format != dst_format || swap_rb_in_shader || decode_srgb || encode_srgb;
   if (needs_shader) {
-    XELOGW("MetalPresenter::CopyTextureToGuestOutput: {} src={} dst={} - using "
-           "shader conversion",
-           swap_rb_in_shader ? "forced swap_rb" : "pixel format mismatch", int(src_format),
-           int(dst_format));
+    if (last_src_format != src_format || last_dst_format != dst_format ||
+        last_swap_rb != swap_rb_in_shader || !last_used_shader) {
+      XELOGI(
+          "MetalPresenter::CopyTextureToGuestOutput: {} src={} dst={} - using "
+          "shader conversion",
+          swap_rb_in_shader ? "forced swap_rb" : "pixel format mismatch",
+          int(src_format), int(dst_format));
+    }
 
     if (!EnsureCopyTextureConvertPipelines()) {
       return false;

@@ -239,6 +239,14 @@ class ShaderStorageWriter {
           xe::path_to_utf8(pipeline_storage_file_path));
       return false;
     }
+    // In append/update mode, the initial read position is at the end of the
+    // file on macOS. Explicitly rewind before validating the existing header.
+    if (!xe::filesystem::Seek(pipeline_storage_file_, 0, SEEK_SET)) {
+      XELOGE("Failed to seek to the pipeline storage header");
+      fclose(pipeline_storage_file_);
+      pipeline_storage_file_ = nullptr;
+      return false;
+    }
 
     // Read pipeline descriptions.
     const uint32_t pipeline_storage_version_swapped =
@@ -298,6 +306,12 @@ class ShaderStorageWriter {
         pipeline_storage_file_ = nullptr;
         return false;
       }
+      if (fflush(pipeline_storage_file_)) {
+        XELOGE("Failed to flush pipeline storage header");
+        fclose(pipeline_storage_file_);
+        pipeline_storage_file_ = nullptr;
+        return false;
+      }
     }
 
     // Open shader storage file.
@@ -310,6 +324,16 @@ class ShaderStorageWriter {
           "Failed to open the guest shader storage file for writing, "
           "persistent shader storage will be disabled: {}",
           xe::path_to_utf8(shader_storage_file_path));
+      fclose(pipeline_storage_file_);
+      pipeline_storage_file_ = nullptr;
+      return false;
+    }
+    // See the pipeline storage seek above. Reading an "a+b" stream without
+    // this seek starts at EOF on macOS and rejects every valid cache.
+    if (!xe::filesystem::Seek(shader_storage_file_, 0, SEEK_SET)) {
+      XELOGE("Failed to seek to the shader storage header");
+      fclose(shader_storage_file_);
+      shader_storage_file_ = nullptr;
       fclose(pipeline_storage_file_);
       pipeline_storage_file_ = nullptr;
       return false;
@@ -337,6 +361,14 @@ class ShaderStorageWriter {
       xe::filesystem::TruncateStdioFile(shader_storage_file_, 0);
       if (!WriteShaderStorageHeader(shader_storage_file_)) {
         XELOGE("Failed to write shader storage header");
+        fclose(shader_storage_file_);
+        shader_storage_file_ = nullptr;
+        fclose(pipeline_storage_file_);
+        pipeline_storage_file_ = nullptr;
+        return false;
+      }
+      if (fflush(shader_storage_file_)) {
+        XELOGE("Failed to flush shader storage header");
         fclose(shader_storage_file_);
         shader_storage_file_ = nullptr;
         fclose(pipeline_storage_file_);
@@ -419,6 +451,9 @@ class ShaderStorageWriter {
     }
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+      if (storage_write_thread_shutdown_) {
+        return;
+      }
       storage_write_shader_queue_.push_back(shader);
     }
     storage_write_request_cond_.notify_one();
@@ -430,6 +465,9 @@ class ShaderStorageWriter {
     }
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+      if (storage_write_thread_shutdown_) {
+        return;
+      }
       storage_write_pipeline_queue_.push_back(description);
     }
     storage_write_request_cond_.notify_one();
@@ -439,6 +477,9 @@ class ShaderStorageWriter {
     bool need_notify = false;
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+      if (storage_write_thread_shutdown_) {
+        return;
+      }
       if (flush_shaders) {
         storage_write_flush_shaders_ = true;
         need_notify = true;
@@ -461,53 +502,31 @@ class ShaderStorageWriter {
     std::vector<uint32_t> ucode_guest_endian;
     ucode_guest_endian.reserve(0xFFFF);
 
-    bool flush_shaders = false;
-    bool flush_pipelines = false;
-
     while (true) {
-      if (flush_shaders) {
-        flush_shaders = false;
-        assert_not_null(shader_storage_file_);
-        fflush(shader_storage_file_);
-      }
-      if (flush_pipelines) {
-        flush_pipelines = false;
-        assert_not_null(pipeline_storage_file_);
-        fflush(pipeline_storage_file_);
-      }
-
-      const Shader* shader = nullptr;
-      TPipelineStoredDescription pipeline_description;
-      bool write_pipeline = false;
+      std::deque<const Shader*> shaders;
+      std::deque<TPipelineStoredDescription> pipeline_descriptions;
+      bool flush_shaders;
+      bool flush_pipelines;
+      bool shutdown;
       {
         std::unique_lock<std::mutex> lock(storage_write_request_lock_);
-        if (storage_write_thread_shutdown_) {
-          return;
-        }
-        if (!storage_write_shader_queue_.empty()) {
-          shader = storage_write_shader_queue_.front();
-          storage_write_shader_queue_.pop_front();
-        } else if (storage_write_flush_shaders_) {
-          storage_write_flush_shaders_ = false;
-          flush_shaders = true;
-        }
-        if (!storage_write_pipeline_queue_.empty()) {
-          std::memcpy(&pipeline_description,
-                      &storage_write_pipeline_queue_.front(),
-                      sizeof(pipeline_description));
-          storage_write_pipeline_queue_.pop_front();
-          write_pipeline = true;
-        } else if (storage_write_flush_pipelines_) {
-          storage_write_flush_pipelines_ = false;
-          flush_pipelines = true;
-        }
-        if (!shader && !write_pipeline && !flush_shaders && !flush_pipelines) {
-          storage_write_request_cond_.wait(lock);
-          continue;
-        }
+        storage_write_request_cond_.wait(lock, [this]() {
+          return storage_write_thread_shutdown_ ||
+                 !storage_write_shader_queue_.empty() ||
+                 !storage_write_pipeline_queue_.empty() ||
+                 storage_write_flush_shaders_ ||
+                 storage_write_flush_pipelines_;
+        });
+        shaders.swap(storage_write_shader_queue_);
+        pipeline_descriptions.swap(storage_write_pipeline_queue_);
+        flush_shaders = storage_write_flush_shaders_;
+        flush_pipelines = storage_write_flush_pipelines_;
+        storage_write_flush_shaders_ = false;
+        storage_write_flush_pipelines_ = false;
+        shutdown = storage_write_thread_shutdown_;
       }
 
-      if (shader) {
+      for (const Shader* shader : shaders) {
         shader_header.ucode_data_hash = shader->ucode_data_hash();
         shader_header.ucode_dword_count = shader->ucode_dword_count();
         shader_header.type = shader->type();
@@ -529,12 +548,29 @@ class ShaderStorageWriter {
         }
       }
 
-      if (write_pipeline) {
+      for (const TPipelineStoredDescription& pipeline_description :
+           pipeline_descriptions) {
         assert_not_null(pipeline_storage_file_);
         if (fwrite(&pipeline_description, sizeof(pipeline_description), 1,
                    pipeline_storage_file_) != 1) {
           XELOGE("Failed to write pipeline description to storage");
         }
+      }
+
+      if (flush_shaders || shutdown) {
+        assert_not_null(shader_storage_file_);
+        if (fflush(shader_storage_file_)) {
+          XELOGE("Failed to flush shader storage");
+        }
+      }
+      if (flush_pipelines || shutdown) {
+        assert_not_null(pipeline_storage_file_);
+        if (fflush(pipeline_storage_file_)) {
+          XELOGE("Failed to flush pipeline storage");
+        }
+      }
+      if (shutdown) {
+        return;
       }
     }
   }

@@ -10,6 +10,7 @@
 #include "xenia/gpu/trace_viewer.h"
 
 #include <cinttypes>
+#include <cstdio>
 
 #include "third_party/half/include/half.hpp"
 #include "third_party/imgui/imgui.h"
@@ -40,6 +41,15 @@
 #include "xenia/ui/window.h"
 #include "xenia/ui/windowed_app_context.h"
 #include "xenia/xbox.h"
+
+DEFINE_bool(trace_viewer_auto_end, false,
+            "Automatically replay through the final command after loading.",
+            "GPU");
+DEFINE_bool(trace_viewer_shader_cache, true,
+            "Initialize persistent shader storage when loading a trace (using "
+            "the same default cache root as the game), so repeated sessions "
+            "reuse compiled shaders instead of recompiling from scratch.",
+            "GPU");
 
 namespace xe {
 namespace gpu {
@@ -190,6 +200,28 @@ bool TraceViewer::Load(const std::string_view trace_file_path) {
     return false;
   }
 
+  // Trace tools never launch a title, so Emulator never initializes shader
+  // storage and every session would recompile all shaders from scratch. Use
+  // the same default cache root as xenia_main so replays share the shader
+  // cache with live game runs. Non-blocking: the viewer stays interactive
+  // while cached pipelines prewarm.
+  if (cvars::trace_viewer_shader_cache && graphics_system_) {
+    uint32_t title_id = 0;
+    auto file = filesystem::OpenFile(xe::to_path(trace_file_path), "rb");
+    if (file) {
+      TraceHeader header = {};
+      if (std::fread(&header, sizeof(header), 1, file) == 1) {
+        title_id = header.title_id;
+      }
+      std::fclose(file);
+    }
+    std::filesystem::path cache_root =
+        xe::filesystem::GetUserFolder() / "Xenia" / "cache_host";
+    graphics_system_->InitializeShaderStorage(cache_root, title_id, false);
+  }
+
+  auto_end_pending_ = cvars::trace_viewer_auto_end;
+
   return true;
 }
 
@@ -209,6 +241,18 @@ void TraceViewer::DrawMultilineString(const std::string_view str) {
 }
 
 void TraceViewer::DrawUI() {
+  if (auto_end_pending_) {
+    auto_end_pending_ = false;
+    if (player_->frame_count()) {
+      const int last_frame = int(player_->frame_count() - 1);
+      player_->SeekFrame(last_frame);
+      const TracePlayer::Frame* frame = player_->current_frame();
+      if (frame && !frame->commands.empty()) {
+        player_->SeekCommand(int(frame->commands.size() - 1));
+      }
+    }
+  }
+
   // ImGui::ShowDemoWindow();
 
   DrawControllerUI();
@@ -422,6 +466,15 @@ void TraceViewer::DrawPacketDisassemblerUI() {
         auto cmd = reinterpret_cast<const GammaRampCommand*>(trace_ptr);
         trace_ptr += sizeof(*cmd) + cmd->encoded_length;
         // ImGui::BulletText("GammaRamp");
+        break;
+      }
+      case TraceCommandType::kShader: {
+        auto cmd = reinterpret_cast<const ShaderCommand*>(trace_ptr);
+        trace_ptr += sizeof(*cmd) + cmd->encoded_length;
+        ImGui::BulletText("<initial %s shader>",
+                          cmd->shader_type == uint32_t(xenos::ShaderType::kVertex)
+                              ? "vertex"
+                              : "pixel");
         break;
       }
     }

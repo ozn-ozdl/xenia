@@ -441,6 +441,11 @@ class Thread : public WaitHandle {
   // The state of the thread object becomes signaled, releasing any other
   // threads that had been waiting for the thread to terminate.
   static void Exit(int exit_code);
+#if XE_PLATFORM_MAC
+  // Signals the thread object before running cleanup that may destroy it.
+  static void ExitWithCleanup(int exit_code, void (*cleanup)(void*),
+                              void* cleanup_context);
+#endif
 
   // Returns the ID of the thread.
   virtual uint32_t system_id() const = 0;

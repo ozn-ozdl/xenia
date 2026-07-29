@@ -15,7 +15,10 @@ if(XENIA_BUILD_MISC)
   add_executable(xenia-gpu-vulkan-trace-viewer
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_trace_viewer_main.cc
   )
-  if(WIN32)
+  if(APPLE)
+    target_sources(xenia-gpu-vulkan-trace-viewer PRIVATE
+      ${PROJECT_SOURCE_DIR}/src/xenia/ui/windowed_app_main_mac.cc)
+  elseif(WIN32)
     target_sources(xenia-gpu-vulkan-trace-viewer PRIVATE
       ${PROJECT_SOURCE_DIR}/src/xenia/ui/windowed_app_main_win.cc)
   else()
@@ -32,7 +35,17 @@ if(XENIA_BUILD_MISC)
     xenia-kernel xenia-patcher xenia-ui xenia-ui-vulkan xenia-vfs
     aes_128 capstone fmt glslang-spirv imgui libavcodec libavutil mspack snappy xxhash
   )
-  if(XE_TARGET_X86_64)
+  if(APPLE)
+    target_link_libraries(xenia-gpu-vulkan-trace-viewer PRIVATE
+      iconv
+      "-framework Metal"
+      "-framework MetalKit"
+      "-weak_framework MetalFX"
+    )
+  endif()
+  if(XE_TARGET_AARCH64)
+    target_link_libraries(xenia-gpu-vulkan-trace-viewer PRIVATE xenia-cpu-backend-a64)
+  elseif(XE_TARGET_X86_64)
     target_link_libraries(xenia-gpu-vulkan-trace-viewer PRIVATE xenia-cpu-backend-x64)
   endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -61,7 +74,17 @@ if(XENIA_BUILD_MISC)
     xenia-kernel xenia-patcher xenia-ui xenia-ui-vulkan xenia-vfs
     aes_128 capstone fmt glslang-spirv imgui libavcodec libavutil mspack snappy xxhash
   )
-  if(XE_TARGET_X86_64)
+  if(APPLE)
+    target_link_libraries(xenia-gpu-vulkan-trace-dump PRIVATE
+      iconv
+      "-framework Metal"
+      "-framework MetalKit"
+      "-weak_framework MetalFX"
+    )
+  endif()
+  if(XE_TARGET_AARCH64)
+    target_link_libraries(xenia-gpu-vulkan-trace-dump PRIVATE xenia-cpu-backend-a64)
+  elseif(XE_TARGET_X86_64)
     target_link_libraries(xenia-gpu-vulkan-trace-dump PRIVATE xenia-cpu-backend-x64)
   endif()
   xe_target_defaults(xenia-gpu-vulkan-trace-dump)

@@ -9,6 +9,7 @@
 
 #include "xenia/gpu/trace_player.h"
 
+#include "xenia/base/logging.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/gpu/registers.h"
@@ -133,7 +134,11 @@ void TracePlayer::PlayTraceOnThread(const uint8_t* trace_data,
       case TraceCommandType::kIndirectBufferStart: {
         auto cmd =
             reinterpret_cast<const IndirectBufferStartCommand*>(trace_ptr);
-        //
+        // The outer PM4_INDIRECT_BUFFER packet is intentionally captured
+        // without its final dword because the packets inside the indirect
+        // buffer are recorded individually. Don't leave an empty indirect
+        // buffer's truncated outer packet pending for PacketEnd to execute.
+        pending_packet = nullptr;
         trace_ptr += sizeof(*cmd) + cmd->count * 4;
         break;
       }
@@ -162,6 +167,9 @@ void TracePlayer::PlayTraceOnThread(const uint8_t* trace_data,
         }
         if (pending_break) {
           playing_trace_ = false;
+          // Signal completion on the break-on-swap path as well so that
+          // WaitOnPlayback() callers (trace-dump) don't hang forever.
+          playback_event_->Set();
           return;
         }
         break;
@@ -235,6 +243,22 @@ void TracePlayer::PlayTraceOnThread(const uint8_t* trace_data,
             reinterpret_cast<const reg::DC_LUT_PWL_DATA*>(gamma_ramps.get() +
                                                           256),
             cmd->rw_component);
+        break;
+      }
+      case TraceCommandType::kShader: {
+        auto cmd = reinterpret_cast<const ShaderCommand*>(trace_ptr);
+        trace_ptr += sizeof(*cmd);
+        std::vector<uint32_t> ucode(cmd->dword_count);
+        if (!DecompressMemory(cmd->encoding_format, trace_ptr,
+                              cmd->encoded_length, ucode.data(),
+                              ucode.size() * sizeof(uint32_t))) {
+          XELOGE("Failed to decompress traced shader state");
+        } else {
+          command_processor->RestoreShader(
+              static_cast<xenos::ShaderType>(cmd->shader_type), ucode.data(),
+              cmd->dword_count);
+        }
+        trace_ptr += cmd->encoded_length;
         break;
       }
     }

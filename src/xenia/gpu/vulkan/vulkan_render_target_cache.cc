@@ -471,6 +471,47 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
     // The first operation will likely be depth self-comparison.
     edram_buffer_usage_ = EdramBufferUsage::kFragmentRead;
   }
+  if (cvars::edram_float10_stats) {
+    VkDeviceSize edram_stats_size =
+        VkDeviceSize(xenos::kEdramSizeBytes *
+                     (draw_resolution_scale_x() * draw_resolution_scale_y()));
+    void* edram_stats_mapping = nullptr;
+    if (ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device, edram_stats_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, edram_stats_buffer_,
+            edram_stats_memory_) &&
+        dfn.vkMapMemory(device, edram_stats_memory_, 0, VK_WHOLE_SIZE, 0,
+                        &edram_stats_mapping) == VK_SUCCESS) {
+      edram_stats_mapping_ = reinterpret_cast<const uint32_t*>(
+          edram_stats_mapping);
+      edram_stats_size_ = edram_stats_size;
+    } else {
+      XELOGE(
+          "VulkanRenderTargetCache: Failed to create the EDRAM statistics "
+          "readback buffer, --edram_float10_stats will not log anything");
+    }
+  }
+  if (cvars::resolve_dest_stats) {
+    VkDeviceSize resolve_dest_stats_size =
+        VkDeviceSize(4096) * sizeof(uint32_t);
+    void* resolve_dest_stats_mapping = nullptr;
+    if (ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device, resolve_dest_stats_size,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback,
+            resolve_dest_stats_buffer_, resolve_dest_stats_memory_) &&
+        dfn.vkMapMemory(device, resolve_dest_stats_memory_, 0, VK_WHOLE_SIZE,
+                        0, &resolve_dest_stats_mapping) == VK_SUCCESS) {
+      resolve_dest_stats_mapping_ =
+          reinterpret_cast<const uint32_t*>(resolve_dest_stats_mapping);
+      resolve_dest_stats_size_ = resolve_dest_stats_size;
+    } else {
+      XELOGE(
+          "VulkanRenderTargetCache: Failed to create the resolve destination "
+          "statistics readback buffer, --resolve_dest_stats will not log "
+          "anything");
+    }
+  }
   edram_buffer_modification_status_ =
       EdramBufferModificationStatus::kUnmodified;
   VkDescriptorPoolSize edram_storage_buffer_descriptor_pool_size;
@@ -1363,6 +1404,19 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
 
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyDescriptorPool, device,
                                          edram_storage_buffer_descriptor_pool_);
+  edram_stats_mapping_ = nullptr;
+  edram_stats_size_ = 0;
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                         edram_stats_buffer_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+                                         edram_stats_memory_);
+  resolve_dest_stats_mapping_ = nullptr;
+  resolve_dest_stats_size_ = 0;
+  resolve_dest_stats_pending_valid_ = false;
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                         resolve_dest_stats_buffer_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+                                         resolve_dest_stats_memory_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
                                          edram_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
@@ -1817,6 +1871,45 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                 resolve_info.copy_dest_base +
                 resolve_info.copy_dest_extent_length;
           }
+          if (cvars::resolve_dest_stats && !scaled_buffer_ready &&
+              resolve_dest_stats_mapping_ && !resolve_info.IsCopyingDepth()) {
+            // Logs the output of the resolve whose copy was recorded
+            // previously, paired with its own saved parameters, then records
+            // a copy of this resolve's destination region (still holding the
+            // previous resolve's output) for the next log. This matches the
+            // one-submission-behind behavior of the EDRAM statistics and of
+            // the Metal backend's direct shared-memory read.
+            if (resolve_dest_stats_pending_valid_) {
+              LogResolveDestStats(
+                  resolve_dest_stats_pending_resolve_,
+                  resolve_dest_stats_mapping_,
+                  size_t(resolve_dest_stats_size_) / sizeof(uint32_t));
+              resolve_dest_stats_pending_valid_ = false;
+            }
+            shared_memory.Use(VulkanSharedMemory::Usage::kRead);
+            VkBufferCopy resolve_dest_stats_copy_region;
+            resolve_dest_stats_copy_region.srcOffset =
+                VkDeviceSize(resolve_info.copy_dest_extent_start);
+            resolve_dest_stats_copy_region.dstOffset = 0;
+            resolve_dest_stats_copy_region.size =
+                std::min<VkDeviceSize>(
+                    resolve_dest_stats_size_,
+                    VkDeviceSize(resolve_info.copy_dest_extent_length) &
+                        ~VkDeviceSize(sizeof(uint32_t) - 1));
+            if (resolve_dest_stats_copy_region.size) {
+              command_buffer.CmdVkCopyBuffer(
+                  shared_memory.buffer(), resolve_dest_stats_buffer_, 1,
+                  &resolve_dest_stats_copy_region);
+              command_processor_.PushBufferMemoryBarrier(
+                  VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
+                  resolve_dest_stats_buffer_, 0, VK_WHOLE_SIZE,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+              resolve_dest_stats_pending_resolve_ = resolve_info;
+              resolve_dest_stats_pending_valid_ = true;
+            }
+          }
+
           VkWriteDescriptorSet write_descriptor_set_dest;
           write_descriptor_set_dest.sType =
               VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1897,6 +1990,16 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
               } else {
                 DumpRenderTargets(dump_base, dump_row_length_used, dump_rows,
                                   dump_pitch);
+
+                if (cvars::edram_float10_stats) {
+                  // Reads whatever the previous copy left in the mapping rather
+                  // than synchronizing, which is accurate enough to compare
+                  // magnitudes, and matches what the Metal backend reports.
+                  LogEdramFloat10Stats(
+                      resolve_info, dump_base, edram_stats_mapping_,
+                      size_t(edram_stats_size_) / sizeof(uint32_t));
+                  CopyEdramForStats();
+                }
               }
             }
 
@@ -2866,6 +2969,26 @@ void VulkanRenderTargetCache::GetEdramBufferUsageMasks(
     default:
       assert_unhandled_case(usage);
   }
+}
+
+void VulkanRenderTargetCache::CopyEdramForStats() {
+  if (!edram_stats_mapping_) {
+    return;
+  }
+  UseEdramBuffer(EdramBufferUsage::kTransferRead);
+  command_processor_.SubmitBarriers(
+      true, VulkanCommandProcessor::BarrierSubmitSource::kRenderTargetCache);
+  VkBufferCopy copy_region;
+  copy_region.srcOffset = 0;
+  copy_region.dstOffset = 0;
+  copy_region.size = edram_stats_size_;
+  command_processor_.deferred_command_buffer().CmdVkCopyBuffer(
+      edram_buffer_, edram_stats_buffer_, 1, &copy_region);
+  command_processor_.PushBufferMemoryBarrier(
+      VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
+      edram_stats_buffer_, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+      VK_ACCESS_HOST_READ_BIT);
 }
 
 void VulkanRenderTargetCache::UseEdramBuffer(EdramBufferUsage new_usage) {

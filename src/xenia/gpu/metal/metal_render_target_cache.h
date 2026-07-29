@@ -160,6 +160,13 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
       MTL::RenderPassDescriptor* pass_descriptor,
       uint32_t expected_sample_count = 1,
       bool fallback_depth_attachment_required = false) const;
+  // Must be called when an encoder has actually been created from
+  // pass_descriptor. Marks the first-use clears baked into it as performed and
+  // dirties the descriptor so the next pass loads the cleared contents instead
+  // of clearing again. No-op if pass_descriptor is not the cached descriptor
+  // (it was rebuilt before any encoder performed the clears).
+  void ConsumeRenderPassDescriptorClears(
+      MTL::RenderPassDescriptor* pass_descriptor);
   bool HasPendingDrawPassTransfers() const {
     return pending_draw_pass_transfer_mask_ != 0;
   }
@@ -194,12 +201,42 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
       uint64_t direct_host_reject_depth_no_fast = 0;
     };
 
+    struct ResolveClearTelemetry {
+      // Render passes clearing both the depth and the color destination of
+      // one resolve through clear load actions (counted once per pass).
+      uint64_t load_action_merged_passes = 0;
+      // Per-target clears performed by the clear load action of an
+      // otherwise-empty render pass.
+      uint64_t load_action_single_target = 0;
+      // Per-target clears performed by a clear draw within a transfer pass.
+      uint64_t draw_clears = 0;
+    };
+
+    struct ResolvePlanTelemetry {
+      uint64_t total = 0;
+      uint64_t invalid = 0;
+      uint64_t noop = 0;
+      uint64_t copy_only = 0;
+      uint64_t clear_only = 0;
+      uint64_t copy_and_clear = 0;
+      uint64_t neither = 0;
+    };
+
     ResolveDirectHostTelemetry resolve_direct_host = {};
+    ResolveClearTelemetry resolve_clear = {};
+    ResolvePlanTelemetry resolve_plan = {};
   };
   TelemetryStats GetAndResetTelemetryStats();
 
   bool IsRenderPassDescriptorDirty() const {
     return render_pass_descriptor_dirty_;
+  }
+  // Incremented every time the cached render pass descriptor is rebuilt.
+  // Combined with the descriptor pointer, this lets callers cache state
+  // derived from the descriptor (such as pipeline attachment formats) without
+  // being fooled by a new descriptor reusing the same allocation address.
+  uint64_t GetRenderPassDescriptorBuildId() const {
+    return render_pass_descriptor_build_id_;
   }
 
   // Get current render targets for capture
@@ -539,8 +576,16 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   // Render pass descriptor cache
   MTL::RenderPassDescriptor* cached_render_pass_descriptor_ = nullptr;
   bool render_pass_descriptor_dirty_ = true;
+  uint64_t render_pass_descriptor_build_id_ = 0;
   uint32_t cached_render_pass_descriptor_sample_count_ = 0;
   bool cached_render_pass_descriptor_fallback_depth_required_ = false;
+  // Attachments with a first-use clear baked into
+  // cached_render_pass_descriptor_ that no encoder has performed yet (index 0
+  // is depth, 1 + i are color targets). needs_initial_clear() stays set on
+  // these until ConsumeRenderPassDescriptorClears, so descriptor builds that
+  // never become an encoder don't drop the clear.
+  std::array<MetalRenderTarget*, 1 + xenos::kMaxColorRenderTargets>
+      cached_render_pass_descriptor_pending_clears_ = {};
 
   // Transient dummy color target used for passes with no bound color render
   // targets, so the render pass/pipeline still has a matching color output.
@@ -582,9 +627,9 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
       TransferAttachmentFormats& attachment_formats_out) const;
   bool GetCurrentTransferAttachmentFormats(
       TransferAttachmentFormats& attachment_formats_out) const;
-  bool CanQueueDrawPassTransfers(uint32_t render_target_index,
-                                 RenderTarget* const* render_targets,
-                                 const std::vector<Transfer>& transfers) const;
+  bool CanQueueDrawPassTransfers(
+      uint32_t render_target_index, RenderTarget* const* render_targets,
+      const std::vector<Transfer>& transfers) const;
   bool PendingDrawPassTransfersFullyOverwriteTarget(
       uint32_t render_target_index, RenderTarget* render_target,
       const std::vector<Transfer>& transfers) const;
@@ -647,6 +692,17 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
       MTL::CompareFunction depth_compare, bool depth_write, bool stencil_enable,
       uint32_t stencil_write_mask);
 
+  // Converts a guest resolve clear value to Metal render pass clear values
+  // for the destination render target. Returns false when the clear value
+  // cannot be expressed as a clear load action on the pixel format used for
+  // transfers and clears (packed-integer ownership formats, and 32-bit float
+  // raw values not exactly representable as float).
+  bool GetResolveClearLoadActionValues(RenderTargetKey dest_key,
+                                       uint64_t clear_value,
+                                       MTL::ClearColor& clear_color_out,
+                                       double& clear_depth_out,
+                                       uint32_t& clear_stencil_out) const;
+
   // Sole host-side transfer and resolve-clear execution entry point.
   bool PerformTransfersAndResolveClears(
       uint32_t render_target_count, RenderTarget* const* render_targets,
@@ -660,10 +716,14 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
 
   // Writes contents of host render targets within rectangles from
   // ResolveInfo::GetCopyEdramTileSpan to edram_buffer_.
+  // If `encoder` is non-null, dump dispatches are encoded into it and the
+  // encoder is left open for the caller (resolve-copy reuse / sticky batching).
+  // If null, a temporary compute encoder is created and ended here.
   void DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,
                          uint32_t dump_rows, uint32_t dump_pitch,
                          MTL::CommandBuffer* command_buffer = nullptr,
-                         const char* encoder_label = nullptr);
+                         const char* encoder_label = nullptr,
+                         MTL::ComputeCommandEncoder* encoder = nullptr);
 
   bool TryDirectHostResolveCopy(
       const draw_util::ResolveInfo& resolve_info,
@@ -680,6 +740,8 @@ class MetalRenderTargetCache final : public gpu::RenderTargetCache {
   bool PrepareResolveDestinationBuffer(
       const draw_util::ResolveInfo& resolve_info, bool draw_resolution_scaled,
       ResolveDestinationBuffer& destination);
+  void LogEdramFloat10Stats(const draw_util::ResolveInfo& resolve_info,
+                            uint32_t dump_base);
   MTL::ComputePipelineState* GetResolvePipeline(
       draw_util::ResolveCopyShaderIndex copy_shader, bool scaled) const;
   MTL::ComputePipelineState* GetDirectHostResolvePipeline(

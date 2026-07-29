@@ -583,8 +583,15 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
         uint32_t title_id = kernel_state_->GetExecutableModule()->title_id();
         auto file_name = fmt::format("{:08X}_{}.xtr", title_id, counter_ - 1);
         auto path = trace_frame_path_ / file_name;
-        trace_writer_.Open(path, title_id);
-        InitializeTrace();
+        if (trace_writer_.Open(path, title_id)) {
+          XELOGI("GPU frame trace opened: {}",
+                 std::filesystem::absolute(path).string());
+          InitializeTrace();
+        } else {
+          XELOGE("Unable to open GPU frame trace: {}",
+                 std::filesystem::absolute(path).string());
+          trace_state_ = TraceState::kDisabled;
+        }
       }
     }
 #endif
@@ -1537,7 +1544,11 @@ void COMMAND_PROCESSOR::ExecutePacket(uint32_t ptr, uint32_t count) {
   reader_.set_write_offset(count * sizeof(uint32_t));
 
   do {
-    if (!COMMAND_PROCESSOR::ExecutePacket()) {
+    // This overload is called through a CommandProcessor pointer by trace
+    // playback. Dispatch the packet to the active backend instead of
+    // explicitly calling the base implementation, whose IssueDraw stub always
+    // returns false.
+    if (!ExecutePacket()) {
       XELOGE("**** ExecutePacket: Failed to execute packet.");
       assert_always();
       break;

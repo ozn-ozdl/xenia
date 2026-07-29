@@ -2695,9 +2695,24 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
   XE_TRACE_SCOPED("gpu", "IssueDraw");
 
+  auto trace_draw_failure = [](const char* reason) {
+    static uint32_t failure_count = 0;
+    if (failure_count++ < 32) {
+      XELOGE("Vulkan trace draw failure: {}", reason);
+    }
+    return false;
+  };
+
   const RegisterFile& regs = *register_file_;
 
   xenos::EdramMode edram_mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+  {
+    static uint32_t traced_draw_count = 0;
+    if (traced_draw_count++ < 32) {
+      XELOGI("Vulkan trace draw state: edram_mode={} primitive={} indices={}",
+             uint32_t(edram_mode), uint32_t(prim_type), index_count);
+    }
+  }
   if (edram_mode == xenos::EdramMode::kCopy) {
     // Special copy handling.
     return IssueCopy();
@@ -2712,7 +2727,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   auto vertex_shader = static_cast<VulkanShader*>(active_vertex_shader());
   if (!vertex_shader) {
     // Always need a vertex shader.
-    return false;
+    return trace_draw_failure("no active vertex shader");
   }
   pipeline_cache_->AnalyzeShaderUcode(*vertex_shader);
   // TODO(Triang3l): If the shader uses memory export, but
@@ -2777,12 +2792,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   // CompletedSubmissionUpdated.
   for (uint32_t i = 0; i < 2; ++i) {
     if (!BeginSubmission(true)) {
-      return false;
+      return trace_draw_failure("BeginSubmission");
     }
 
     // Process primitives.
     if (!primitive_processor_->Process(primitive_processing_result)) {
-      return false;
+      return trace_draw_failure("primitive processing");
     }
     if (!primitive_processing_result.host_draw_vertex_count) {
       // Nothing to draw.
@@ -2825,7 +2840,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
                      : nullptr;
     if (!pipeline_cache_->EnsureShadersTranslated(vertex_shader_translation,
                                                   pixel_shader_translation)) {
-      return false;
+      return trace_draw_failure("shader translation");
     }
 
     // Obtain the samplers. Note that the bindings don't depend on the shader
@@ -2909,7 +2924,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
   if (!render_target_cache_->Update(is_rasterization_done,
                                     normalized_depth_control,
                                     normalized_color_mask, *vertex_shader)) {
-    return false;
+    return trace_draw_failure("render target update");
   }
 
   // Create the pipeline (for this, need the render pass from the render target
@@ -2921,7 +2936,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
           primitive_processing_result, normalized_depth_control,
           normalized_color_mask,
           render_target_cache_->last_update_render_pass_key(), &pipeline)) {
-    return false;
+    return trace_draw_failure("pipeline configuration");
   }
 
   VkPipeline current_pipeline =
@@ -3360,12 +3375,14 @@ bool VulkanCommandProcessor::IssueCopy() {
   XE_TRACE_SCOPED("gpu", "IssueCopy");
 
   if (!BeginSubmission(true)) {
+    XELOGE("Vulkan trace copy failure: BeginSubmission");
     return false;
   }
 
   uint32_t written_address, written_length;
   if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
                                      written_address, written_length)) {
+    XELOGE("Vulkan trace copy failure: render target resolve");
     return false;
   }
 

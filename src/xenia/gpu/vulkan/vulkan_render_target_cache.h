@@ -295,6 +295,24 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   VkDescriptorPool edram_storage_buffer_descriptor_pool_ = VK_NULL_HANDLE;
   VkDescriptorSet edram_storage_buffer_descriptor_set_;
 
+  // Persistently mapped copy of the EDRAM buffer for --edram_float10_stats.
+  VkDeviceMemory edram_stats_memory_ = VK_NULL_HANDLE;
+  VkBuffer edram_stats_buffer_ = VK_NULL_HANDLE;
+  const uint32_t* edram_stats_mapping_ = nullptr;
+  VkDeviceSize edram_stats_size_ = 0;
+  void CopyEdramForStats();
+
+  // Persistently mapped staging copy of the resolve destination region for
+  // --resolve_dest_stats. Holds the output of the previously logged resolve
+  // (one submission behind rather than synchronizing, like the EDRAM
+  // statistics), paired with the parameters saved when its copy was recorded.
+  VkDeviceMemory resolve_dest_stats_memory_ = VK_NULL_HANDLE;
+  VkBuffer resolve_dest_stats_buffer_ = VK_NULL_HANDLE;
+  const uint32_t* resolve_dest_stats_mapping_ = nullptr;
+  VkDeviceSize resolve_dest_stats_size_ = 0;
+  bool resolve_dest_stats_pending_valid_ = false;
+  draw_util::ResolveInfo resolve_dest_stats_pending_resolve_;
+
   VkPipelineLayout resolve_copy_pipeline_layout_ = VK_NULL_HANDLE;
   static const ResolveCopyShaderCode
       kResolveCopyShaders[size_t(draw_util::ResolveCopyShaderIndex::kCount)];

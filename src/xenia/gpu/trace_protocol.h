@@ -23,7 +23,8 @@ static constexpr char kTraceExtension[] = "xtr";
 // Other changes besides the file format may require bumps, such as
 // anything that changes what is recorded into the files (new GPU
 // command processor commands, etc).
-constexpr uint32_t kTraceFormatVersion = 1;
+constexpr uint32_t kTraceFormatVersion = 2;
+constexpr uint32_t kTraceFormatVersionLegacy = 1;
 
 // Trace file header identifying information about the trace.
 // This must be positioned at the start of the file and must only occur once.
@@ -55,6 +56,7 @@ enum class TraceCommandType : uint32_t {
   kEvent,
   kRegisters,
   kGammaRamp,
+  kShader,
 };
 
 struct PrimaryBufferStartCommand {
@@ -168,6 +170,16 @@ struct GammaRampCommand {
   // Number of bytes the ramps occupy in the trace file in their encoded form.
   // If no encoding is used, this will be sizeof(uint32_t) * (256 + 3 * 128).
   uint32_t encoded_length;
+};
+
+// An already-bound shader captured at trace initialization. Microcode dwords
+// use the same big-endian byte order as guest memory.
+struct ShaderCommand {
+  TraceCommandType type;
+  uint32_t shader_type;
+  MemoryEncodingFormat encoding_format;
+  uint32_t encoded_length;
+  uint32_t dword_count;
 };
 
 }  // namespace gpu

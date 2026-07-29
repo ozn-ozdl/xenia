@@ -54,6 +54,7 @@
 #endif  // XE_PLATFORM_WIN32
 #if XE_PLATFORM_MAC
 #include "xenia/gpu/metal/metal_graphics_system.h"
+#include "xenia/hid/gip/gip_hid.h"
 #endif  // XE_PLATFORM_MAC
 
 // Available input drivers:
@@ -77,7 +78,7 @@
 #elif XE_PLATFORM_MAC
 #define APU_OPTIONS "[any, nop, sdl]"
 #define GPU_OPTIONS "[any, metal, vulkan, null]"
-#define HID_OPTIONS "[any, nop, sdl]"
+#define HID_OPTIONS "[any, gip, nop, sdl]"
 #else
 #define APU_OPTIONS "[any, nop, sdl]"
 #define GPU_OPTIONS "[any, vulkan, null]"
@@ -449,6 +450,9 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
         xe::hid::nop::Create(window, EmulatorWindow::kZOrderHidInput));
   } else {
     Factory<hid::InputDriver, ui::Window*, size_t> factory;
+#if XE_PLATFORM_MAC
+    factory.Add("gip", xe::hid::gip::Create);
+#endif  // XE_PLATFORM_MAC
 #if XE_PLATFORM_WIN32
     factory.Add("xinput", xe::hid::xinput::Create);
 #endif  // XE_PLATFORM_WIN32

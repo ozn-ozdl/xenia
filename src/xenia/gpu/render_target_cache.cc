@@ -9,8 +9,10 @@
 
 #include "xenia/gpu/render_target_cache.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
@@ -20,8 +22,26 @@
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/registers.h"
+#include "xenia/gpu/texture_info.h"
 #include "xenia/gpu/xenos.h"
 
+DEFINE_bool(
+    edram_float10_stats, false,
+    "Log decoded float10 (7e3) value statistics of the EDRAM region read by "
+    "each color resolve. Makes the backend's EDRAM buffer CPU-readable, so it "
+    "costs performance. Emitted from backend-independent code so logs from "
+    "different graphics backends can be diffed directly.",
+    "GPU");
+DEFINE_bool(
+    resolve_dest_stats, false,
+    "Log decoded value statistics of the guest shared-memory region each "
+    "color resolve is about to overwrite, which holds the output of the "
+    "previous resolve to that region (one submission behind rather than "
+    "synchronizing, which is accurate enough for magnitude comparison). "
+    "Decoded per channel according to the resolve's destination format and "
+    "emitted from backend-independent code so logs from different graphics "
+    "backends can be diffed directly.",
+    "GPU");
 DEFINE_bool(
     depth_transfer_not_equal_test, true,
     "When transferring data between depth render targets, use the \"not "
@@ -575,7 +595,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
 
   auto rb_surface_info = regs.Get<reg::RB_SURFACE_INFO>();
   xenos::MsaaSamples msaa_samples = rb_surface_info.msaa_samples;
-  if (cvars::vulkan_debug_force_1x_msaa) {
+  if (cvars::vulkan_debug_force_1x_msaa || cvars::metal_debug_force_1x_msaa) {
     msaa_samples = xenos::MsaaSamples::k1X;
   }
   assert_true(msaa_samples <= xenos::MsaaSamples::k4X);
@@ -1389,6 +1409,112 @@ RenderTargetCache::PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
       std::forward_as_tuple(xenos::kEdramTileCount, render_target_key,
                             RenderTargetKey(), RenderTargetKey()));
   return render_target;
+}
+
+void RenderTargetCache::LogEdramFloat10Stats(
+    const draw_util::ResolveInfo& resolve_info, uint32_t dump_base,
+    const uint32_t* edram, size_t edram_dwords) {
+  if (!edram || resolve_info.IsCopyingDepth()) {
+    return;
+  }
+  xenos::ColorRenderTargetFormat source_format =
+      xenos::ColorRenderTargetFormat(resolve_info.color_edram_info.format);
+  if (source_format != xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT &&
+      source_format !=
+          xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) {
+    return;
+  }
+  constexpr size_t kEdramTileDwords =
+      xenos::kEdramTileWidthSamples * xenos::kEdramTileHeightSamples;
+  constexpr size_t kSampleDwords = 4096;
+  size_t begin = size_t(dump_base) * kEdramTileDwords;
+  if (begin >= edram_dwords) {
+    return;
+  }
+  size_t count = std::min(kSampleDwords, edram_dwords - begin);
+  float min_value = std::numeric_limits<float>::max();
+  float max_value = 0.0f;
+  double sum = 0.0;
+  uint32_t saturated = 0;
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t packed = edram[begin + i];
+    for (uint32_t c = 0; c < 3; ++c) {
+      uint32_t f10 = (packed >> (c * 10)) & 0x3FFu;
+      float value = xenos::Float7e3To32(f10);
+      min_value = std::min(min_value, value);
+      max_value = std::max(max_value, value);
+      sum += value;
+      if (f10 >= 0x3FFu) {
+        ++saturated;
+      }
+    }
+  }
+  XELOGI(
+      "EdramFloat10[{}]: fmt={} base_tiles={} exp_bias={} | min={:.4f} "
+      "max={:.4f} mean={:.4f} saturated={}/{}",
+      edram_float10_stats_index_++,
+      xenos::GetColorRenderTargetFormatName(source_format), dump_base,
+      int32_t(resolve_info.copy_dest_info.copy_dest_exp_bias), min_value,
+      max_value, sum / double(count * 3), saturated, count * 3);
+}
+
+void RenderTargetCache::LogResolveDestStats(
+    const draw_util::ResolveInfo& resolve_info, const uint32_t* dest,
+    size_t dest_dwords) {
+  if (!dest || !dest_dwords || resolve_info.IsCopyingDepth()) {
+    return;
+  }
+  xenos::ColorFormat dest_format = resolve_info.copy_dest_info.copy_dest_format;
+  uint32_t channel_shift;
+  uint32_t channel_mask;
+  float channel_scale;
+  switch (dest_format) {
+    case xenos::ColorFormat::k_2_10_10_10:
+      channel_shift = 10;
+      channel_mask = 0x3FFu;
+      channel_scale = 1.0f / 1023.0f;
+      break;
+    case xenos::ColorFormat::k_8_8_8_8:
+      channel_shift = 8;
+      channel_mask = 0xFFu;
+      channel_scale = 1.0f / 255.0f;
+      break;
+    default:
+      return;
+  }
+  constexpr size_t kSampleDwords = 4096;
+  size_t count = std::min(dest_dwords, kSampleDwords);
+  float min_value[3] = {std::numeric_limits<float>::max(),
+                        std::numeric_limits<float>::max(),
+                        std::numeric_limits<float>::max()};
+  float max_value[3] = {};
+  double sum[3] = {};
+  uint32_t clipped[3] = {};
+  const xenos::Endian dest_endian =
+      xenos::Endian(uint32_t(resolve_info.copy_dest_info.copy_dest_endian));
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t packed = xenos::GpuSwap(dest[i], dest_endian);
+    for (uint32_t c = 0; c < 3; ++c) {
+      uint32_t raw = (packed >> (c * channel_shift)) & channel_mask;
+      float value = float(raw) * channel_scale;
+      min_value[c] = std::min(min_value[c], value);
+      max_value[c] = std::max(max_value[c], value);
+      sum[c] += value;
+      if (raw == channel_mask) {
+        ++clipped[c];
+      }
+    }
+  }
+  XELOGI(
+      "ResolveDest[{}]: fmt={} exp_bias={} dest=0x{:08X} | "
+      "min={:.4f}/{:.4f}/{:.4f} max={:.4f}/{:.4f}/{:.4f} "
+      "mean={:.4f}/{:.4f}/{:.4f} clipped={}/{}/{} n={}",
+      resolve_dest_stats_index_++, FormatInfo::GetName(uint32_t(dest_format)),
+      int32_t(resolve_info.copy_dest_info.copy_dest_exp_bias),
+      resolve_info.copy_dest_base, min_value[0], min_value[1], min_value[2],
+      max_value[0], max_value[1], max_value[2], sum[0] / double(count),
+      sum[1] / double(count), sum[2] / double(count), clipped[0], clipped[1],
+      clipped[2], count);
 }
 
 void RenderTargetCache::PixelShaderInterlockFullEdramBarrierPlaced() {

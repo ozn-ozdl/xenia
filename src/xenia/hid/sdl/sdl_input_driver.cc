@@ -33,6 +33,9 @@ DEFINE_path(mappings_file, "gamecontrollerdb.txt",
 DEFINE_bool(keyboard, true,
             "Enable a simple keyboard-backed virtual controller for testing.",
             "HID.SDL");
+// Migrate configurations created while the keyboard controller default was
+// disabled. Explicit command-line and per-title overrides still take priority.
+UPDATE_from_bool(keyboard, 2026, 7, 18, 11, false);
 DEFINE_int32(keyboard_user_index, 0,
              "Controller slot [0, 3] that receives SDL keyboard input.",
              "HID.SDL");
@@ -264,6 +267,10 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index,
   if (std::memcmp(&virtual_state.gamepad, &gamepad, sizeof(gamepad)) != 0) {
     virtual_state.packet_number++;
     virtual_state.gamepad = gamepad;
+    if (gamepad.buttons) {
+      XELOGI("SDL XInput state: user {} buttons=0x{:04X}", user_index,
+             uint16_t(gamepad.buttons));
+    }
   }
   std::memcpy(out_state, &virtual_state, sizeof(*out_state));
   return X_ERROR_SUCCESS;
@@ -502,11 +509,28 @@ void SDLInputDriver::OnKey(ui::KeyEvent& e, bool is_down) {
   }
   std::lock_guard<std::mutex> lock(keyboard_state_mutex_);
   key_states_[virtual_key] = is_down;
+  if (is_down &&
+      (e.virtual_key() == ui::VirtualKey::kSpace ||
+       e.virtual_key() == ui::VirtualKey::kReturn ||
+       e.virtual_key() == ui::VirtualKey::kV ||
+       e.virtual_key() == ui::VirtualKey::kK)) {
+    // Either confirm key exposes both A and Start. Games disagree on which
+    // one advances a "Press Start" screen, and a 250 ms pulse prevents a fast
+    // Cocoa key-up from disappearing between guest XInput polls.
+    keyboard_button_pulse_mask_ =
+        X_INPUT_GAMEPAD_A | X_INPUT_GAMEPAD_START;
+    keyboard_button_pulse_deadline_ms_ =
+        Clock::QueryHostUptimeMillis() + 250;
+    XELOGI("SDL keyboard: queued A+Start pulse for controller slot {}",
+           cvars::keyboard_user_index);
+  }
 }
 
 void SDLInputDriver::ClearKeyboardState() {
   std::lock_guard<std::mutex> lock(keyboard_state_mutex_);
   key_states_.fill(false);
+  keyboard_button_pulse_mask_ = 0;
+  keyboard_button_pulse_deadline_ms_ = 0;
 }
 
 void SDLInputDriver::OnControllerDeviceAdded(const SDL_Event& event) {
@@ -856,7 +880,12 @@ bool SDLInputDriver::IsKeyboardEnabledForUser(uint32_t user_index) const {
 X_INPUT_GAMEPAD SDLInputDriver::GetKeyboardGamepadState(
     uint32_t user_index) const {
   X_INPUT_GAMEPAD gamepad = {};
-  if (!IsKeyboardEnabledForUser(user_index) || !window()->HasFocus()) {
+  // Key events are delivered by this window's input listener, and the state is
+  // cleared when the window loses focus. Don't also gate polling on
+  // Window::HasFocus: on macOS the Cocoa key-window notification may arrive
+  // while the common Window is still opening, leaving that cached bit false
+  // even though the content view is receiving keyboard events.
+  if (!IsKeyboardEnabledForUser(user_index)) {
     return gamepad;
   }
 
@@ -866,6 +895,7 @@ X_INPUT_GAMEPAD SDLInputDriver::GetKeyboardGamepadState(
     return value < key_states_.size() && key_states_[value];
   };
   uint16_t buttons = 0;
+  const uint64_t host_now_ms = Clock::QueryHostUptimeMillis();
 
   if (is_down(ui::VirtualKey::kUp)) buttons |= X_INPUT_GAMEPAD_DPAD_UP;
   if (is_down(ui::VirtualKey::kDown)) buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
@@ -881,10 +911,20 @@ X_INPUT_GAMEPAD SDLInputDriver::GetKeyboardGamepadState(
   if (is_down(ui::VirtualKey::kQ)) buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
   if (is_down(ui::VirtualKey::kE)) buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
 
-  if (is_down(ui::VirtualKey::kV)) buttons |= X_INPUT_GAMEPAD_A;
-  if (is_down(ui::VirtualKey::kC)) buttons |= X_INPUT_GAMEPAD_B;
+  if (is_down(ui::VirtualKey::kV) || is_down(ui::VirtualKey::kSpace))
+    buttons |= X_INPUT_GAMEPAD_A;
+  if (is_down(ui::VirtualKey::kB)) buttons |= X_INPUT_GAMEPAD_B;
   if (is_down(ui::VirtualKey::kX)) buttons |= X_INPUT_GAMEPAD_X;
-  if (is_down(ui::VirtualKey::kB)) buttons |= X_INPUT_GAMEPAD_Y;
+  if (is_down(ui::VirtualKey::kC)) buttons |= X_INPUT_GAMEPAD_Y;
+
+  if (keyboard_button_pulse_mask_) {
+    if (host_now_ms < keyboard_button_pulse_deadline_ms_) {
+      buttons |= keyboard_button_pulse_mask_;
+    } else {
+      keyboard_button_pulse_mask_ = 0;
+      keyboard_button_pulse_deadline_ms_ = 0;
+    }
+  }
 
   if (is_down(ui::VirtualKey::kS)) gamepad.left_trigger = 0xFF;
   if (is_down(ui::VirtualKey::kW)) gamepad.right_trigger = 0xFF;

@@ -19,8 +19,9 @@ int main(int argc, char** argv) {
                                entry_info.positional_options);
   }
 
-  // Initialize logging. Needs parsed cvars.
-  // xe::InitializeLogging(entry_info.name);
+  // Initialize logging after parsing cvars so console tools report setup and
+  // replay failures instead of exiting silently.
+  xe::InitializeLogging(entry_info.name);
 
   std::vector<std::string> args;
   for (int n = 0; n < argc; n++) {
@@ -29,7 +30,7 @@ int main(int argc, char** argv) {
 
   int result = entry_info.entry_point(args);
 
-  // xe::ShutdownLogging();
+  xe::ShutdownLogging();
 
   return result;
 }

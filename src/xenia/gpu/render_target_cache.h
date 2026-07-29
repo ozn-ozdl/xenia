@@ -219,6 +219,26 @@ class RenderTargetCache {
 
   const RegisterFile& register_file() const { return register_file_; }
 
+  // Logs decoded float10 (7e3) statistics for the EDRAM region a color resolve
+  // is about to read. Emitted from backend-independent code so logs from
+  // different graphics backends can be diffed directly. `edram` must point to
+  // at least `edram_dwords` dwords of EDRAM contents.
+  void LogEdramFloat10Stats(const draw_util::ResolveInfo& resolve_info,
+                            uint32_t dump_base, const uint32_t* edram,
+                            size_t edram_dwords);
+  uint32_t edram_float10_stats_index_ = 0;
+
+  // Logs decoded statistics for the guest shared-memory region a color
+  // resolve is about to overwrite, which holds the output of the previous
+  // resolve to that region (one submission behind, like LogEdramFloat10Stats).
+  // Decoded per channel according to the resolve's destination format and
+  // emitted from backend-independent code so logs from different graphics
+  // backends can be diffed directly. `dest` must point to the first dword of
+  // the resolve's destination extent, with `dest_dwords` dwords readable.
+  void LogResolveDestStats(const draw_util::ResolveInfo& resolve_info,
+                           const uint32_t* dest, size_t dest_dwords);
+  uint32_t resolve_dest_stats_index_ = 0;
+
   virtual bool IsGammaFormatHostStorageSeparate() const = 0;
 
   // Call last in implementation-specific initialization (when things like path

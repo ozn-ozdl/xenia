@@ -27,6 +27,7 @@
 #include "xenia/base/literals.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/mapped_memory.h"
+#include "xenia/base/memory.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/string.h"
 #include "xenia/base/system.h"
@@ -199,7 +200,8 @@ X_STATUS Emulator::Setup(
     std::function<std::unique_ptr<gpu::GraphicsSystem>()>
         graphics_system_factory,
     std::function<std::vector<std::unique_ptr<hid::InputDriver>>(ui::Window*)>
-        input_driver_factory) {
+        input_driver_factory,
+    bool with_presentation_without_window) {
   X_STATUS result = X_STATUS_UNSUCCESSFUL;
 
   display_window_ = display_window;
@@ -298,8 +300,11 @@ X_STATUS Emulator::Setup(
     return result;
   }
 
-  // Add inputSystem to UI
-  imgui_drawer_->LoadInputSystem(input_system_.get());
+  // Windowless tools such as GPU trace dump, and trace viewers that create
+  // their ImGui drawer after emulator setup, don't provide one here.
+  if (imgui_drawer_) {
+    imgui_drawer_->LoadInputSystem(input_system_.get());
+  }
 
   XELOGI("{}: Initializing VFS...", __func__);
   // Bring up the virtual filesystem used by the kernel.
@@ -325,7 +330,7 @@ X_STATUS Emulator::Setup(
   result = graphics_system_->Setup(
       processor_.get(), kernel_state_.get(),
       display_window_ ? &display_window_->app_context() : nullptr,
-      display_window_ != nullptr);
+      display_window_ != nullptr || with_presentation_without_window);
   if (result) {
     XELOGE("{}: Failed to setup graphics_system!", __func__);
     return result;
@@ -1274,9 +1279,6 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     return false;
   }
 
-  // Within range. Pause the emulator and eat the exception.
-  Pause();
-
   // Dump information into the log.
   auto current_thread = kernel::XThread::GetCurrentThread();
   assert_not_null(current_thread);
@@ -1325,7 +1327,38 @@ bool Emulator::ExceptionCallback(Exception* ex) {
                     context->v[i].u32[0], context->v[i].u32[1],
                     context->v[i].u32[2], context->v[i].u32[3]));
   }
+  // Approximate guest call stack: current LR, then walk the PPC stack
+  // backchain (r1 points at the current frame; [r1] is the previous frame's
+  // SP and [r1+8] is the saved LR).
+  crash_msg.append("Guest backtrace (approximate):\n");
+  crash_msg.append(fmt::format("  lr = 0x{:08X}\n",
+                               static_cast<uint32_t>(context->lr)));
+  {
+    uint32_t sp = static_cast<uint32_t>(context->r[1]);
+    for (int frame = 0; frame < 64 && sp; ++frame) {
+      const uint8_t* frame_ptr = memory()->TranslateVirtual(sp);
+      if (!frame_ptr) {
+        break;
+      }
+      const uint32_t backchain = xe::load_and_swap<uint32_t>(frame_ptr);
+      const uint32_t saved_lr = xe::load_and_swap<uint32_t>(frame_ptr + 8);
+      crash_msg.append(fmt::format(
+          "  frame {:2d}: sp=0x{:08X} saved_lr=0x{:08X}\n", frame, sp,
+          saved_lr));
+      // Sanity: stack must grow monotonically and in plausible steps.
+      if (backchain <= sp || (backchain - sp) > (1u << 20)) {
+        break;
+      }
+      sp = backchain;
+    }
+  }
   XELOGE("{}", crash_msg);
+
+  // Pause the emulator and eat the exception. Done AFTER logging the crash
+  // dump: if the pause path stalls (e.g. the audio pause handshake), the
+  // fault details are already in the log instead of being lost to a hang.
+  Pause();
+
   std::string crash_dlg = fmt::format(
       "The guest has crashed.\n\n"
       "Xenia has now paused itself.\n\n"

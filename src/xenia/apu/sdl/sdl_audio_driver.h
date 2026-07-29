@@ -55,8 +55,10 @@ class SDLAudioDriver : public AudioDriver {
   uint32_t frame_size_;
   bool need_format_conversion_;
 
-  // Bounded queue - drop oldest frames when full (matches ALSA ring policy).
-  static constexpr size_t kMaxQueuedFrames = 64;
+  // Bound latency as well as memory. At the normal 48 kHz / 256-sample output
+  // cadence, 8 frames are roughly 43 ms; 64 frames allowed stale audio to
+  // accumulate for roughly 340 ms during GPU-heavy scenes.
+  static constexpr size_t kMaxQueuedFrames = 8;
   std::queue<float*> frames_queued_ = {};
   std::stack<float*> frames_unused_ = {};
   std::mutex frames_mutex_ = {};
