@@ -7191,3 +7191,185 @@ fell by 2.84 ms and neither run had a frame over 33.3 ms. Since the normalized
 CPU measurements agree across all three aggregate CPU metrics while the tail
 difference is determined by only a few frames, retain stage scoping and
 continue watching frame tails in subsequent captures.
+
+## 2026-07-30: backend telemetry bottleneck classification
+
+Diagnostic capture:
+`libMTLHud_xenia_canary_2026_07_30_09_44_17_5s.html`.
+
+The diagnostic command used `--metal_backend_telemetry_interval=30`. This
+interval is measured in guest swaps, not seconds. At Forza's frame rate the
+large multi-line telemetry report was therefore written roughly twice per
+second. The HUD result is intentionally excluded from performance comparison:
+
+| Metric | Stage-scoped 09:33 | Telemetry-heavy 09:44 |
+| --- | ---: | ---: |
+| Mean frame interval | 21.83 ms | 22.83 ms |
+| Median frame interval | 21.57 ms | 21.23 ms |
+| 90th-percentile frame interval | 23.67 ms | 31.17 ms |
+| 95th-percentile frame interval | 24.75 ms | 34.72 ms |
+| 99th-percentile frame interval | 26.53 ms | 42.25 ms |
+| Frames over 33.3 ms | 0 / 229 | 14 / 219 |
+| `XeniaRenderEncoder` average CPU | 70.54 us | 109.60 us |
+| Render-encoder CPU | 9.07 ms | 13.51 ms |
+| Command-buffer CPU | 14.59 ms | 21.03 ms |
+
+The median remaining flat while the upper tail and encoder CPU expand is
+consistent with periodic logging interference, not a rejection of shader-stage
+heap scoping. Future performance captures must use
+`--metal_backend_telemetry=false`. A diagnostic run should normally use at
+least 1800 swaps or interval 0 (shutdown only).
+
+Despite contaminating timing, the counters identify the remaining workload:
+
+- approximately 117 to 130 guest render encoders are created per frame;
+- approximately 85 to 89 active guest render encoders per frame end because a
+  resolve needs a boundary, about 73% of active endings;
+- approximately 83 to 87 resolves per frame perform both copy and clear;
+- native MSL performs approximately 2500 to 3000 draw-constant buffer-offset
+  updates per frame;
+- approximately 14 exact direct-host resolves succeed per frame, leaving most
+  copy-and-clear resolves on the EDRAM fallback route.
+
+Metal 3 cannot encode the fallback compute resolve inside an active render
+encoder. Removing those boundaries therefore requires an ownership-preserving
+deferred/fused resolve design or a Metal 4 command-model path, not another
+render-encoder lifetime heuristic.
+
+## 2026-07-30: prepared-draw native metadata references
+
+Each native-MSL `PreparedDraw` previously deep-copied vertex and pixel
+`DxbcShader::TranslationMetadata`. Both metadata objects contain texture and
+sampler binding vectors and are immutable objects owned by the shader
+translation cache. Forza prepares roughly two thousand draws per frame, making
+the vector copies pure CPU overhead.
+
+Prepared draws now retain pointers to the cache-owned metadata and clear those
+pointers when recycled. Shader translations are retained for the shader
+lifetime, longer than the prepared-draw queue. This does not change generated
+MSL, pipelines, bindings, residency, hazards, or draw ordering.
+
+Release build verification succeeded. Live acceptance requires correct
+gameplay and lower command-buffer/render-encoder CPU in a telemetry-disabled
+Metal HUD capture. The expected effect is CPU-side; GPU time may remain flat.
+
+### Live rejection
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_30_10_58_49_5s.html`.
+
+The capture used the requested telemetry-disabled command, compiled no HUD
+shaders, used the same 1280x720 output, and had nearly identical encoder counts
+and command-buffer GPU time. CPU encoding nevertheless regressed severely:
+
+| Metric | Retained metadata snapshot 09:33 | Metadata references 10:58 |
+| --- | ---: | ---: |
+| `XeniaRenderEncoder` average CPU | 70.54 us | 134.95 us |
+| Render encoders/frame | 224 | 223 |
+| Render-encoder CPU | 9.07 ms | 16.08 ms |
+| Total encoder CPU | 10.03 ms | 17.39 ms |
+| Command-buffer CPU | 14.59 ms | 24.24 ms |
+| Command-buffer GPU | 21.23 ms | 21.70 ms |
+| Mean frame interval | 21.83 ms | 25.29 ms |
+| Median frame interval | 21.57 ms | 24.33 ms |
+| 90th-percentile frame interval | 23.63 ms | 34.72 ms |
+| 95th-percentile frame interval | 24.75 ms | 38.31 ms |
+| 99th-percentile frame interval | 26.53 ms | 52.20 ms |
+| Maximum frame interval | 28.42 ms | 76.74 ms |
+| Frames over 33.3 ms | 0 / 229 | 31 / 198 |
+
+This fails every CPU and frame-tail gate while GPU work remains in the same
+envelope. One plausible explanation is locality: the old prepared-draw copies
+produce per-draw metadata snapshots adjacent to the queued draw, while the
+reference version makes draw encoding chase shader-cache-owned vectors. The
+source change was removed. Keep retained per-draw metadata snapshots unless a
+future design interns compact, immutable metadata into a cache-local arena
+rather than merely replacing copies with pointers.
+
+## 2026-07-30: compact prepared native-MSL metadata
+
+The pointer experiment identified locality as a requirement, but the render
+encoder does not need the complete translation metadata. Texture and sampler
+binding vectors have already been consumed while preparing descriptor indices
+and capturing texture runtime information. Encoding only needs:
+
+- the used constant-buffer mask;
+- the texture-binding count for runtime-info sizing;
+- a three-bit mask selecting the 2D-array, 3D, and cube argument heaps;
+- sampler-heap, shared-memory, primitive-index, and runtime-info flags.
+
+`PreparedDraw` now embeds this compact scalar summary for each shader stage.
+Preparation derives it while the complete translation metadata is already hot.
+Encoding retains per-draw locality without copying vectors or chasing pointers
+back into the shader cache. The summary also replaces the repeated texture
+dimension scan previously performed during render-encoder binding.
+
+Release build verification succeeded. Accept only if a telemetry-disabled live
+capture restores or improves the 09:33 CPU envelope with correct rendering.
+
+### Initial non-contemporaneous comparison
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_30_11_11_59_5s.html`.
+
+The compact summary recovered most of the severe pointer-version regression,
+but did not match the much earlier 09:33 stage-scoped result:
+
+| Metric | Retained metadata 09:33 | Compact metadata 11:11 |
+| --- | ---: | ---: |
+| `XeniaRenderEncoder` average CPU | 70.54 us | 87.31 us |
+| Render encoders/frame | 224 | 222 |
+| Render-encoder CPU | 9.07 ms | 10.81 ms |
+| Total encoder CPU | 10.03 ms | 11.81 ms |
+| Command-buffer CPU | 14.59 ms | 16.38 ms |
+| Command-buffer GPU | 21.23 ms | 21.39 ms |
+| Mean frame interval | 21.83 ms | 22.07 ms |
+| Median frame interval | 21.57 ms | 21.91 ms |
+| 90th-percentile frame interval | 23.63 ms | 23.97 ms |
+| 95th-percentile frame interval | 24.75 ms | 25.68 ms |
+| 99th-percentile frame interval | 26.53 ms | 27.91 ms |
+| Frames over 33.3 ms | 0 / 229 | 0 / 227 |
+
+This initially appeared to fail the CPU gate, so the compact version was
+removed and the retained-metadata baseline was rebuilt. However, the immediate
+restored-baseline repeat showed that encoder CPU had drifted substantially
+since 09:33, invalidating the cross-time attribution.
+
+### Contemporaneous baseline acceptance
+
+Restored retained-metadata baseline:
+`libMTLHud_xenia_canary_2026_07_30_11_17_54_5s.html`.
+
+The 11:11 compact and 11:17 restored-baseline runs are close in time, use the
+same command, compile no HUD shaders, perform almost identical GPU work, and
+create nearly identical encoder counts:
+
+| Metric | Compact metadata 11:11 | Restored metadata 11:17 |
+| --- | ---: | ---: |
+| `XeniaRenderEncoder` average CPU | 87.31 us | 102.08 us |
+| Render encoders/frame | 222 | 223 |
+| Render-encoder CPU | 10.81 ms | 11.65 ms |
+| Total encoder CPU | 11.81 ms | 12.65 ms |
+| Command-buffer CPU | 16.38 ms | 17.55 ms |
+| Command-buffer GPU | 21.39 ms | 21.47 ms |
+| Mean frame interval | 22.07 ms | 22.24 ms |
+| Median frame interval | 21.91 ms | 21.89 ms |
+| 90th-percentile frame interval | 23.97 ms | 24.65 ms |
+| 95th-percentile frame interval | 25.68 ms | 25.76 ms |
+| 99th-percentile frame interval | 27.91 ms | 28.93 ms |
+| Maximum frame interval | 31.05 ms | 43.48 ms |
+| Frames over 33.3 ms | 0 / 227 | 1 / 225 |
+
+Against the contemporaneous restored baseline, compact metadata reduces
+normalized render-encoder CPU by 14.5%, render and total encoder CPU by
+0.84 ms, and command-buffer CPU by 1.17 ms. GPU time is flat. P50 is flat,
+while P90, P95, P99, and maximum frame time all improve.
+
+The restored baseline also proves that 09:33 was an unusually favorable CPU
+sample or that host scheduling/driver state drifted later in the morning.
+Short HUD experiments must therefore use close back-to-back A/B captures;
+absolute comparison to the best historical capture is insufficient.
+
+Reinstate and retain compact prepared metadata. The pointer version remains
+rejected: even against the nearby restored baseline it costs 6.69 ms more
+command-buffer CPU and 4.43 ms more render-encoder CPU.

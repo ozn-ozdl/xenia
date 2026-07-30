@@ -696,6 +696,26 @@ class MetalCommandProcessor final : public CommandProcessor {
     uint32_t sample_stage_bits = 0;
   };
 
+  enum PreparedNativeMslTextureHeap : uint8_t {
+    kPreparedNativeMslTextureHeap2DArray = 1u << 0,
+    kPreparedNativeMslTextureHeap3D = 1u << 1,
+    kPreparedNativeMslTextureHeapCube = 1u << 2,
+  };
+
+  // Cache-local subset of TranslationMetadata needed while encoding a
+  // prepared native-MSL draw. Texture and sampler binding vectors have already
+  // been consumed by PrepareDrawConstants and CaptureTextureRuntimeInfo.
+  struct PreparedNativeMslStageMetadata {
+    uint32_t used_cbuffer_mask = 0;
+    uint32_t texture_binding_count = 0;
+    uint8_t texture_heap_mask = 0;
+    bool uses_sampler_heap = false;
+    bool uses_shared_memory = false;
+    bool uses_primitive_index_constants = false;
+    bool uses_texture_runtime_info = false;
+    bool valid = false;
+  };
+
   template <typename T>
   struct PreparedDrawSpan {
     const T* data_ptr = nullptr;
@@ -746,11 +766,10 @@ class MetalCommandProcessor final : public CommandProcessor {
     MetalTextureCache::TextureMaterializationPlan texture_materialization_plan =
         {};
 
-    DxbcShader::TranslationMetadata native_vertex_metadata = {};
-    DxbcShader::TranslationMetadata native_pixel_metadata = {};
+    PreparedNativeMslStageMetadata native_vertex_metadata = {};
+    PreparedNativeMslStageMetadata native_pixel_metadata = {};
     native_msl::NativeMslStageBindings native_vertex_bindings = {};
     native_msl::NativeMslStageBindings native_pixel_bindings = {};
-    bool native_pixel_metadata_valid = false;
     std::array<uint32_t, 4> native_primitive_index_constants = {};
 
     bool use_tessellation_emulation = false;

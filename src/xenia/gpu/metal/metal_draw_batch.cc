@@ -177,9 +177,10 @@ void MetalCommandProcessor::ResetPreparedDrawForReuse(PreparedDraw& draw) {
   draw.texture_resource_set.source_serial = 0;
   draw.texture_materialization_plan.Reset();
 
+  draw.native_vertex_metadata = {};
+  draw.native_pixel_metadata = {};
   draw.native_vertex_bindings.Clear();
   draw.native_pixel_bindings.Clear();
-  draw.native_pixel_metadata_valid = false;
   draw.native_primitive_index_constants = {};
 
   draw.use_tessellation_emulation = false;

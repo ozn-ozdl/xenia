@@ -4459,12 +4459,47 @@ bool MetalCommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   draw.use_native_msl = use_native_msl;
   draw.use_native_msl_primitive_mesh = use_native_msl_primitive_mesh;
   draw.use_native_msl_tessellation = use_native_msl_tessellation;
+  auto capture_prepared_native_metadata =
+      [](const DxbcShader::TranslationMetadata& source,
+         PreparedNativeMslStageMetadata& destination) {
+        destination = {};
+        destination.used_cbuffer_mask = source.used_cbuffer_mask;
+        destination.texture_binding_count =
+            static_cast<uint32_t>(source.texture_bindings.size());
+        for (const DxbcShader::TextureBinding& binding :
+             source.texture_bindings) {
+          switch (binding.dimension) {
+            case xenos::FetchOpDimension::kCube:
+              destination.texture_heap_mask |=
+                  kPreparedNativeMslTextureHeapCube;
+              break;
+            case xenos::FetchOpDimension::k3DOrStacked:
+              destination.texture_heap_mask |=
+                  kPreparedNativeMslTextureHeap2DArray |
+                  kPreparedNativeMslTextureHeap3D;
+              destination.uses_texture_runtime_info = true;
+              break;
+            case xenos::FetchOpDimension::k1D:
+            case xenos::FetchOpDimension::k2D:
+            default:
+              destination.texture_heap_mask |=
+                  kPreparedNativeMslTextureHeap2DArray;
+              break;
+          }
+        }
+        destination.uses_sampler_heap = !source.sampler_bindings.empty();
+        destination.uses_shared_memory = source.uses_shared_memory;
+        destination.uses_primitive_index_constants =
+            source.uses_primitive_index_constants;
+        destination.valid = true;
+      };
   if (use_native_msl && vertex_translation_metadata) {
-    draw.native_vertex_metadata = *vertex_translation_metadata;
+    capture_prepared_native_metadata(*vertex_translation_metadata,
+                                     draw.native_vertex_metadata);
   }
   if (use_native_msl && pixel_translation_metadata) {
-    draw.native_pixel_metadata = *pixel_translation_metadata;
-    draw.native_pixel_metadata_valid = true;
+    capture_prepared_native_metadata(*pixel_translation_metadata,
+                                     draw.native_pixel_metadata);
   }
   if (use_native_msl) {
     if (vertex_translation_metadata &&
@@ -5484,9 +5519,13 @@ bool MetalCommandProcessor::BindNativeMslDrawResources(
   }
 
   constexpr size_t kNativeRuntimeInfoAlignment = 256;
+  if (!draw.native_vertex_metadata.valid) {
+    XELOGE("Native MSL draw is missing prepared vertex metadata");
+    return false;
+  }
   const bool draw_needs_primitive_index_constants =
       draw.native_vertex_metadata.uses_primitive_index_constants ||
-      (draw.native_pixel_metadata_valid &&
+      (draw.native_pixel_metadata.valid &&
        draw.native_pixel_metadata.uses_primitive_index_constants);
   MTL::Buffer* primitive_index_buffer = nullptr;
   size_t primitive_index_offset = 0;
@@ -5538,7 +5577,7 @@ bool MetalCommandProcessor::BindNativeMslDrawResources(
     return false;
   };
 
-  auto bind_stage = [&](const DxbcShader::TranslationMetadata& metadata,
+  auto bind_stage = [&](const PreparedNativeMslStageMetadata& metadata,
                         size_t stage, bool vertex_stage, bool fragment_stage,
                         bool mesh_stage, bool object_stage) -> bool {
     const auto& system_cbv = cbv_for_stage(stage, kCbvSlotSystem);
@@ -5584,11 +5623,10 @@ bool MetalCommandProcessor::BindNativeMslDrawResources(
       add_render_stage(MTL::RenderStageObject);
     }
 
-    const bool needs_runtime_info =
-        native_msl::UsesTextureRuntimeInfo(metadata);
+    const bool needs_runtime_info = metadata.uses_texture_runtime_info;
     const uint32_t runtime_row_count =
         needs_runtime_info
-            ? std::max<uint32_t>(uint32_t(metadata.texture_bindings.size()), 1)
+            ? std::max<uint32_t>(metadata.texture_binding_count, 1)
             : 0;
     const native_msl::NativeMslStageBindings& native_bindings =
         stage == kStagePixel ? draw.native_pixel_bindings
@@ -5598,33 +5636,19 @@ bool MetalCommandProcessor::BindNativeMslDrawResources(
       XELOGE("Native MSL draw missing captured texture runtime info");
       return false;
     }
-    bool needs_texture_2d_array_heap = false;
-    bool needs_texture_3d_heap = false;
-    bool needs_texture_cube_heap = false;
-    for (const DxbcShader::TextureBinding& binding :
-         metadata.texture_bindings) {
-      switch (binding.dimension) {
-        case xenos::FetchOpDimension::kCube:
-          needs_texture_cube_heap = true;
-          break;
-        case xenos::FetchOpDimension::k3DOrStacked:
-          needs_texture_2d_array_heap = true;
-          needs_texture_3d_heap = true;
-          break;
-        case xenos::FetchOpDimension::k1D:
-        case xenos::FetchOpDimension::k2D:
-        default:
-          needs_texture_2d_array_heap = true;
-          break;
-      }
-    }
+    const bool needs_texture_2d_array_heap =
+        metadata.texture_heap_mask & kPreparedNativeMslTextureHeap2DArray;
+    const bool needs_texture_3d_heap =
+        metadata.texture_heap_mask & kPreparedNativeMslTextureHeap3D;
+    const bool needs_texture_cube_heap =
+        metadata.texture_heap_mask & kPreparedNativeMslTextureHeapCube;
     if ((needs_texture_2d_array_heap && !native_msl_texture_2d_array_heap_) ||
         (needs_texture_3d_heap && !native_msl_texture_3d_heap_) ||
         (needs_texture_cube_heap && !native_msl_texture_cube_heap_)) {
       XELOGE("Native MSL draw missing required texture argument heap buffer");
       return false;
     }
-    if (!metadata.sampler_bindings.empty() && !native_msl_sampler_heap_) {
+    if (metadata.uses_sampler_heap && !native_msl_sampler_heap_) {
       XELOGE("Native MSL draw missing sampler argument heap buffer");
       return false;
     }
@@ -5930,7 +5954,7 @@ bool MetalCommandProcessor::BindNativeMslDrawResources(
       bind_native_buffer(native_msl_texture_cube_heap_, 0,
                          kNativeBufferTextureCubeHeap);
     }
-    if (!metadata.sampler_bindings.empty()) {
+    if (metadata.uses_sampler_heap) {
       bind_native_buffer(native_msl_sampler_heap_, 0, kNativeBufferSamplerHeap);
     }
     if (metadata.uses_shared_memory) {
@@ -5998,7 +6022,7 @@ bool MetalCommandProcessor::BindNativeMslDrawResources(
                   native_object_stage)) {
     return false;
   }
-  if (draw.native_pixel_metadata_valid &&
+  if (draw.native_pixel_metadata.valid &&
       !bind_stage(draw.native_pixel_metadata, kStagePixel, false, true, false,
                   false)) {
     return false;
