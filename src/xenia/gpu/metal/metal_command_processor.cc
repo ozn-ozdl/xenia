@@ -93,6 +93,13 @@ DEFINE_bool(
     "each game before enabling metal_backend_hazard_model.",
     "Metal");
 DEFINE_bool(
+    metal_residency_skip_attachment_use_heap, false,
+    "When a directly bound render-pass attachment's heap is already in the "
+    "queue residency set, skip the redundant per-render-encoder useHeap call. "
+    "Bindless/indirect texture heaps retain their useHeap declarations for "
+    "hazard tracking. Experimental and disabled by default.",
+    "Metal");
+DEFINE_bool(
     metal_prepare_for_wait_flush, false,
     "Flush the pending draw queue, end the render encoder and block until "
     "the GPU queue fully drains every time the command ring runs dry "
@@ -9791,6 +9798,17 @@ void MetalCommandProcessor::UseRenderEncoderAttachmentHeaps(
   if (!current_render_encoder_ || !descriptor) {
     return;
   }
+  auto use_attachment_heap = [&](MTL::Heap* heap) {
+    if (!heap) {
+      return;
+    }
+    if (cvars::metal_residency_skip_attachment_use_heap &&
+        IsResidencySetHeapCovered(heap)) {
+      ++backend_telemetry_.residency_set_use_heaps_covered;
+      return;
+    }
+    UseRenderEncoderHeap(heap);
+  };
   auto* color_attachments = descriptor->colorAttachments();
   for (uint32_t i = 0; i < 8; ++i) {
     auto* attachment = color_attachments->object(i);
@@ -9799,16 +9817,16 @@ void MetalCommandProcessor::UseRenderEncoderAttachmentHeaps(
     }
     MTL::Texture* texture = attachment->texture();
     if (texture) {
-      UseRenderEncoderHeap(texture->heap());
+      use_attachment_heap(texture->heap());
     }
   }
   auto* depth_attachment = descriptor->depthAttachment();
   if (depth_attachment && depth_attachment->texture()) {
-    UseRenderEncoderHeap(depth_attachment->texture()->heap());
+    use_attachment_heap(depth_attachment->texture()->heap());
   }
   auto* stencil_attachment = descriptor->stencilAttachment();
   if (stencil_attachment && stencil_attachment->texture()) {
-    UseRenderEncoderHeap(stencil_attachment->texture()->heap());
+    use_attachment_heap(stencil_attachment->texture()->heap());
   }
 }
 

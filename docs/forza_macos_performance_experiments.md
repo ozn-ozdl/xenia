@@ -6977,3 +6977,57 @@ average remains noisy because the capture contains CPU-side outliers, but its
 minimum is back to 3.44 ms and those outliers do not appear in frame pacing:
 the P90/P95/P99 values all improved and no frame exceeded 33.3 ms. This
 satisfies the acceptance gate. Keep `metal_encoder_debug_groups` default-off.
+
+## 2026-07-30: residency-backed direct attachment heaps
+
+The next CPU experiment targets `UseRenderEncoderAttachmentHeaps`. Every guest
+render encoder currently calls `useHeap` for each color/depth/stencil
+attachment heap even though those heaps are already allocations in the
+residency set attached to the command queue.
+
+`--metal_residency_skip_attachment_use_heap` removes only this redundant
+residency declaration:
+
+- the attachment texture remains bound directly in the render-pass
+  descriptor, so Metal can see the actual resource and retain its normal
+  tracked-resource hazard behavior;
+- the containing heap remains resident through the queue residency set; and
+- bindless/argument-buffer texture heaps continue through the existing
+  `UseRenderEncoderHeap` path because indirect access still needs its explicit
+  hazard declaration.
+
+This is intentionally narrower than enabling the unfinished global Metal
+hazard model. It does not make any resource untracked and does not suppress
+`useHeap` for textures sampled indirectly. The cvar is default-off for the
+first live A/B. The acceptance gate is lower render-encoder and command-buffer
+CPU time with unchanged GPU time, frame pacing and rendering.
+
+### Live acceptance
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_30_02_16_49_5s.html`.
+
+Compared with the accepted 01:49 debug-group baseline:
+
+| Metric | Debug groups off | + attachment residency |
+| --- | ---: | ---: |
+| Render encoders/frame | 225 | 223 |
+| `XeniaRenderEncoder` average CPU | 91.84 us | 81.52 us |
+| Render-encoder CPU | 11.44 ms | 10.44 ms |
+| Command-buffer CPU | 17.40 ms | 16.29 ms |
+| Compute-encoder CPU | 0.56 ms | 0.54 ms |
+| Command-buffer GPU | 23.50 ms | 21.90 ms |
+| Median frame interval | 24.16 ms | 22.48 ms |
+| 90th-percentile frame interval | 26.02 ms | 23.69 ms |
+| 95th-percentile frame interval | 28.19 ms | 24.30 ms |
+| 99th-percentile frame interval | 30.36 ms | 25.68 ms |
+| Frames above 25 ms | 58 / 207 | 4 / 222 |
+| Frames above 33.3 ms | 0 | 0 |
+
+The scene was somewhat lighter on the GPU, so the whole-frame GPU and frame
+interval changes cannot be assigned entirely to `useHeap` removal. The
+encoder-count-normalized CPU result is direct evidence: average
+`XeniaRenderEncoder` CPU fell by 10.32 us, or 11.2%, with nearly identical
+render encoder counts. Aggregate render and command-buffer CPU also fell by
+1.00 and 1.11 ms respectively. Keep the narrow optimization; bindless heaps
+remain on the explicit hazard-declaration path.
