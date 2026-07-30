@@ -100,6 +100,12 @@ DEFINE_bool(
     "hazard tracking. Experimental and disabled by default.",
     "Metal");
 DEFINE_bool(
+    metal_texture_heap_stage_scoping, false,
+    "Limit bindless texture heap useHeap declarations to the shader stages "
+    "that reference each heap. Vertex textures cover vertex/object/mesh; pixel "
+    "textures cover fragment. Experimental and disabled by default.",
+    "Metal");
+DEFINE_bool(
     metal_prepare_for_wait_flush, false,
     "Flush the pending draw queue, end the render encoder and block until "
     "the GPU queue fully drains every time the command ring runs dry "
@@ -183,6 +189,15 @@ const char* MetalTelemetryRenderResourceSetName(size_t set) {
 MTL::RenderStages MetalAllGraphicsRenderStages() {
   return MTL::RenderStages(MTL::RenderStageVertex | MTL::RenderStageFragment |
                            MTL::RenderStageObject | MTL::RenderStageMesh);
+}
+
+MTL::RenderStages MetalVertexShaderRenderStages() {
+  return MTL::RenderStages(MTL::RenderStageVertex | MTL::RenderStageObject |
+                           MTL::RenderStageMesh);
+}
+
+MTL::RenderStages MetalPixelShaderRenderStages() {
+  return MTL::RenderStages(MTL::RenderStageFragment);
 }
 
 template <typename Binding>
@@ -8929,16 +8944,24 @@ void MetalCommandProcessor::ResetRenderEncoderResourceUsage() {
 }
 
 void MetalCommandProcessor::AddRenderHeapRef(RenderResourceSet& set,
-                                             MTL::Heap* heap) {
+                                             MTL::Heap* heap,
+                                             MTL::RenderStages stages) {
   if (!heap) {
     return;
   }
-  for (MTL::Heap* existing : set.heaps) {
-    if (existing == heap) {
+  uint32_t stage_bits = MetalRenderStageBits(stages);
+  if (!stage_bits) {
+    stages = MetalAllGraphicsRenderStages();
+    stage_bits = MetalRenderStageBits(stages);
+  }
+  for (RenderHeapRef& existing : set.heaps) {
+    if (existing.heap == heap) {
+      existing.stages = MTL::RenderStages(
+          MetalRenderStageBits(existing.stages) | stage_bits);
       return;
     }
   }
-  set.heaps.push_back(heap);
+  set.heaps.push_back({heap, stages});
 }
 
 void MetalCommandProcessor::AddRenderResourceRef(RenderResourceSet& set,
@@ -8989,7 +9012,9 @@ void MetalCommandProcessor::RestoreRenderResourceSet(
               current.resources.size() == snapshot.resources.size();
   if (same) {
     for (size_t i = 0; i < current.heaps.size(); ++i) {
-      if (current.heaps[i] != snapshot.heaps[i]) {
+      if (current.heaps[i].heap != snapshot.heaps[i].heap ||
+          MetalRenderStageBits(current.heaps[i].stages) !=
+              MetalRenderStageBits(snapshot.heaps[i].stages)) {
         same = false;
         break;
       }
@@ -9036,7 +9061,9 @@ void MetalCommandProcessor::PublishRenderResourceSet(RenderResourceSet& current,
               current.resources.size() == next.resources.size();
   if (same) {
     for (size_t i = 0; i < current.heaps.size(); ++i) {
-      if (current.heaps[i] != next.heaps[i]) {
+      if (current.heaps[i].heap != next.heaps[i].heap ||
+          MetalRenderStageBits(current.heaps[i].stages) !=
+              MetalRenderStageBits(next.heaps[i].stages)) {
         same = false;
         break;
       }
@@ -9106,8 +9133,9 @@ uint64_t MetalCommandProcessor::GetRenderResourceSetSourceSerial(
     hash *= 1099511628211ull;
   };
   hash_value(set.heaps.size());
-  for (MTL::Heap* heap : set.heaps) {
-    hash_value(reinterpret_cast<uintptr_t>(heap));
+  for (const RenderHeapRef& ref : set.heaps) {
+    hash_value(reinterpret_cast<uintptr_t>(ref.heap));
+    hash_value(MetalRenderStageBits(ref.stages));
   }
   hash_value(0x9e3779b97f4a7c15ull);
   hash_value(set.resources.size());
@@ -9125,8 +9153,16 @@ void MetalCommandProcessor::BuildBindlessTextureResourceSet(
   set.resources.clear();
   set.serial = 0;
   set.source_serial = 0;
-  const MTL::RenderStages stages = MetalAllGraphicsRenderStages();
-  auto add_texture_residency_ref = [&](MTL::Texture* texture) {
+  const MTL::RenderStages all_stages = MetalAllGraphicsRenderStages();
+  const MTL::RenderStages vertex_stages =
+      cvars::metal_texture_heap_stage_scoping
+          ? MetalVertexShaderRenderStages()
+          : all_stages;
+  const MTL::RenderStages pixel_stages =
+      cvars::metal_texture_heap_stage_scoping ? MetalPixelShaderRenderStages()
+                                             : all_stages;
+  auto add_texture_residency_ref = [&](MTL::Texture* texture,
+                                       MTL::RenderStages stages) {
     if (!texture) {
       return;
     }
@@ -9135,21 +9171,21 @@ void MetalCommandProcessor::BuildBindlessTextureResourceSet(
     // the containing heap resident instead of declaring every texture
     // individually for every encoder.
     if (MTL::Heap* heap = texture->heap()) {
-      AddRenderHeapRef(set, heap);
+      AddRenderHeapRef(set, heap, stages);
       return;
     }
     AddRenderResourceRef(set, texture, MTL::ResourceUsageRead, stages);
   };
   for (MTL::Texture* texture : current_texture_bindless_resources_vertex_) {
-    add_texture_residency_ref(texture);
+    add_texture_residency_ref(texture, vertex_stages);
   }
   for (MTL::Texture* texture : current_texture_bindless_resources_pixel_) {
-    add_texture_residency_ref(texture);
+    add_texture_residency_ref(texture, pixel_stages);
   }
   std::sort(set.heaps.begin(), set.heaps.end(),
-            [](MTL::Heap* a, MTL::Heap* b) {
-              return reinterpret_cast<uintptr_t>(a) <
-                     reinterpret_cast<uintptr_t>(b);
+            [](const RenderHeapRef& a, const RenderHeapRef& b) {
+              return reinterpret_cast<uintptr_t>(a.heap) <
+                     reinterpret_cast<uintptr_t>(b.heap);
             });
   std::sort(set.resources.begin(), set.resources.end(),
             [](const RenderResourceRef& a, const RenderResourceRef& b) {
@@ -9333,8 +9369,8 @@ void MetalCommandProcessor::ApplyRenderEncoderResourceSet(
         set.heaps.size() + set.resources.size();
     ++backend_telemetry_.render_resource_registry_registers[kind_index];
   }
-  for (MTL::Heap* heap : set.heaps) {
-    UseRenderEncoderHeap(heap);
+  for (const RenderHeapRef& ref : set.heaps) {
+    UseRenderEncoderHeap(ref.heap, ref.stages);
   }
   constexpr size_t kResourceBatchSize = 128;
   std::array<const MTL::Resource*, kResourceBatchSize> batch;
@@ -9783,14 +9819,59 @@ void MetalCommandProcessor::UseRenderEncoderHeap(MTL::Heap* heap) {
   // See IsResidencySetResourceCovered: heap-backed textures and render targets
   // still need this usage declaration until texture / RT hazards are tracked
   // explicitly by the backend.
-  for (MTL::Heap* used_heap : render_encoder_heap_usage_) {
-    if (used_heap == heap) {
+  const MTL::RenderStages all_stages = MetalAllGraphicsRenderStages();
+  const uint32_t all_stage_bits = MetalRenderStageBits(all_stages);
+  for (RenderHeapRef& used_ref : render_encoder_heap_usage_) {
+    if (used_ref.heap != heap) {
+      continue;
+    }
+    if ((MetalRenderStageBits(used_ref.stages) & all_stage_bits) ==
+        all_stage_bits) {
       return;
     }
+    used_ref.stages = all_stages;
+    ++backend_telemetry_.residency_set_use_heaps_fallback;
+    current_render_encoder_->useHeap(heap);
+    return;
   }
   ++backend_telemetry_.residency_set_use_heaps_fallback;
-  render_encoder_heap_usage_.push_back(heap);
+  render_encoder_heap_usage_.push_back({heap, all_stages});
   current_render_encoder_->useHeap(heap);
+}
+
+void MetalCommandProcessor::UseRenderEncoderHeap(MTL::Heap* heap,
+                                                 MTL::RenderStages stages) {
+  if (!cvars::metal_texture_heap_stage_scoping) {
+    UseRenderEncoderHeap(heap);
+    return;
+  }
+  if (!current_render_encoder_ || !heap) {
+    return;
+  }
+  const uint32_t stage_bits = MetalRenderStageBits(stages);
+  if (!stage_bits) {
+    UseRenderEncoderHeap(heap);
+    return;
+  }
+  for (RenderHeapRef& used_ref : render_encoder_heap_usage_) {
+    if (used_ref.heap != heap) {
+      continue;
+    }
+    const uint32_t used_stage_bits = MetalRenderStageBits(used_ref.stages);
+    const uint32_t missing_stage_bits = stage_bits & ~used_stage_bits;
+    if (!missing_stage_bits) {
+      return;
+    }
+    used_ref.stages =
+        MTL::RenderStages(used_stage_bits | missing_stage_bits);
+    ++backend_telemetry_.residency_set_use_heaps_fallback;
+    current_render_encoder_->useHeap(
+        heap, MTL::RenderStages(missing_stage_bits));
+    return;
+  }
+  ++backend_telemetry_.residency_set_use_heaps_fallback;
+  render_encoder_heap_usage_.push_back({heap, stages});
+  current_render_encoder_->useHeap(heap, stages);
 }
 
 void MetalCommandProcessor::UseRenderEncoderAttachmentHeaps(

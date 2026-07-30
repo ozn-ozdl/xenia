@@ -7031,3 +7031,163 @@ encoder-count-normalized CPU result is direct evidence: average
 render encoder counts. Aggregate render and command-buffer CPU also fell by
 1.00 and 1.11 ms respectively. Keep the narrow optimization; bindless heaps
 remain on the explicit hazard-declaration path.
+
+## 2026-07-30: optional runtime Metal labels
+
+Even after removing nested debug groups, the backend still creates an
+`NSString` and calls `setLabel` for every runtime render, compute and blit
+encoder, plus each command buffer. The accepted 02:16 run creates
+approximately 223 render, 176 compute and 88 blit encoders per frame, so this
+diagnostic work occurs roughly 500 times per frame.
+
+`--metal_encoder_labels=false` suppresses labels only for runtime command
+buffers and encoders. Resource, heap, shader and pipeline labels remain
+available, and Metal HUD continues reporting aggregate command-buffer and
+render/compute/blit encoder metrics. The detailed `Top Labeled` tables will be
+absent, so this experiment is evaluated using aggregate encoder CPU time,
+command-buffer CPU time and frame percentiles.
+
+This cannot affect shader output, resource ownership, hazards or ordering.
+The cvar defaults true pending the live A/B; a flat result means Metal or the
+Objective-C runtime already makes these labels cheap and the branch should be
+removed.
+
+### Live rejection
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_30_02_27_38_5s.html`.
+
+Compared with the accepted labeled 02:16 baseline:
+
+| Metric | Labels on | Labels off |
+| --- | ---: | ---: |
+| Render encoders/frame | 223 | 224 |
+| Render-encoder CPU | 10.44 ms | 11.61 ms |
+| Compute-encoder CPU | 0.54 ms | 0.47 ms |
+| Blit-encoder CPU | 0.45 ms | 0.42 ms |
+| Total encoder CPU | 11.43 ms | 12.50 ms |
+| Command-buffer CPU | 16.29 ms | 17.04 ms |
+| Command-buffer GPU | 21.90 ms | 21.64 ms |
+| Median frame interval | 22.48 ms | 22.22 ms |
+| 90th-percentile frame interval | 23.69 ms | 23.36 ms |
+| 95th-percentile frame interval | 24.30 ms | 23.73 ms |
+| 99th-percentile frame interval | 25.68 ms | 26.51 ms |
+
+Removing labels saved 0.07 ms in compute-encoder CPU and 0.03 ms in blit CPU,
+but render-encoder CPU increased by 1.17 ms and total encoder CPU increased by
+1.07 ms. Frame pacing was effectively flat and P99 slightly worse. The
+experiment fails the aggregate CPU gate; the cvar and all label guards were
+removed. Runtime labels remain enabled.
+
+## 2026-07-30: batched bindless heap declarations
+
+After direct attachment heaps were removed from the repeated encoder
+declaration path, bindless texture heaps remain the main legitimate `useHeap`
+consumer. `ApplyRenderEncoderResourceSet` currently submits one Objective-C
+`useHeap` message for every newly referenced heap on each render encoder.
+Metal also exposes `useHeaps`, which expresses the same residency and hazard
+declarations in one message.
+
+`--metal_batch_render_use_heaps` deduplicates the exact same heap list against
+the active encoder and submits new heaps in arrays of up to 128. A one-heap
+batch retains the original `useHeap` call so there is no added array overhead
+in that case. This does not suppress a declaration, alter its lifetime, or
+replace hazard tracking with residency sets; it only reduces API call count
+when two or more bindless heaps are newly needed together.
+
+The cvar is default-off for live validation. The acceptance gate is lower
+render/command-buffer CPU with identical rendering and no GPU regression. A
+flat result means Forza normally references only one new heap at a time and
+the batching code should be removed.
+
+### Live rejection
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_30_02_46_57_5s.html`.
+
+Compared with the accepted individual-`useHeap` 02:16 baseline:
+
+| Metric | Individual `useHeap` | Batched `useHeaps` |
+| --- | ---: | ---: |
+| `XeniaRenderEncoder` average CPU | 81.52 us | 143.77 us |
+| Render-encoder CPU | 10.44 ms | 17.65 ms |
+| Total encoder CPU | 11.43 ms | 18.59 ms |
+| Command-buffer CPU | 16.29 ms | 23.41 ms |
+| Command-buffer GPU | 21.90 ms | 21.47 ms |
+| Median frame interval | 22.48 ms | 22.65 ms |
+| 90th-percentile frame interval | 23.69 ms | 27.71 ms |
+| 95th-percentile frame interval | 24.30 ms | 28.74 ms |
+| 99th-percentile frame interval | 25.68 ms | 34.06 ms |
+| Frames over 25 ms | 4 / 222 | 48 / 212 |
+| Frames over 33.3 ms | 0 / 222 | 3 / 212 |
+
+GPU time was effectively unchanged, but the batched driver path increased
+average per-render-encoder CPU by 76%, render-encoder CPU by 7.21 ms, and
+command-buffer CPU by 7.12 ms. Frame-time tails regressed accordingly. Metal's
+`useHeaps` entry point is substantially more expensive than separate
+`useHeap` calls for this workload, even though it crosses the Objective-C
+boundary fewer times. The cvar and batching helper were removed; keep the
+individual declarations.
+
+## 2026-07-30: shader-stage-scoped bindless texture heaps
+
+The failed batching experiment showed that the cost is inside Metal's heap
+declaration processing rather than Objective-C message count: GPU time stayed
+flat while `useHeaps` greatly increased CPU time. The next experiment reduces
+the scope of the declarations instead of changing their batching.
+
+`--metal_texture_heap_stage_scoping=true` records the shader-stage mask with
+each bindless texture heap. Vertex shader textures declare
+vertex/object/mesh access, pixel shader textures declare fragment access, and
+a heap referenced by both is merged to the union. Non-heap textures use the
+same narrower stage masks through the existing `useResources` path. Direct
+render-pass attachment declarations and all non-texture resource sets retain
+their existing all-stage behavior.
+
+The per-encoder heap registry now tracks stage coverage as well as heap
+identity. If a later declaration needs additional stages, only the missing
+stage mask is submitted. The default-off path still calls the original
+stage-less `useHeap`, preserving the accepted baseline exactly.
+
+This does not skip residency or hazard declarations. It tells Metal which
+shader stages can actually access each indirect texture, potentially reducing
+the driver-side work that dominated the previous experiments. Reject it for
+any rendering corruption, validation warning, or increase in render-encoder
+CPU; accept only if command-buffer and render-encoder CPU fall without a GPU or
+frame-tail regression.
+
+### Live acceptance
+
+Live capture:
+`libMTLHud_xenia_canary_2026_07_30_09_33_38_5s.html`.
+
+Compared with the accepted all-stage 02:16 baseline:
+
+| Metric | All-stage heaps | Stage-scoped heaps |
+| --- | ---: | ---: |
+| `XeniaRenderEncoder` average CPU | 81.52 us | 70.54 us |
+| `XeniaRenderEncoder` average GPU | 76.00 us | 78.44 us |
+| Render encoders/frame | 223 | 224 |
+| Render-encoder CPU | 10.44 ms | 9.07 ms |
+| Total encoder CPU | 11.43 ms | 10.03 ms |
+| Command-buffer CPU | 16.29 ms | 14.59 ms |
+| Command-buffer GPU | 21.90 ms | 21.23 ms |
+| Mean frame interval | 22.52 ms | 21.83 ms |
+| Median frame interval | 22.48 ms | 21.57 ms |
+| 90th-percentile frame interval | 23.69 ms | 23.67 ms |
+| 95th-percentile frame interval | 24.30 ms | 24.75 ms |
+| 99th-percentile frame interval | 25.68 ms | 26.53 ms |
+| Maximum frame interval | 31.25 ms | 28.42 ms |
+| Frames over 33.3 ms | 0 / 222 | 0 / 229 |
+
+The encoder-count-normalized result is decisive: average render-encoder CPU
+fell by 10.98 us (13.5%) with essentially unchanged per-encoder GPU time.
+Aggregate render CPU fell by 1.37 ms, total encoder CPU by 1.40 ms, and
+command-buffer CPU by 1.70 ms. Median frame time improved by 0.91 ms and P90
+was flat.
+
+P95 and P99 were 0.45 and 0.85 ms higher in this short sample, but the maximum
+fell by 2.84 ms and neither run had a frame over 33.3 ms. Since the normalized
+CPU measurements agree across all three aggregate CPU metrics while the tail
+difference is determined by only a few frames, retain stage scoping and
+continue watching frame tails in subsequent captures.

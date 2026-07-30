@@ -679,8 +679,12 @@ class MetalCommandProcessor final : public CommandProcessor {
     MTL::ResourceUsage usage = MTL::ResourceUsageRead;
     MTL::RenderStages stages = MTL::RenderStages(0);
   };
+  struct RenderHeapRef {
+    MTL::Heap* heap = nullptr;
+    MTL::RenderStages stages = MTL::RenderStages(0);
+  };
   struct RenderResourceSet {
-    std::vector<MTL::Heap*> heaps;
+    std::vector<RenderHeapRef> heaps;
     std::vector<RenderResourceRef> resources;
     uint64_t serial = 0;
     uint64_t source_serial = 0;
@@ -1114,7 +1118,8 @@ class MetalCommandProcessor final : public CommandProcessor {
   bool HasActiveSharedMemoryWritePending() const;
 
   void UseRenderEncoderAttachmentHeaps(MTL::RenderPassDescriptor* descriptor);
-  void AddRenderHeapRef(RenderResourceSet& set, MTL::Heap* heap);
+  void AddRenderHeapRef(RenderResourceSet& set, MTL::Heap* heap,
+                        MTL::RenderStages stages);
   void AddRenderResourceRef(RenderResourceSet& set, MTL::Resource* resource,
                             MTL::ResourceUsage usage, MTL::RenderStages stages);
   void RestoreRenderResourceSet(RenderResourceSetKind kind,
@@ -1147,6 +1152,7 @@ class MetalCommandProcessor final : public CommandProcessor {
                                  uint32_t count, MTL::ResourceUsage usage,
                                  MTL::RenderStages stages);
   void UseRenderEncoderHeap(MTL::Heap* heap);
+  void UseRenderEncoderHeap(MTL::Heap* heap, MTL::RenderStages stages);
   uint64_t GetBindlessDescriptorRetirementSubmission() const;
   void FreeViewBindlessIndexNow(uint32_t index);
   void FreeSamplerBindlessIndexNow(uint32_t index);
@@ -1306,7 +1312,7 @@ class MetalCommandProcessor final : public CommandProcessor {
   std::vector<EncoderResourceUsageTableEntry>
       render_encoder_resource_usage_table_;
   size_t render_encoder_resource_usage_count_ = 0;
-  std::vector<MTL::Heap*> render_encoder_heap_usage_;
+  std::vector<RenderHeapRef> render_encoder_heap_usage_;
   BackendTelemetryStats backend_telemetry_;
   uint64_t backend_telemetry_last_dump_swap_ = 0;
 
