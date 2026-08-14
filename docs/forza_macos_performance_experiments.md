@@ -5810,3 +5810,152 @@ preserving explicit user overrides. The defaults remain unchanged on non-macOS
 hosts. Rejected or inconclusive experiments, including in-render resolves,
 dynamic uniform constants, proactive missing-texture creation, and specialized
 texture-load kernels, remain disabled.
+
+## Out-of-Render-Pass Resolve Clear, 2026-07-31
+
+Status: **implemented, measured, abandoned** (inert cvar left off by default).
+
+### Idea
+
+A direct FBO resolve dispatches compute sampling the source color render
+target, then the resolve's clear re-enters a render pass for
+`vkCmdClearAttachments`, adding one render-pass re-entry (and an Apple GPU tile
+store/load cycle) per resolved render target (~84/frame). Proposal: clear the
+source render target out of the render pass right after the resolve dispatch
+using `vkCmdClearColorImage`, which per the Vulkan spec is the designated
+outside-render-pass clear and which MoltenVK implements as a compute dispatch
+(MVKCommandResourceFactory `newCmdClearColorImageMTLComputePipelineState`) -
+i.e. the same `MTLComputeCommandEncoder` type as the resolve, so no encoder
+switch.
+
+### Implementation
+
+- `--vulkan_direct_fbo_clear_outside_render_pass` cvar (default false).
+- Render target images now also request `VK_IMAGE_USAGE_TRANSFER_DST_BIT`
+  (required by `vkCmdClearColorImage`; harmless).
+- Extracted the guest RB clear value -> `VkClearColorValue` conversion into
+  `GetResolveClearColorValue`, shared by the existing and new paths.
+- `TryDirectFboResolve` reports the resolved color RT; `Resolve()` transitions
+  it `SHADER_READ_ONLY -> TRANSFER_DST_OPTIMAL`, clears with
+  `vkCmdClearColorImage`, and sets usage for the next draw.
+- Eligibility: cvar on, color-only clear, no ownership-transfer draws, clear
+  target == direct resolve source RT, and the clear rectangle must cover the
+  entire render target image.
+- Frame-counter diagnostics: `direct_clear_outside_render_pass_dispatches` and
+  per-reason reject counters.
+
+### Result (Forza, M1 Pro)
+
+`direct_clear_outside_render_pass_dispatches=0` every frame. All 84 eligible
+clears were rejected as **partial rectangle**
+(`direct_clear_outside_rejected_partial=84`; depth=12, RT mismatch=8,
+transfers=1). Two Metal HUD captures with the flag on showed cleaner frame
+pacing (mean 35.8 -> 25.4 ms, >100 ms frames 1.9% -> 0%) but unchanged render
+encoder counts (278 -> 279/282), so the improvement was scene variance, not
+this path.
+
+### Root cause
+
+xenia render target images are created at the full EDRAM tile extent:
+`image_create_info.extent.height = GetRenderTargetHeight(...)`
+(vulkan_render_target_cache.cc:2756) is ~4096 rows for a 16-tile (1280 px)
+pitch, while every guest resolve/clear rectangle covers only the visible ~720
+rows. `vkCmdClearColorImage` can only clear whole subresource ranges, so the
+fuse can never fire for Forza. Over-clearing the whole image is both incorrect
+(clears regions the guest did not ask to clear) and slower (5.7x the clear
+pixels, negating the benefit).
+
+### Conclusion
+
+Abandoned. The only correct implementation for partial clears is a
+rectangle-respecting compute clear shader over a storage-image render target
+view (`VK_IMAGE_USAGE_STORAGE_BIT` + per-format pipelines), which is a
+substantial, corruption-prone change for at most ~1 ms given the documented
+~8 us/render-pass-re-entry floor. The `GetResolveClearColorValue` helper and
+the `TRANSFER_DST_BIT` image usage are kept as clean refactors; the clear
+cvar and its counters are left in place but off by default.
+
+## Redundant Same-Submission Texture Load Instrumentation, 2026-07-31
+
+Status: **instrumented, measured, no redundancy found** (diagnostic counter kept).
+
+Added `Texture::last_uploaded_submission_index_`, set in
+`MakeUpToDateAndWatch`, and `texture_upload_redundant_same_submission_this_frame_`
+incremented by `RecordTextureUpload` when a texture is uploaded again within the
+same submission (invalidation + re-request inside one frame). Exposed as
+`redundant_same_submission` in both the `VulkanFrameCounters texture` and
+`TextureFrameCounters` logs.
+
+Forza result: `redundant_same_submission=0` in all 184 samples. There are no
+double-uploads of the same texture within a frame; the ~104 load dispatches and
+~55 MB/frame are all distinct textures (the resolve -> guest memory -> reload
+round-trip, not same-frame re-uploads). The lever for this traffic remains
+materialization coverage, not de-duplication. The instrumented sample also
+confirmed materialization detail: 67 RGB10A2 attempts -> 44 materializations
++ 23 exact-match misses (no cached texture), with `create_missing` off.
+
+Next candidate: isolated `vulkan_direct_fbo_texture_materialization_create_missing`
+A/B to convert the 23 exact-match misses into materializations.
+
+## Isolated `create_missing` Materialization A/B, 2026-07-31
+
+Status: **rejected** (no benefit for Forza).
+
+Ran `--vulkan_direct_fbo_texture_materialization_create_missing=true` in
+isolation (the only prior test combined it with a rejected shader). Result
+versus the create-missing-off control in the same scene:
+
+| Counter | create_missing OFF | create_missing ON |
+|---|---|---|
+| exact_match misses | 23 | **0** |
+| direct_materializations | 44 | **70** |
+| direct_materialized_bytes | 5.4 MB | 10.0 MB |
+| load_dispatches | ~104 | ~106 |
+| upload_bytes | ~55 MB | ~59 MB |
+| upload_copy_commands | ~46 | ~48 |
+
+Materializations rose and exact-match misses disappeared, but **load dispatches
+and upload traffic did not drop** - the +26 created/materialized textures are
+never subsequently sampled, so no load is saved. Metal HUD was within run-to-run
+noise (CB GPU 24.3 vs 25.1 ms, both clean distributions). Enabling create_missing
+just adds ~5 MB/frame of materialized texture memory and extra storage-image
+writes for textures Forza never samples.
+
+Conclusion: reject for Forza. The 23 "misses" are resolves whose guest memory is
+not re-sampled as a texture in this title. Combined with the redundant-load
+instrumentation above, the ~55 MB/frame texture traffic is genuine round-trip
+work; the materialization mechanism already covers the sampled RGB10A2
+render-target textures (44/frame), and there is no cheap remaining de-duplication
+or coverage win on the texture path.
+
+## db16cyc No-Fence Host-Yield Helper, 2026-07-31
+
+Status: **implemented, measured, rejected as a no-op** (cvar left off).
+
+The docs suggested a "specialized no-fence helper" as a bounded experiment: the
+db16cyc delay instruction is not a memory barrier, so the `__sync_synchronize`
+added by `threading::MaybeYield` at each interval-th host yield is
+over-synchronization. Added `--a64_db16cyc_host_yield_no_fence` (default off)
+and `Db16cycHostYieldNoFence` (sched_yield without the fence), keeping the full
+preserving `CallNativeSafe` path.
+
+Paired Time Profiler A/B in the same parked scene (flag off vs on):
+
+| Metric | OFF | ON |
+|---|---|---|
+| swtch_pri (absolute) | 7.77 s | 7.77 s |
+| swtch_pri % of hottest thread | 35.2% | 32.4% |
+| Db16cycHostYield helper leaf | 0.022 s | below sampling |
+| hottest thread total / jit | 20.4 / 13.0 s | 22.3 / 14.7 s (heavier scene) |
+
+No measurable change. Analysis confirms the yield cost is dominated by (1)
+`sched_yield` -> `swtch_pri` (28-35% of the hottest thread, controlled only by
+`a64_db16cyc_host_yield_interval`, validated at 128) and (2) the fully
+preserving guest->host thunk's spill of all guest-allocatable VEC regs
+v4-v31 (464 bytes, `a64_backend.cc` EmitGuestToHostThunk). The fence is one
+`dmb ish` out of ~65 yield instructions.
+
+Conclusion: reject the no-fence helper. Reducing the yield further requires
+liveness-aware spilling at the yield point so only live VEC regs are preserved
+(the "register preservation must be proven" risk the docs flagged) - an
+opt-in, visually-validated experiment with at most ~1 ms upside, deferred.

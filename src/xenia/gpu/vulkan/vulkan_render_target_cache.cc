@@ -116,6 +116,69 @@ constexpr const char* kDirectResolveFallbackReasonNames[] = {
     "source_pitch",
 };
 
+void GetResolveClearColorValue(xenos::ColorRenderTargetFormat color_format,
+                               uint64_t clear_value,
+                               VkClearColorValue& clear_color_out) {
+  switch (color_format) {
+    case xenos::ColorRenderTargetFormat::k_8_8_8_8:
+    case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA: {
+      for (uint32_t j = 0; j < 4; ++j) {
+        clear_color_out.float32[j] =
+            ((clear_value >> (j * 8)) & 0xFF) * (1.0f / 0xFF);
+      }
+    } break;
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10:
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10: {
+      for (uint32_t j = 0; j < 3; ++j) {
+        clear_color_out.float32[j] =
+            ((clear_value >> (j * 10)) & 0x3FF) * (1.0f / 0x3FF);
+      }
+      clear_color_out.float32[3] =
+          ((clear_value >> 30) & 0x3) * (1.0f / 0x3);
+    } break;
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
+    case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16: {
+      for (uint32_t j = 0; j < 3; ++j) {
+        clear_color_out.float32[j] =
+            xenos::Float7e3To32((clear_value >> (j * 10)) & 0x3FF);
+      }
+      clear_color_out.float32[3] =
+          ((clear_value >> 30) & 0x3) * (1.0f / 0x3);
+    } break;
+    case xenos::ColorRenderTargetFormat::k_16_16:
+    case xenos::ColorRenderTargetFormat::k_16_16_FLOAT: {
+      // Using uint for transfers and clears of both. Disregarding the current
+      // -32...32 vs. -1...1 settings for consistency with color clear via
+      // depth aliasing.
+      for (uint32_t j = 0; j < 2; ++j) {
+        clear_color_out.uint32[j] =
+            uint32_t(clear_value >> (j * 16)) & 0xFFFF;
+      }
+    } break;
+    case xenos::ColorRenderTargetFormat::k_16_16_16_16:
+    case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT: {
+      // Using uint for transfers and clears of both. Disregarding the current
+      // -32...32 vs. -1...1 settings for consistency with color clear via
+      // depth aliasing.
+      for (uint32_t j = 0; j < 4; ++j) {
+        clear_color_out.uint32[j] =
+            uint32_t(clear_value >> (j * 16)) & 0xFFFF;
+      }
+    } break;
+    case xenos::ColorRenderTargetFormat::k_32_FLOAT: {
+      // Using uint for proper denormal and NaN handling.
+      clear_color_out.uint32[0] = uint32_t(clear_value);
+    } break;
+    case xenos::ColorRenderTargetFormat::k_32_32_FLOAT: {
+      // Using uint for proper denormal and NaN handling.
+      clear_color_out.uint32[0] = uint32_t(clear_value);
+      clear_color_out.uint32[1] = uint32_t(clear_value >> 32);
+    } break;
+    default:
+      break;
+  }
+}
+
 }  // namespace
 
 // Generated with `xb buildshaders`.
@@ -1467,6 +1530,12 @@ void VulkanRenderTargetCache::BeginFrame() {
       "gpu/vulkan/rt/direct_resolve_clear_color_dispatches_last_frame",
       direct_resolve_clear_color_dispatches_this_frame_);
   COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_clear_outside_render_pass_last_frame",
+      direct_resolve_clear_outside_render_pass_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_clear_outside_candidates_last_frame",
+      direct_resolve_clear_outside_render_pass_candidates_this_frame_);
+  COUNT_profile_set(
       "gpu/vulkan/rt/direct_resolve_source_current_attachment_dispatches_last_"
       "frame",
       direct_resolve_source_current_attachment_dispatches_this_frame_);
@@ -1506,6 +1575,13 @@ void VulkanRenderTargetCache::BeginFrame() {
         "direct_depth_dispatches={} direct_depth_4xmsaa_dispatches={} "
         "direct_no_clear_dispatches={} direct_clear_depth_dispatches={} "
         "direct_clear_color_dispatches={} "
+        "direct_clear_outside_render_pass_dispatches={} "
+        "direct_clear_outside_candidates={} "
+        "direct_clear_outside_rejected_depth={} "
+        "direct_clear_outside_rejected_no_rt={} "
+        "direct_clear_outside_rejected_mismatch={} "
+        "direct_clear_outside_rejected_transfers={} "
+        "direct_clear_outside_rejected_partial={} "
         "direct_source_current_attachment_dispatches={} "
         "direct_source_active_attachment_dispatches={} "
         "direct_in_render_pass_dispatches={} "
@@ -1529,6 +1605,13 @@ void VulkanRenderTargetCache::BeginFrame() {
         direct_resolve_no_clear_dispatches_this_frame_,
         direct_resolve_clear_depth_dispatches_this_frame_,
         direct_resolve_clear_color_dispatches_this_frame_,
+        direct_resolve_clear_outside_render_pass_this_frame_,
+        direct_resolve_clear_outside_render_pass_candidates_this_frame_,
+        direct_resolve_clear_outside_render_pass_rejected_depth_this_frame_,
+        direct_resolve_clear_outside_render_pass_rejected_no_rt_this_frame_,
+        direct_resolve_clear_outside_render_pass_rejected_mismatch_this_frame_,
+        direct_resolve_clear_outside_render_pass_rejected_transfers_this_frame_,
+        direct_resolve_clear_outside_render_pass_rejected_partial_this_frame_,
         direct_resolve_source_current_attachment_dispatches_this_frame_,
         direct_resolve_source_active_attachment_dispatches_this_frame_,
         direct_resolve_in_render_pass_dispatches_this_frame_,
@@ -1642,6 +1725,13 @@ void VulkanRenderTargetCache::BeginFrame() {
   direct_resolve_no_clear_dispatches_this_frame_ = 0;
   direct_resolve_clear_depth_dispatches_this_frame_ = 0;
   direct_resolve_clear_color_dispatches_this_frame_ = 0;
+  direct_resolve_clear_outside_render_pass_this_frame_ = 0;
+  direct_resolve_clear_outside_render_pass_candidates_this_frame_ = 0;
+  direct_resolve_clear_outside_render_pass_rejected_depth_this_frame_ = 0;
+  direct_resolve_clear_outside_render_pass_rejected_no_rt_this_frame_ = 0;
+  direct_resolve_clear_outside_render_pass_rejected_mismatch_this_frame_ = 0;
+  direct_resolve_clear_outside_render_pass_rejected_transfers_this_frame_ = 0;
+  direct_resolve_clear_outside_render_pass_rejected_partial_this_frame_ = 0;
   direct_resolve_source_current_attachment_dispatches_this_frame_ = 0;
   direct_resolve_source_active_attachment_dispatches_this_frame_ = 0;
   direct_resolve_in_render_pass_dispatches_this_frame_ = 0;
@@ -1704,6 +1794,7 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
 
   // Copying.
   bool copied = false;
+  VulkanRenderTarget* direct_resolve_source_color_rt = nullptr;
   if (resolve_info.copy_dest_extent_length) {
     draw_util::ResolveCopyShaderConstants copy_shader_constants;
     uint32_t copy_group_count_x, copy_group_count_y;
@@ -1871,7 +1962,8 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                   resolve_info, copy_shader_constants, copy_shader,
                   copy_group_count_x, copy_group_count_y, descriptor_set_dest,
                   write_descriptor_set_dest_buffer_info, shared_memory,
-                  texture_cache, direct_resolve_texture_target);
+                  texture_cache, direct_resolve_texture_target,
+                  direct_resolve_source_color_rt);
           if (!direct_resolve_done) {
             if (!scaled_buffer_ready) {
               shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite,
@@ -2001,14 +2093,95 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                 resolve_info, clear_rectangle, clear_render_targets[0],
                 clear_transfers_[0], clear_render_targets[1],
                 clear_transfers_[1])) {
-          COUNT_profile_add("gpu/vulkan/resolve/fbo_clear_batches", 1);
           uint64_t clear_values[2];
           clear_values[0] = resolve_info.rb_depth_clear;
           clear_values[1] = resolve_info.rb_color_clear |
                             (uint64_t(resolve_info.rb_color_clear_lo) << 32);
-          PerformTransfersAndResolveClears(2, clear_render_targets,
-                                           clear_transfers_, clear_values,
-                                           &clear_rectangle);
+          VulkanRenderTarget* color_clear_rt =
+              static_cast<VulkanRenderTarget*>(clear_render_targets[1]);
+          uint32_t color_clear_rt_width = 0;
+          uint32_t color_clear_rt_height = 0;
+          if (color_clear_rt != nullptr) {
+            const RenderTargetKey& color_clear_rt_key = color_clear_rt->key();
+            color_clear_rt_width = color_clear_rt_key.GetWidth();
+            color_clear_rt_height = GetRenderTargetHeight(
+                color_clear_rt_key.pitch_tiles_at_32bpp,
+                color_clear_rt_key.msaa_samples);
+          }
+          // If a direct color resolve has just sampled this render target and
+          // the clear covers the entire target with no depth clear or
+          // associated ownership-transfer draws, clear it with
+          // vkCmdClearColorImage outside of a render pass, reusing the
+          // compute/transfer encoder after the resolve instead of re-entering
+          // a render pass for vkCmdClearAttachments. On Apple GPUs this avoids
+          // the tile store/load cycle of an extra render pass per resolved
+          // render target.
+          bool color_cleared_outside_render_pass =
+              cvars::vulkan_direct_fbo_clear_outside_render_pass && clear_color &&
+              !clear_depth && color_clear_rt != nullptr &&
+              color_clear_rt == direct_resolve_source_color_rt &&
+              clear_transfers_[1].empty() && clear_rectangle.x_pixels == 0 &&
+              clear_rectangle.y_pixels == 0 &&
+              clear_rectangle.width_pixels == color_clear_rt_width &&
+              clear_rectangle.height_pixels == color_clear_rt_height;
+          if (cvars::vulkan_direct_fbo_clear_outside_render_pass && clear_color &&
+              clear_render_targets[1] != nullptr) {
+            ++direct_resolve_clear_outside_render_pass_candidates_this_frame_;
+            if (clear_depth) {
+              ++direct_resolve_clear_outside_render_pass_rejected_depth_this_frame_;
+            }
+            if (color_clear_rt == nullptr) {
+              ++direct_resolve_clear_outside_render_pass_rejected_no_rt_this_frame_;
+            }
+            if (color_clear_rt != nullptr &&
+                color_clear_rt != direct_resolve_source_color_rt) {
+              ++direct_resolve_clear_outside_render_pass_rejected_mismatch_this_frame_;
+            }
+            if (!clear_transfers_[1].empty()) {
+              ++direct_resolve_clear_outside_render_pass_rejected_transfers_this_frame_;
+            }
+            if (color_clear_rt_width && color_clear_rt_height &&
+                !(clear_rectangle.x_pixels == 0 &&
+                  clear_rectangle.y_pixels == 0 &&
+                  clear_rectangle.width_pixels == color_clear_rt_width &&
+                  clear_rectangle.height_pixels == color_clear_rt_height)) {
+              ++direct_resolve_clear_outside_render_pass_rejected_partial_this_frame_;
+            }
+          }
+          if (color_cleared_outside_render_pass) {
+            ++direct_resolve_clear_outside_render_pass_this_frame_;
+            VkClearColorValue clear_color_value;
+            std::memset(&clear_color_value, 0, sizeof(clear_color_value));
+            GetResolveClearColorValue(color_clear_rt->key().GetColorFormat(),
+                                      clear_values[1], clear_color_value);
+            VkImageSubresourceRange clear_subresource_range =
+                ui::vulkan::util::InitializeSubresourceRange(
+                    VK_IMAGE_ASPECT_COLOR_BIT);
+            // Transition the render target from compute-sampled (the direct
+            // resolve) to transfer-destination for the clear.
+            command_processor_.PushImageMemoryBarrier(
+                VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
+                color_clear_rt->image(), clear_subresource_range,
+                color_clear_rt->current_stage_mask(),
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                color_clear_rt->current_access_mask(),
+                VK_ACCESS_TRANSFER_WRITE_BIT, color_clear_rt->current_layout(),
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            color_clear_rt->SetUsage(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_ACCESS_TRANSFER_WRITE_BIT,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            command_processor_.SubmitBarriers(
+                true, VulkanCommandProcessor::BarrierSubmitSource::
+                          kRenderTargetCache);
+            command_buffer.CmdVkClearColorImage(
+                color_clear_rt->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                &clear_color_value, 1, &clear_subresource_range);
+          } else {
+            COUNT_profile_add("gpu/vulkan/resolve/fbo_clear_batches", 1);
+            PerformTransfersAndResolveClears(2, clear_render_targets,
+                                             clear_transfers_, clear_values,
+                                             &clear_rectangle);
+          }
           InvalidateDumpedEdramResolveRanges();
         }
         cleared = true;
@@ -2594,7 +2767,8 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(
         VkSampleCountFlagBits(uint32_t(1) << uint32_t(key.msaa_samples));
   }
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-  image_create_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+  image_create_info.usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
@@ -6256,70 +6430,8 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
             uint32_t(clear_value) & 0xFF;
       } else {
         resolve_clear_attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        switch (dest_rt_key.GetColorFormat()) {
-          case xenos::ColorRenderTargetFormat::k_8_8_8_8:
-          case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA: {
-            for (uint32_t j = 0; j < 4; ++j) {
-              resolve_clear_attachment.clearValue.color.float32[j] =
-                  ((clear_value >> (j * 8)) & 0xFF) * (1.0f / 0xFF);
-            }
-          } break;
-          case xenos::ColorRenderTargetFormat::k_2_10_10_10:
-          case xenos::ColorRenderTargetFormat::k_2_10_10_10_AS_10_10_10_10: {
-            for (uint32_t j = 0; j < 3; ++j) {
-              resolve_clear_attachment.clearValue.color.float32[j] =
-                  ((clear_value >> (j * 10)) & 0x3FF) * (1.0f / 0x3FF);
-            }
-            resolve_clear_attachment.clearValue.color.float32[3] =
-                ((clear_value >> 30) & 0x3) * (1.0f / 0x3);
-          } break;
-          case xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT:
-          case xenos::ColorRenderTargetFormat::
-              k_2_10_10_10_FLOAT_AS_16_16_16_16: {
-            for (uint32_t j = 0; j < 3; ++j) {
-              resolve_clear_attachment.clearValue.color.float32[j] =
-                  xenos::Float7e3To32((clear_value >> (j * 10)) & 0x3FF);
-            }
-            resolve_clear_attachment.clearValue.color.float32[3] =
-                ((clear_value >> 30) & 0x3) * (1.0f / 0x3);
-          } break;
-          case xenos::ColorRenderTargetFormat::k_16_16:
-          case xenos::ColorRenderTargetFormat::k_16_16_FLOAT: {
-            // Using uint for transfers and clears of both. Disregarding the
-            // current -32...32 vs. -1...1 settings for consistency with color
-            // clear via depth aliasing.
-            // TODO(Triang3l): Handle cases of unsupported multisampled 16_UINT
-            // and completely unsupported 16_UNORM.
-            for (uint32_t j = 0; j < 2; ++j) {
-              resolve_clear_attachment.clearValue.color.uint32[j] =
-                  uint32_t(clear_value >> (j * 16)) & 0xFFFF;
-            }
-          } break;
-          case xenos::ColorRenderTargetFormat::k_16_16_16_16:
-          case xenos::ColorRenderTargetFormat::k_16_16_16_16_FLOAT: {
-            // Using uint for transfers and clears of both. Disregarding the
-            // current -32...32 vs. -1...1 settings for consistency with color
-            // clear via depth aliasing.
-            // TODO(Triang3l): Handle cases of unsupported multisampled 16_UINT
-            // and completely unsupported 16_UNORM.
-            for (uint32_t j = 0; j < 4; ++j) {
-              resolve_clear_attachment.clearValue.color.uint32[j] =
-                  uint32_t(clear_value >> (j * 16)) & 0xFFFF;
-            }
-          } break;
-          case xenos::ColorRenderTargetFormat::k_32_FLOAT: {
-            // Using uint for proper denormal and NaN handling.
-            resolve_clear_attachment.clearValue.color.uint32[0] =
-                uint32_t(clear_value);
-          } break;
-          case xenos::ColorRenderTargetFormat::k_32_32_FLOAT: {
-            // Using uint for proper denormal and NaN handling.
-            resolve_clear_attachment.clearValue.color.uint32[0] =
-                uint32_t(clear_value);
-            resolve_clear_attachment.clearValue.color.uint32[1] =
-                uint32_t(clear_value >> 32);
-          } break;
-        }
+        GetResolveClearColorValue(dest_rt_key.GetColorFormat(), clear_value,
+                                  resolve_clear_attachment.clearValue.color);
       }
       command_buffer.CmdVkClearAttachments(1, &resolve_clear_attachment, 1,
                                            &resolve_clear_rect);
@@ -6940,8 +7052,10 @@ bool VulkanRenderTargetCache::TryDirectFboResolve(
     uint32_t group_count_y, VkDescriptorSet descriptor_set_dest,
     const VkDescriptorBufferInfo& write_descriptor_set_dest_buffer_info,
     VulkanSharedMemory& shared_memory, VulkanTextureCache& texture_cache,
-    VulkanTextureCache::DirectResolveTextureTarget& texture_target_out) {
+    VulkanTextureCache::DirectResolveTextureTarget& texture_target_out,
+    VulkanRenderTarget*& direct_resolve_source_color_rt_out) {
   texture_target_out = VulkanTextureCache::DirectResolveTextureTarget();
+  direct_resolve_source_color_rt_out = nullptr;
   if (!cvars::vulkan_direct_fbo_resolves ||
       GetPath() != Path::kHostRenderTargets) {
     return false;
@@ -7388,6 +7502,10 @@ bool VulkanRenderTargetCache::TryDirectFboResolve(
     if (copy_shader == draw_util::ResolveCopyShaderIndex::kFast32bpp4xMSAA) {
       ++direct_resolve_depth_4xmsaa_dispatches_this_frame_;
     }
+  } else {
+    // Remember the resolved color render target so the caller can clear it out
+    // of a render pass right after the resolve if eligible.
+    direct_resolve_source_color_rt_out = &vulkan_rt;
   }
   const bool clears_depth = resolve_info.IsClearingDepth();
   const bool clears_color = resolve_info.IsClearingColor();

@@ -9,6 +9,13 @@
 
 #include "xenia/cpu/backend/a64/a64_sequences.h"
 
+#include <cstddef>
+#include <cstdint>
+
+#if !XE_PLATFORM_WIN32
+#include <sched.h>
+#endif  // !XE_PLATFORM_WIN32
+
 #include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/memory.h"
@@ -40,6 +47,15 @@ DEFINE_uint32(a64_db16cyc_host_yield_interval,
               "a64");
 UPDATE_from_uint32(a64_db16cyc_host_yield_interval, 2026, 7, 18, 10, 0);
 
+DEFINE_bool(
+    a64_db16cyc_host_yield_no_fence, false,
+    "Use a db16cyc host-yield helper that performs sched_yield without the "
+    "__sync_synchronize memory fence added by threading::MaybeYield. The guest "
+    "db16cyc delay instruction is not itself a memory barrier, so the fence is "
+    "over-synchronization at every interval-th host yield. Scheduler behavior "
+    "and cross-title correctness must be validated before enabling.",
+    "a64");
+
 namespace xe {
 namespace cpu {
 namespace backend {
@@ -48,6 +64,18 @@ namespace a64 {
 volatile int anchor_memory = 0;
 
 static void Db16cycHostYield(void*) { xe::threading::MaybeYield(); }
+
+// The db16cyc delay instruction is not a memory barrier, so the sched_yield it
+// triggers does not need the __sync_synchronize that threading::MaybeYield
+// performs. On Windows keep the fence (this experiment targets macOS/Linux,
+// where the host-yield interval is nonzero by default).
+static void Db16cycHostYieldNoFence(void*) {
+#if XE_PLATFORM_WIN32
+  xe::threading::MaybeYield();
+#else
+  sched_yield();
+#endif
+}
 
 static bool IsPossibleMMIOInstruction(A64Emitter& e, const hir::Instr* i) {
   if (!cvars::emit_mmio_aware_stores_for_recorded_exception_addresses) {
@@ -86,7 +114,9 @@ struct DELAY_EXECUTION
       e.mov(e.w0, interval);
       e.str(e.w0, ptr(e.GetBackendCtxReg(), countdown_offset));
       e.ForgetFpcrMode();
-      e.CallNativeSafe(reinterpret_cast<void*>(Db16cycHostYield));
+      e.CallNativeSafe(reinterpret_cast<void*>(
+          cvars::a64_db16cyc_host_yield_no_fence ? Db16cycHostYieldNoFence
+                                                 : Db16cycHostYield));
       e.L(keep_spinning);
     }
     e.yield();

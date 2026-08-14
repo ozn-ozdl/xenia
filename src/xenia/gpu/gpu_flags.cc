@@ -174,9 +174,9 @@ DEFINE_uint32(
     "Use a small value first because unrestricted 2_10_10_10 storage-image "
     "materialization has produced visual corruption on MoltenVK.",
     "GPU");
-UPDATE_from_bool(vulkan_direct_fbo_resolves, 2026, 7, 18, 6, false);
-UPDATE_from_bool(vulkan_direct_fbo_depth_resolves, 2026, 7, 18, 7, false);
-UPDATE_from_bool(vulkan_direct_fbo_texture_materialization, 2026, 7, 18, 8,
+UPDATE_from_bool(vulkan_direct_fbo_resolves, 2026, 7, 19, 0, false);
+UPDATE_from_bool(vulkan_direct_fbo_depth_resolves, 2026, 7, 19, 1, false);
+UPDATE_from_bool(vulkan_direct_fbo_texture_materialization, 2026, 7, 19, 2,
                  false);
 UPDATE_from_uint32(
     vulkan_direct_fbo_texture_materialization_rgb10a2_max_bytes, 2026, 7, 18,
@@ -187,6 +187,15 @@ DEFINE_uint32(vulkan_direct_fbo_resolve_log_limit, 256,
               "Maximum number of direct Vulkan FBO resolve diagnostic log "
               "entries per run. 0 disables the cap.",
               "GPU");
+DEFINE_bool(
+    vulkan_direct_fbo_clear_outside_render_pass, false,
+    "When a direct Vulkan FBO color resolve is immediately followed by "
+    "clearing the entire source render target (no depth clear, no associated "
+    "transfers), clear it with vkCmdClearColorImage outside of a render pass "
+    "instead of re-entering a render pass for vkCmdClearAttachments. Avoids a "
+    "render-pass re-entry and the Apple GPU tile load/store cycle per resolved "
+    "render target. Requires vulkan_direct_fbo_resolves.",
+    "GPU");
 
 DEFINE_bool(no_discard_stencil_in_transfer_pipelines, false,
             "Skip stencil bit discard in render target transfer pipelines. "

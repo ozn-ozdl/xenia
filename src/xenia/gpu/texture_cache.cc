@@ -283,7 +283,7 @@ void TextureCache::BeginFrame() {
     XELOGI(
         "TextureFrameCounters[{}] uploads={} regular={} scaled_resolve={} "
         "base_only={} mips_only={} base_and_mips={} base_bytes={} "
-        "mips_bytes={}",
+        "mips_bytes={} redundant_same_submission={}",
         frame_counter_log_index, texture_uploads_this_frame_,
         texture_upload_regular_this_frame_,
         texture_upload_scaled_resolve_this_frame_,
@@ -291,7 +291,8 @@ void TextureCache::BeginFrame() {
         texture_upload_mips_only_this_frame_,
         texture_upload_base_and_mips_this_frame_,
         texture_upload_base_bytes_this_frame_,
-        texture_upload_mips_bytes_this_frame_);
+        texture_upload_mips_bytes_this_frame_,
+        texture_upload_redundant_same_submission_this_frame_);
     if (!texture_upload_key_stats_this_frame_.empty()) {
       std::vector<const TextureUploadKeyStats*> sorted_key_stats;
       sorted_key_stats.reserve(texture_upload_key_stats_this_frame_.size());
@@ -331,6 +332,7 @@ void TextureCache::BeginFrame() {
   texture_upload_base_and_mips_this_frame_ = 0;
   texture_upload_base_bytes_this_frame_ = 0;
   texture_upload_mips_bytes_this_frame_ = 0;
+  texture_upload_redundant_same_submission_this_frame_ = 0;
   texture_upload_key_stats_this_frame_.clear();
 
   // In case there was a failure to create something in the previous frame, make
@@ -597,6 +599,13 @@ TextureCache::Texture::~Texture() {
 void TextureCache::Texture::MakeUpToDateAndWatch(
     const global_unique_lock_type& global_lock) {
   SharedMemory& shared_memory = texture_cache().shared_memory();
+  if (base_outdated_ || mips_outdated_) {
+    // An actual upload happened - remember the submission so redundant
+    // same-submission reloads (invalidation + re-request within one frame) can
+    // be detected.
+    last_uploaded_submission_index_ =
+        texture_cache_.current_submission_index_;
+  }
   if (base_outdated_) {
     assert_not_zero(GetGuestBaseSize());
     base_outdated_ = false;
@@ -807,6 +816,10 @@ void TextureCache::RecordTextureUpload(const Texture& texture,
                                        bool base_outdated,
                                        bool mips_outdated) {
   ++texture_uploads_this_frame_;
+  if (texture.last_uploaded_submission_index() ==
+      current_submission_index_) {
+    ++texture_upload_redundant_same_submission_this_frame_;
+  }
   const TextureKey& key = texture.key();
   if (key.scaled_resolve) {
     ++texture_upload_scaled_resolve_this_frame_;

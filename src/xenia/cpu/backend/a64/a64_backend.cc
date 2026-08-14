@@ -70,7 +70,7 @@ DEFINE_bool(a64_extern_call_literal_constants,
             "per-function literal pools instead of synthesizing each pointer "
             "with multiple instructions.",
             "a64");
-UPDATE_from_bool(a64_extern_call_lightweight_thunk, 2026, 7, 18, 9, false);
+UPDATE_from_bool(a64_extern_call_lightweight_thunk, 2026, 7, 19, 4, false);
 UPDATE_from_bool(a64_extern_call_literal_constants, 2026, 7, 18, 10, false);
 
 DECLARE_uint32(a64_db16cyc_host_yield_interval);

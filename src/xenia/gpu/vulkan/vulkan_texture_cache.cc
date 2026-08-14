@@ -44,6 +44,7 @@ DEFINE_bool(vulkan_batch_texture_loads, true,
             "keep a single Metal compute encoder instead of tearing the render "
             "pass per texture. Reduces per-frame encoder thrashing.",
             "GPU");
+UPDATE_from_bool(vulkan_batch_texture_loads, 2026, 7, 19, 3, false);
 DEFINE_bool(
     vulkan_direct_fbo_texture_materialization_create_missing, false,
     "Experiment: create an exact cached texture when a direct FBO resolve "
@@ -620,8 +621,13 @@ void VulkanTextureCache::BeginFrame() {
                     texture_upload_copy_commands_this_frame_);
   COUNT_profile_set("gpu/texture_cache/vulkan/upload_copy_regions_last_frame",
                     texture_upload_copy_regions_this_frame_);
-  COUNT_profile_set("gpu/texture_cache/vulkan/upload_bytes_last_frame",
-                    texture_upload_bytes_this_frame_);
+  COUNT_profile_set(
+      "gpu/texture_cache/vulkan/upload_bytes_last_frame",
+      texture_upload_bytes_this_frame_);
+  COUNT_profile_set(
+      "gpu/texture_cache/vulkan/"
+      "redundant_same_submission_uploads_last_frame",
+      texture_upload_redundant_same_submission_this_frame());
   COUNT_profile_set(
       "gpu/texture_cache/vulkan/direct_resolve_materializations_last_frame",
       direct_resolve_materializations_this_frame_);
@@ -680,6 +686,7 @@ void VulkanTextureCache::BeginFrame() {
         "VulkanFrameCounters[{}] texture load_dispatches={} "
         "load_dispatch_groups={} upload_copy_commands={} "
         "upload_copy_regions={} upload_bytes={} upload_batch_flushes={} "
+        "redundant_same_submission={} "
         "direct_materializations={} direct_materialized_bytes={} "
         "direct_materialize_formats_rgba8={} rgb10a2={} other={} "
         "direct_materialize_rejects_invalid={} unsupported_format={} "
@@ -692,6 +699,7 @@ void VulkanTextureCache::BeginFrame() {
         texture_upload_copy_regions_this_frame_,
         texture_upload_bytes_this_frame_,
         texture_upload_batch_flushes_this_frame_,
+        texture_upload_redundant_same_submission_this_frame(),
         direct_resolve_materializations_this_frame_,
         direct_resolve_materialized_bytes_this_frame_,
         direct_resolve_rgba8_attempts_this_frame_,

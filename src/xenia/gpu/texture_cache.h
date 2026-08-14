@@ -98,6 +98,10 @@ class TextureCache {
   virtual void BeginSubmission(uint64_t new_submission_index);
   virtual void BeginFrame();
 
+  uint32_t texture_upload_redundant_same_submission_this_frame() const {
+    return texture_upload_redundant_same_submission_this_frame_;
+  }
+
   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled);
   // Ensures the memory backing the range in the scaled resolve address space is
   // allocated and returns whether it is.
@@ -264,6 +268,10 @@ class TextureCache {
     }
     uint64_t last_usage_time() const { return last_usage_time_; }
 
+    uint64_t last_uploaded_submission_index() const {
+      return last_uploaded_submission_index_;
+    }
+
     bool base_outdated(const global_unique_lock_type& global_lock) const {
       return base_outdated_;
     }
@@ -311,6 +319,9 @@ class TextureCache {
 
     uint64_t last_usage_submission_index_;
     uint64_t last_usage_time_;
+    // Submission index of the last time this texture was actually uploaded
+    // (used to detect redundant same-submission reloads).
+    uint64_t last_uploaded_submission_index_ = 0;
     Texture* used_previous_;
     Texture* used_next_;
     // Whether this texture is in the usage tracking list (for LRU eviction).
@@ -689,6 +700,10 @@ class TextureCache {
   uint32_t texture_upload_base_and_mips_this_frame_ = 0;
   uint64_t texture_upload_base_bytes_this_frame_ = 0;
   uint64_t texture_upload_mips_bytes_this_frame_ = 0;
+  // Textures uploaded a second (or later) time within the same submission,
+  // i.e. reloaded after an invalidation in the same frame. Wasted load
+  // dispatches and upload bandwidth.
+  uint32_t texture_upload_redundant_same_submission_this_frame_ = 0;
   struct TextureUploadKeyStats {
     TextureKey key;
     uint32_t count = 0;

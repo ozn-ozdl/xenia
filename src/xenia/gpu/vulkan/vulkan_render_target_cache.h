@@ -921,7 +921,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       uint32_t group_count_y, VkDescriptorSet descriptor_set_dest,
       const VkDescriptorBufferInfo& write_descriptor_set_dest_buffer_info,
       VulkanSharedMemory& shared_memory, VulkanTextureCache& texture_cache,
-      VulkanTextureCache::DirectResolveTextureTarget& texture_target_out);
+      VulkanTextureCache::DirectResolveTextureTarget& texture_target_out,
+      VulkanRenderTarget*& direct_resolve_source_color_rt_out);
   VkPipeline GetDirectResolveRenderPipeline(
       RenderPassKey render_pass_key, DirectResolveRenderPipeline pipeline);
 
@@ -1025,6 +1026,15 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   uint32_t direct_resolve_no_clear_dispatches_this_frame_ = 0;
   uint32_t direct_resolve_clear_depth_dispatches_this_frame_ = 0;
   uint32_t direct_resolve_clear_color_dispatches_this_frame_ = 0;
+  uint32_t direct_resolve_clear_outside_render_pass_this_frame_ = 0;
+  // How many color clears were rejected for the out-of-render-pass path and
+  // why (only incremented when the clear follows a direct resolve).
+  uint32_t direct_resolve_clear_outside_render_pass_candidates_this_frame_ = 0;
+  uint32_t direct_resolve_clear_outside_render_pass_rejected_depth_this_frame_ = 0;
+  uint32_t direct_resolve_clear_outside_render_pass_rejected_no_rt_this_frame_ = 0;
+  uint32_t direct_resolve_clear_outside_render_pass_rejected_mismatch_this_frame_ = 0;
+  uint32_t direct_resolve_clear_outside_render_pass_rejected_transfers_this_frame_ = 0;
+  uint32_t direct_resolve_clear_outside_render_pass_rejected_partial_this_frame_ = 0;
   uint32_t direct_resolve_source_current_attachment_dispatches_this_frame_ = 0;
   uint32_t direct_resolve_source_active_attachment_dispatches_this_frame_ = 0;
   uint32_t direct_resolve_in_render_pass_dispatches_this_frame_ = 0;
