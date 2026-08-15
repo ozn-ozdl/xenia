@@ -6520,3 +6520,37 @@ Final state - LOCKED IN (all changes gated, nothing changed by default):
   out of reach (encoder work alone is ~95% of the 16.7 ms budget + ~2 ms
   irreducible encoder switch floor).
 - Checked builds no longer maintained for experiments (Release only).
+
+### API-switch analysis: can a native-Metal renderer reduce the GPU work? (2026-08-15)
+
+Short answer: NO for the ~15.9 ms encoder work itself - the GPU executes the
+game's shader math identically under any API (MoltenVK, native Metal, D3D12).
+The per-pixel cost is set by the shader code, not the recording API.
+
+Per-layer assessment:
+- CPU-side recording/translation (MoltenVK -> direct Metal): reduces CB CPU
+  (~4.5 ms), but the CPU already waits for the GPU (GPU-bound) - no frame-time
+  gain.
+- MTL encoder machinery (~8.5 ms overhead): the ~250 pass re-entries/frame at
+  ~25 us each are XENIA's FBO round-trip architecture, not MoltenVK's - a
+  native backend produces the same MTL encoders unless the renderer is
+  restructured (the same restructure is doable inside Vulkan).
+- Shader execution (~15.9 ms, ~8.7 ms fragment column): hand-written MSL vs
+  SPIRV-Cross output yields maybe 5-10% codegen gains at best - same math.
+- Conclusion: a full native-Metal renderer (~60k-line rewrite) has no
+  guaranteed GPU-work reduction; the present path is already native Metal
+  where it matters (the validated present path).
+
+The ONLY lever that reduces actual GPU work: shader-level optimization of the
+hottest shaders (Xenia's SPIR-V translator has known conservative patterns:
+texture-fetch emulation, float24 handling, per-sample work). Realistic
+10-30% off the ~8.7 ms fragment column = ~1-2.5 ms.
+
+Blocker + concrete next step: the trace cannot identify which shader each
+render encoder runs (guest pipelines get no debug names - only the
+resolve-copy pipelines are named). Plan: stamp each guest graphics pipeline
+with its shader-hash debug name, re-run the flame trace
+(tools/xenia_gpu_trace.sh + xenia_gpu_flame.py), rank the top shaders by GPU
+time, then inspect the top 2-3 shaders' SPIR-V for translator waste.
+Already at optimum for Forza: resolution (1x 720p), MSAA (2x attachments
+natively supported on M1), pass structure (measured), present path (native).
