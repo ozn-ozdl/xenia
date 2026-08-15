@@ -45,6 +45,23 @@ DEFINE_bool(vulkan_batch_texture_loads, true,
             "pass per texture. Reduces per-frame encoder thrashing.",
             "GPU");
 UPDATE_from_bool(vulkan_batch_texture_loads, 2026, 7, 19, 3, false);
+#if XE_PLATFORM_MAC
+constexpr bool kVulkanDirectTextureLoadStorageImageDefault = true;
+#else
+constexpr bool kVulkanDirectTextureLoadStorageImageDefault = false;
+#endif
+DEFINE_bool(
+    vulkan_direct_texture_load_storage_image,
+    kVulkanDirectTextureLoadStorageImageDefault,
+    "Write eligible texture loads (generic 32bpp, single-layer, unscaled 2D, "
+    "non-signed-separate k_8_8_8_8) directly into the destination image via "
+    "a storage image, skipping the scratch buffer and the CopyBufferToImage "
+    "upload blit. Single-level textures are fully converted; mipmapped "
+    "textures get their base level (the largest, usually ~75% of the bytes) "
+    "converted while the mips keep the buffer path.",
+    "GPU");
+UPDATE_from_bool(vulkan_direct_texture_load_storage_image, 2026, 8, 14, 0,
+                 false);
 DEFINE_bool(
     vulkan_direct_fbo_texture_materialization_create_missing, false,
     "Experiment: create an exact cached texture when a direct FBO resolve "
@@ -88,6 +105,8 @@ namespace shaders {
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_16bpb_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_32bpb_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_32bpb_scaled_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_32bpb_direct_image_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_32bpb_direct_image_r32ui_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_64bpb_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_64bpb_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_8bpb_cs.h"
@@ -518,8 +537,24 @@ VulkanTextureCache::~VulkanTextureCache() {
       dfn.vkDestroyPipeline(device, load_pipeline, nullptr);
     }
   }
+  if (texture_load_32bpb_direct_image_pipeline_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyPipeline(device, texture_load_32bpb_direct_image_pipeline_,
+                          nullptr);
+    texture_load_32bpb_direct_image_pipeline_ = VK_NULL_HANDLE;
+  }
+  if (texture_load_32bpb_direct_image_r32ui_pipeline_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyPipeline(device,
+                          texture_load_32bpb_direct_image_r32ui_pipeline_,
+                          nullptr);
+    texture_load_32bpb_direct_image_r32ui_pipeline_ = VK_NULL_HANDLE;
+  }
   if (load_pipeline_layout_ != VK_NULL_HANDLE) {
     dfn.vkDestroyPipelineLayout(device, load_pipeline_layout_, nullptr);
+  }
+  if (load_pipeline_layout_direct_image_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyPipelineLayout(device, load_pipeline_layout_direct_image_,
+                                nullptr);
+    load_pipeline_layout_direct_image_ = VK_NULL_HANDLE;
   }
   if (texture_load_source_descriptor_pool_ != VK_NULL_HANDLE) {
     dfn.vkDestroyDescriptorPool(device, texture_load_source_descriptor_pool_,
@@ -687,6 +722,7 @@ void VulkanTextureCache::BeginFrame() {
         "load_dispatch_groups={} upload_copy_commands={} "
         "upload_copy_regions={} upload_bytes={} upload_batch_flushes={} "
         "redundant_same_submission={} "
+        "direct_image_load_dispatches={} direct_image_load_groups={} "
         "direct_materializations={} direct_materialized_bytes={} "
         "direct_materialize_formats_rgba8={} rgb10a2={} other={} "
         "direct_materialize_rejects_invalid={} unsupported_format={} "
@@ -700,6 +736,8 @@ void VulkanTextureCache::BeginFrame() {
         texture_upload_bytes_this_frame_,
         texture_upload_batch_flushes_this_frame_,
         texture_upload_redundant_same_submission_this_frame(),
+        texture_load_direct_image_dispatches_this_frame_,
+        texture_load_direct_image_dispatch_groups_this_frame_,
         direct_resolve_materializations_this_frame_,
         direct_resolve_materialized_bytes_this_frame_,
         direct_resolve_rgba8_attempts_this_frame_,
@@ -774,6 +812,8 @@ void VulkanTextureCache::BeginFrame() {
   texture_load_dispatch_groups_this_frame_ = 0;
   texture_load_dispatches_by_shader_this_frame_.fill(0);
   texture_load_dispatch_groups_by_shader_this_frame_.fill(0);
+  texture_load_direct_image_dispatches_this_frame_ = 0;
+  texture_load_direct_image_dispatch_groups_this_frame_ = 0;
   texture_upload_copy_commands_this_frame_ = 0;
   texture_upload_copy_regions_this_frame_ = 0;
   texture_upload_bytes_this_frame_ = 0;
@@ -1382,9 +1422,11 @@ VkImageView VulkanTextureCache::RequestSwapTexture(
   if (!texture) {
     return VK_NULL_HANDLE;
   }
+  uint32_t swap_texture_view_swizzle =
+      GuestToHostSwizzle(fetch.swizzle, GetHostFormatSwizzle(key));
+  swap_texture_view_swizzle_ = swap_texture_view_swizzle;
   VkImageView texture_view = texture->GetView(
-      false, GuestToHostSwizzle(fetch.swizzle, GetHostFormatSwizzle(key)),
-      false);
+      false, swap_texture_view_swizzle, false);
   if (texture_view == VK_NULL_HANDLE) {
     return VK_NULL_HANDLE;
   }
@@ -1686,11 +1728,12 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(
   }
   uint32_t format_count = formats[1] == VK_FORMAT_UNDEFINED ? 1 : 2;
   bool direct_resolve_rgb10a2_raw_storage =
-      cvars::vulkan_direct_fbo_texture_materialization &&
-      cvars::vulkan_direct_fbo_texture_materialization_rgb10a2_max_bytes &&
-      !key.signed_separate &&
-      key.format == xenos::TextureFormat::k_2_10_10_10 &&
-      direct_resolve_storage_rgb10a2_supported_;
+      (!key.signed_separate &&
+       key.format == xenos::TextureFormat::k_2_10_10_10 &&
+       direct_resolve_storage_rgb10a2_supported_ &&
+       (cvars::vulkan_direct_fbo_texture_materialization &&
+            cvars::vulkan_direct_fbo_texture_materialization_rgb10a2_max_bytes ||
+        cvars::vulkan_direct_texture_load_storage_image_2_10_10_10));
   if (direct_resolve_rgb10a2_raw_storage) {
     formats[format_count++] = VK_FORMAT_R32_UINT;
   }
@@ -1738,6 +1781,17 @@ std::unique_ptr<TextureCache::Texture> VulkanTextureCache::CreateTexture(
              direct_resolve_storage_rgb10a2_supported_);
   if (cvars::vulkan_direct_fbo_texture_materialization &&
       !key.signed_separate && direct_resolve_storage) {
+    image_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+  }
+  if (cvars::vulkan_direct_texture_load_storage_image && !key.signed_separate &&
+      key.format == xenos::TextureFormat::k_8_8_8_8 &&
+      direct_resolve_storage_rgba8_supported_) {
+    image_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+  }
+  if (cvars::vulkan_direct_texture_load_storage_image_2_10_10_10 &&
+      !key.signed_separate &&
+      key.format == xenos::TextureFormat::k_2_10_10_10 &&
+      direct_resolve_storage_rgb10a2_supported_) {
     image_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
   }
   // For scaled resolve textures with mips, we need transfer source to generate
@@ -1850,6 +1904,70 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     level_last = 0;  // Only load base level from buffer
   }
   assert_true(level_first <= level_last || level_last_for_blit_gen > 0);
+
+  // Direct storage-image load for eligible textures. Skipping the scratch
+  // buffer and the CopyBufferToImage upload removes a full texel round trip
+  // and a blit encoder for the common diffuse-texture case (k_8_8_8_8, host
+  // R8G8B8A8, single-level, single-layer, unscaled 2D). The dedicated shader
+  // writes detiled pixels straight into the destination image. The r32ui
+  // variant extends this to guest k_2_10_10_10 (host A2B10G10R10), writing
+  // raw 32-bit words through an R32_UINT view, gated by
+  // vulkan_direct_texture_load_storage_image_2_10_10_10.
+  const bool direct_image_load_format_rgba8 =
+      cvars::vulkan_direct_texture_load_storage_image &&
+      !texture_key.signed_separate &&
+      texture_key.format == xenos::TextureFormat::k_8_8_8_8 &&
+      !vulkan_texture.force_load_3d_tiling() &&
+      host_format.format == VK_FORMAT_R8G8B8A8_UNORM &&
+      texture_load_32bpb_direct_image_pipeline_ != VK_NULL_HANDLE &&
+      direct_resolve_storage_rgba8_supported_;
+  const bool direct_image_load_format_r32ui =
+      cvars::vulkan_direct_texture_load_storage_image_2_10_10_10 &&
+      !texture_key.signed_separate &&
+      texture_key.format == xenos::TextureFormat::k_2_10_10_10 &&
+      !vulkan_texture.force_load_3d_tiling() &&
+      host_format.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+      texture_load_32bpb_direct_image_r32ui_pipeline_ != VK_NULL_HANDLE &&
+      direct_resolve_storage_rgb10a2_supported_;
+  const bool direct_image_load_eligible =
+      direct_image_load_format_rgba8 || direct_image_load_format_r32ui;
+  if (level_first == 0 && level_last == 0 && array_size == 1 &&
+      load_shader == kLoadShaderIndex32bpb && !texture_key.scaled_resolve &&
+      texture_key.dimension == xenos::DataDimension::k2DOrStacked &&
+      texture_key.mip_max_level == 0 && direct_image_load_eligible) {
+    if (LoadTextureDataDirectImage(vulkan_texture, texture_key, guest_layout,
+                                   width, height, bytes_per_block,
+                                   direct_image_load_format_r32ui)) {
+      return true;
+    }
+    // Otherwise fall through to the buffer + CopyBufferToImage path.
+  }
+  // Hybrid: direct storage-image load of the base level (mip 0) of a
+  // mipmapped texture, with the remaining mip levels going through the
+  // scratch buffer + CopyBufferToImage path. The base level is a normal mip
+  // (not the packed mip tail) when the packed tail starts at a level other
+  // than 0, so a single storage-image dispatch writes the whole base - the
+  // largest level, usually ~75% of the texture's bytes. The storage image
+  // view spans the full mip chain but imageStore writes land in the base mip
+  // (the view's baseMipLevel), so the mips written later by the blit are
+  // untouched. If the direct load fails for any reason, fall through to the
+  // plain buffer path with the base included (level_first stays 0).
+  bool direct_image_base_loaded = false;
+  if (direct_image_load_eligible && load_shader == kLoadShaderIndex32bpb &&
+      !texture_key.scaled_resolve &&
+      texture_key.dimension == xenos::DataDimension::k2DOrStacked &&
+      level_first == 0 && level_last > 0 && array_size == 1 &&
+      guest_layout.packed_level != 0 && texture_key.mip_max_level > 0) {
+    direct_image_base_loaded = LoadTextureDataDirectImage(
+        vulkan_texture, texture_key, guest_layout, width, height,
+        bytes_per_block, direct_image_load_format_r32ui);
+    if (direct_image_base_loaded) {
+      // Level 0 is already in the image - load the mip levels via the buffer
+      // path, which skips level 0 (level_first is now 1) and copies only the
+      // mips from the scratch buffer into the image.
+      level_first = 1;
+    }
+  }
   uint32_t level_packed = guest_layout.packed_level;
   uint32_t level_stored_first = std::min(level_first, level_packed);
   uint32_t level_stored_last = std::min(level_last, level_packed);
@@ -2524,6 +2642,177 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     }
   }
 
+  return true;
+}
+
+bool VulkanTextureCache::LoadTextureDataDirectImage(
+    VulkanTexture& vulkan_texture, const TextureKey& texture_key,
+    const texture_util::TextureGuestLayout& guest_layout, uint32_t width,
+    uint32_t height, uint32_t bytes_per_block, bool raw_r32ui) {
+  // The caller verified eligibility (base level of an unscaled 2D,
+  // non-signed-separate k_8_8_8_8 (host R8G8B8A8) or k_2_10_10_10 (host
+  // A2B10G10R10) texture, storage-capable device and pipeline - single-level
+  // for the fast path, or just the base level of a mipmapped texture for the
+  // hybrid path). One host block is one
+  // texel here, so the destination image coordinates are the host block
+  // coordinates, and the guest addressing is identical to the buffer path's
+  // level 0. imageStore writes land in the base mip of the view, so for the
+  // hybrid path the mips (written later via the buffer path) are untouched.
+  const texture_util::TextureGuestLayout::Level& base_guest_layout =
+      guest_layout.base;
+  uint32_t level_width = std::max(width, UINT32_C(1));
+  uint32_t level_height = std::max(height, UINT32_C(1));
+  constexpr uint32_t level_depth = 1;
+
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  VulkanSharedMemory& vulkan_shared_memory =
+      static_cast<VulkanSharedMemory&>(shared_memory());
+  DeferredCommandBuffer& command_buffer =
+      command_processor_.deferred_command_buffer();
+
+  // Destination: the texture image as a storage image through the raw RGBA
+  // view (or, for the r32ui variant, the R32_UINT raw view used by the
+  // direct resolve materialization) - the guest/host swizzle is applied at
+  // sampling time, not at load time.
+  VkImageView storage_view =
+      raw_r32ui ? vulkan_texture.GetDirectResolveRawStorageView()
+                : vulkan_texture.GetView(
+                      false, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA, false);
+  if (storage_view == VK_NULL_HANDLE) {
+    return false;
+  }
+  VkDescriptorSet descriptor_set_dest =
+      command_processor_.AllocateSingleTransientDescriptor(
+          VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+              kStorageImageCompute);
+  if (descriptor_set_dest == VK_NULL_HANDLE) {
+    return false;
+  }
+  VkDescriptorImageInfo descriptor_image_info = {};
+  descriptor_image_info.imageView = storage_view;
+  descriptor_image_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+  VkWriteDescriptorSet descriptor_write = {};
+  descriptor_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  descriptor_write.dstSet = descriptor_set_dest;
+  descriptor_write.dstBinding = 0;
+  descriptor_write.descriptorCount = 1;
+  descriptor_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  descriptor_write.pImageInfo = &descriptor_image_info;
+  dfn.vkUpdateDescriptorSets(device, 1, &descriptor_write, 0, nullptr);
+
+  // Source: the texture's guest memory range (the shader performs up to
+  // 16-byte loads, so align the range).
+  VkDescriptorSet descriptor_set_source =
+      command_processor_.AllocateSingleTransientDescriptor(
+          VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+              kStorageBufferCompute);
+  if (descriptor_set_source == VK_NULL_HANDLE) {
+    return false;
+  }
+  VkDescriptorBufferInfo write_descriptor_set_source_buffer_info;
+  write_descriptor_set_source_buffer_info.buffer =
+      vulkan_shared_memory.buffer();
+  write_descriptor_set_source_buffer_info.offset = texture_key.base_page << 12;
+  write_descriptor_set_source_buffer_info.range =
+      xe::align(vulkan_texture.GetGuestBaseSize(), uint32_t(16));
+  VkWriteDescriptorSet write_descriptor_set_source;
+  write_descriptor_set_source.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  write_descriptor_set_source.pNext = nullptr;
+  write_descriptor_set_source.dstSet = descriptor_set_source;
+  write_descriptor_set_source.dstBinding = 0;
+  write_descriptor_set_source.dstArrayElement = 0;
+  write_descriptor_set_source.descriptorCount = 1;
+  write_descriptor_set_source.descriptorType =
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  write_descriptor_set_source.pImageInfo = nullptr;
+  write_descriptor_set_source.pBufferInfo =
+      &write_descriptor_set_source_buffer_info;
+  write_descriptor_set_source.pTexelBufferView = nullptr;
+  dfn.vkUpdateDescriptorSets(device, 1, &write_descriptor_set_source, 0,
+                             nullptr);
+
+  // Transition the texture image to a storage-write (GENERAL) layout; the
+  // transition to shader-read is done at the first sampling use.
+  vulkan_texture.MarkAsUsed();
+  VulkanTexture::Usage old_usage =
+      vulkan_texture.SetUsage(VulkanTexture::Usage::kComputeWrite);
+  if (old_usage != VulkanTexture::Usage::kComputeWrite) {
+    VkPipelineStageFlags src_stage_mask, dst_stage_mask;
+    VkAccessFlags src_access_mask, dst_access_mask;
+    VkImageLayout old_layout, new_layout;
+    GetTextureUsageMasks(old_usage, src_stage_mask, src_access_mask,
+                         old_layout);
+    GetTextureUsageMasks(VulkanTexture::Usage::kComputeWrite, dst_stage_mask,
+                         dst_access_mask, new_layout);
+    command_processor_.PushImageMemoryBarrier(
+        VulkanCommandProcessor::BarrierProducer::kTextureCache,
+        vulkan_texture.image(),
+        ui::vulkan::util::InitializeSubresourceRange(), src_stage_mask,
+        dst_stage_mask, src_access_mask, dst_access_mask, old_layout,
+        new_layout);
+  }
+
+  // Make the guest source readable by the compute load, then submit all
+  // barriers (always, unlike the batched buffer path, because the per-texture
+  // image transition must be applied before the storage writes).
+  vulkan_shared_memory.Use(VulkanSharedMemory::Usage::kRead);
+  command_processor_.SubmitBarriers(
+      true, VulkanCommandProcessor::BarrierSubmitSource::kTextureCache);
+
+  // Dispatch geometry: identical to the buffer path's level 0 (32bpb: 8
+  // blocks per thread along X, 32 rows per group along Y).
+  const LoadShaderInfo& load_shader_info =
+      GetLoadShaderInfo(kLoadShaderIndex32bpb);
+  uint32_t guest_x_blocks_per_group_log2 =
+      load_shader_info.GetGuestXBlocksPerGroupLog2();
+  uint32_t group_count_x =
+      (level_width + ((UINT32_C(1) << guest_x_blocks_per_group_log2) - 1)) >>
+      guest_x_blocks_per_group_log2;
+  uint32_t group_count_y =
+      (level_height + ((UINT32_C(1) << kLoadGuestYBlocksPerGroupLog2) - 1)) >>
+      kLoadGuestYBlocksPerGroupLog2;
+
+  command_processor_.BindExternalComputePipeline(
+      raw_r32ui ? texture_load_32bpb_direct_image_r32ui_pipeline_
+                : texture_load_32bpb_direct_image_pipeline_);
+  VkDescriptorSet descriptor_sets[2] = {descriptor_set_dest,
+                                        descriptor_set_source};
+  command_buffer.CmdVkBindDescriptorSets(
+      VK_PIPELINE_BIND_POINT_COMPUTE, load_pipeline_layout_direct_image_, 0, 2,
+      descriptor_sets, 0, nullptr);
+
+  LoadConstants load_constants;
+  load_constants.is_tiled_3d_endian_scale =
+      uint32_t(texture_key.tiled) | (uint32_t(0) << 1) |
+      (uint32_t(texture_key.endianness) << 2) | (uint32_t(1) << 4) |
+      (uint32_t(1) << 7);
+  load_constants.guest_offset = 0;  // Carried by the source descriptor.
+  load_constants.guest_pitch_aligned =
+      base_guest_layout.row_pitch_bytes / bytes_per_block;
+  load_constants.guest_z_stride_block_rows_aligned =
+      base_guest_layout.z_slice_stride_block_rows;
+  load_constants.size_blocks[0] = level_width;
+  load_constants.size_blocks[1] = level_height;
+  load_constants.size_blocks[2] = level_depth;
+  load_constants.host_offset = 0;  // Unused by the image store kernel.
+  load_constants.host_pitch = 0;
+  load_constants.height_texels = level_height;
+  command_buffer.CmdVkPushConstants(
+      load_pipeline_layout_direct_image_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+      sizeof(load_constants), &load_constants);
+  command_buffer.CmdVkDispatch(group_count_x, group_count_y, level_depth);
+  uint64_t dispatch_groups =
+      uint64_t(group_count_x) * group_count_y * uint64_t(level_depth);
+  ++texture_load_dispatches_this_frame_;
+  ++texture_load_dispatches_by_shader_this_frame_[kLoadShaderIndex32bpb];
+  texture_load_dispatch_groups_this_frame_ += dispatch_groups;
+  texture_load_dispatch_groups_by_shader_this_frame_[kLoadShaderIndex32bpb] +=
+      dispatch_groups;
+  ++texture_load_direct_image_dispatches_this_frame_;
+  texture_load_direct_image_dispatch_groups_this_frame_ += dispatch_groups;
   return true;
 }
 
@@ -3410,6 +3699,26 @@ bool VulkanTextureCache::Initialize() {
     return false;
   }
 
+  // Pipeline layout for the direct storage-image load variant: set 0 is the
+  // destination storage image (same binding shape as the storage buffer in
+  // the regular layout), set 1 is the guest-memory source storage buffer.
+  VkDescriptorSetLayout load_descriptor_set_layout_storage_image =
+      command_processor_.GetSingleTransientDescriptorLayout(
+          VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+              kStorageImageCompute);
+  assert_true(load_descriptor_set_layout_storage_image != VK_NULL_HANDLE);
+  load_descriptor_set_layouts[kLoadDescriptorSetIndexDestination] =
+      load_descriptor_set_layout_storage_image;
+  load_descriptor_set_layouts[kLoadDescriptorSetIndexSource] =
+      load_descriptor_set_layout_storage_buffer;
+  if (dfn.vkCreatePipelineLayout(device, &load_pipeline_layout_create_info,
+                                 nullptr,
+                                 &load_pipeline_layout_direct_image_)) {
+    XELOGE("VulkanTexture: Failed to create the direct texture load pipeline "
+           "layout");
+    return false;
+  }
+
   // Load pipelines, only the ones needed for the formats that will be used.
 
   bool load_shaders_needed[kLoadShaderCount] = {};
@@ -3638,6 +3947,38 @@ bool VulkanTextureCache::Initialize() {
           return false;
         }
       }
+    }
+  }
+  // Direct storage-image texture-load pipeline for the generic 32bpp loader
+  // (guest k_8_8_8_8, host R8G8B8A8), created when that shader is needed. It
+  // is used at dispatch time only for eligible textures (see
+  // LoadTextureDataDirectImage); the buffer + blit path remains for everything
+  // else.
+  if (load_shaders_needed[kLoadShaderIndex32bpb]) {
+    texture_load_32bpb_direct_image_pipeline_ =
+        ui::vulkan::util::CreateComputePipeline(
+            vulkan_device, load_pipeline_layout_direct_image_,
+            shaders::texture_load_32bpb_direct_image_cs,
+            sizeof(shaders::texture_load_32bpb_direct_image_cs));
+    if (texture_load_32bpb_direct_image_pipeline_ == VK_NULL_HANDLE) {
+      XELOGE("VulkanTextureCache: Failed to create the direct storage-image "
+             "texture loading pipeline");
+      return false;
+    }
+    // Raw R32_UINT variant for guest k_2_10_10_10 (host A2B10G10R10),
+    // created alongside the RGBA8 one - the layout is the same (storage
+    // image + push constants + source buffer). Only used when
+    // vulkan_direct_texture_load_storage_image_2_10_10_10 is enabled, so a
+    // creation failure is non-fatal (eligibility checks for a valid pipeline).
+    texture_load_32bpb_direct_image_r32ui_pipeline_ =
+        ui::vulkan::util::CreateComputePipeline(
+            vulkan_device, load_pipeline_layout_direct_image_,
+            shaders::texture_load_32bpb_direct_image_r32ui_cs,
+            sizeof(shaders::texture_load_32bpb_direct_image_r32ui_cs));
+    if (texture_load_32bpb_direct_image_r32ui_pipeline_ == VK_NULL_HANDLE) {
+      XELOGE("VulkanTextureCache: Failed to create the R32_UINT direct "
+             "storage-image texture loading pipeline - 2_10_10_10 direct "
+             "loads will fall back to the buffer path");
     }
   }
   // Null images as a replacement for unneeded bindings and for bindings for

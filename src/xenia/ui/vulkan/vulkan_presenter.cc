@@ -9,6 +9,7 @@
 
 #include "xenia/ui/vulkan/vulkan_presenter.h"
 
+#include <chrono>
 #include <cstdint>
 
 #include "xenia/base/assert.h"
@@ -55,6 +56,12 @@ DEFINE_bool(
     vulkan_semaphore_reuse_workaround, false,
     "Wait for presentation queue idle before each frame to prevent semaphore "
     "reuse. May fix rendering issues but causes significant performance loss.",
+    "Vulkan");
+DEFINE_bool(
+    vulkan_log_present_timing, false,
+    "Log per-frame wall-clock timing of the present path (IssueSwap interval "
+    "and CPU duration, refresher-submit to next-swap gap, vkAcquireNextImageKHR "
+    "wait, vkQueuePresentKHR CPU time) to diagnose frame pacing waits.",
     "Vulkan");
 DECLARE_bool(vulkan_native_metal_presentation);
 
@@ -884,6 +891,30 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         present_semaphore);
   }
 
+  // Create per-swapchain-image acquire semaphores (frame-indexed modulo the
+  // image count) so vkAcquireNextImageKHR never re-signals a semaphore while
+  // the previous signal is still being waited on by a pending paint
+  // submission.
+  paint_context_.swapchain_image_acquire_semaphores.reserve(
+      paint_context_.swapchain_images.size());
+  VkSemaphoreCreateInfo acquire_semaphore_create_info;
+  acquire_semaphore_create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  acquire_semaphore_create_info.pNext = nullptr;
+  acquire_semaphore_create_info.flags = 0;
+  for (size_t i = 0; i < paint_context_.swapchain_images.size(); ++i) {
+    VkSemaphore acquire_semaphore;
+    if (dfn.vkCreateSemaphore(device, &acquire_semaphore_create_info, nullptr,
+                              &acquire_semaphore) != VK_SUCCESS) {
+      XELOGE(
+          "VulkanPresenter: Failed to create a per-swapchain-image acquire "
+          "semaphore");
+      paint_context_.DestroySwapchainAndVulkanSurface();
+      return SurfacePaintConnectResult::kFailure;
+    }
+    paint_context_.swapchain_image_acquire_semaphores.push_back(
+        acquire_semaphore);
+  }
+
   is_vsync_implicit_out = paint_context_.swapchain_is_fifo;
   return SurfacePaintConnectResult::kSuccess;
 }
@@ -955,6 +986,12 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
         "VulkanPresenter: Failed to submit the guest output image refresh "
         "fence signal: {}",
         vk::to_string(vk::Result(submit_result)));
+  }
+  if (cvars::vulkan_log_present_timing) {
+    last_refresher_submit_ns_ = std::chrono::duration_cast<
+        std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch())
+        .count();
   }
   return refresher_succeeded;
 }
@@ -1345,6 +1382,10 @@ VkSwapchainKHR VulkanPresenter::PaintContext::PrepareForSwapchainRetirement() {
     dfn.vkDestroySemaphore(device, present_semaphore, nullptr);
   }
   swapchain_image_present_semaphores.clear();
+  for (VkSemaphore acquire_semaphore : swapchain_image_acquire_semaphores) {
+    dfn.vkDestroySemaphore(device, acquire_semaphore, nullptr);
+  }
+  swapchain_image_acquire_semaphores.clear();
   swapchain_images.clear();
   swapchain_extent.width = 0;
   swapchain_extent.height = 0;
@@ -1488,25 +1529,53 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
   // vkResetCommandPool resets from both initial and recording states, still
   // safe to return early from this function in case of an error.
 
-  VkSemaphore acquire_semaphore = paint_submission.acquire_semaphore();
+  // Index the acquire semaphore by the paint frame modulo the swapchain image
+  // count. Each swapchain image is acquired once per full cycle of frames
+  // (FIFO), so the semaphore used for a given frame is only re-signaled after
+  // the swapchain has cycled back to the same image - by which time the
+  // previous paint submission that waited on it has long been consumed. This
+  // removes the VUID-vkQueueSubmit-pSignalSemaphores-00067 hazard (re-signaling
+  // an acquire semaphore whose previous signal is still pending on the GPU)
+  // without draining the presentation queue.
+  VkSemaphore acquire_semaphore;
+  if (paint_context_.swapchain_image_acquire_semaphores.empty()) {
+    acquire_semaphore = paint_submission.acquire_semaphore();
+  } else {
+    acquire_semaphore =
+        paint_context_
+            .swapchain_image_acquire_semaphores
+                [current_paint_submission_index %
+                 paint_context_.swapchain_image_acquire_semaphores.size()];
+  }
 
-  // WORKAROUND: Wait for presentation queue to be idle to ensure semaphore
-  // from previous present is not in use. This prevents
-  // VUID-vkQueueSubmit-pSignalSemaphores-00067.
-  // The semaphore is unsignaled by vkQueuePresentKHR, not by submission fences,
-  // so we must wait for the present queue specifically.
-  // TODO(has207): Proper fix requires per-swapchain-image semaphores.
-  // See https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html
-  if (cvars::vulkan_semaphore_reuse_workaround) {
+  // WORKAROUND (only when per-swapchain-image acquire semaphores cannot
+  // guarantee safe re-signaling, i.e. the legacy path or non-FIFO present
+  // modes without 1:1 image cycling): Wait for presentation queue to be idle
+  // to ensure the semaphore from the previous present is not in use. This
+  // prevents VUID-vkQueueSubmit-pSignalSemaphores-00067.
+  // The semaphore is unsignaled by vkQueuePresentKHR, not by submission
+  // fences, so we must wait for the present queue specifically.
+  const bool per_image_acquire_semaphores_reliable =
+      paint_context_.swapchain_is_fifo &&
+      !paint_context_.swapchain_image_acquire_semaphores.empty();
+  if (cvars::vulkan_semaphore_reuse_workaround &&
+      !per_image_acquire_semaphores_reliable) {
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
     dfn.vkQueueWaitIdle(queue_acquisition.queue());
   }
 
   uint32_t swapchain_image_index;
+  auto acquire_timing_begin = std::chrono::steady_clock::now();
   VkResult acquire_result = dfn.vkAcquireNextImageKHR(
       device, paint_context_.swapchain, UINT64_MAX, acquire_semaphore,
       VK_NULL_HANDLE, &swapchain_image_index);
+  if (cvars::vulkan_log_present_timing) {
+    last_acquire_wait_ns_ = std::chrono::duration_cast<
+        std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - acquire_timing_begin)
+        .count();
+  }
   switch (acquire_result) {
     case VK_SUCCESS:
     case VK_SUBOPTIMAL_KHR:
@@ -2171,8 +2240,15 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
   {
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
+    auto present_timing_begin = std::chrono::steady_clock::now();
     present_result =
         dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+    if (cvars::vulkan_log_present_timing) {
+      last_present_cpu_ns_ = std::chrono::duration_cast<
+          std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - present_timing_begin)
+          .count();
+    }
   }
   switch (present_result) {
     case VK_SUCCESS:

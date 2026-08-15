@@ -1,0 +1,107 @@
+/**
+ ******************************************************************************
+ * Xenia : Xbox 360 Emulator Research Project                                 *
+ ******************************************************************************
+ * Copyright 2026 Ben Vanik. All rights reserved.                             *
+ * Released under the BSD license - see LICENSE in the root for more details. *
+ ******************************************************************************
+ */
+
+// Direct storage-image variant of the generic 32-bpp texture load for guest
+// 2_10_10_10 textures (host VK_FORMAT_A2B10G10R10_UNORM_PACK32, written raw
+// through an R32_UINT image view - the same mechanism as the RGB10A2 direct
+// resolve materialization, whose raw storage view allows imageStore of the
+// unmodified 32-bit guest word; the guest 2_10_10_10 bit layout matches the
+// host A2B10G10R10 layout after the endian swap, so no bit repacking is
+// needed, exactly like the buffer + CopyBufferToImage path).
+//
+// Each invocation writes its 8 detiled host texels straight into the
+// destination image with imageStore of raw uint words. The group layout and
+// the guest addressing are identical to texture_load_32bpb.xesli: 1 thread =
+// 8 consecutive host blocks (pixels) along X, starting at
+// in_global_thread_id.x << 3.
+//
+// Eligibility is enforced on the CPU side (single-level or mip-base hybrid,
+// single-layer, unscaled, 2D, non-signed-separate, k_2_10_10_10 guest format,
+// storage-capable device and image); every other texture keeps the buffer +
+// blit path.
+
+#include "pixel_formats.xesli"
+#include "texture_load.xesli"
+
+byte_buffer_align16_declare_xe(xe_texture_load_source, set=1, binding=0, t0,
+                               space0)
+
+entry_bindings_begin_compute_xe
+  XE_TEXTURE_LOAD_PUSH_CONST_BINDING
+  entry_binding_next_xe
+  image_wo_xe(image_2d_uint_xe, image_format_r32ui_xe,
+              xe_texture_load_dest_image, set=0, binding=0, u0, space0,
+              texture(1))
+  entry_binding_next_xe
+  byte_buffer_binding_xe(xe_texture_load_source, buffer(2))
+entry_bindings_end_inputs_begin_compute_xe
+  entry_in_global_thread_id_xe
+entry_inputs_end_code_begin_compute_xe
+{
+  XeTextureLoadInfo load_info = XeTextureLoadGetInfo(pass_push_consts_xe);
+  uint3_xe block_index = in_global_thread_id_xe << uint3_xe(3u, 0u, 0u);
+  dont_flatten_xe
+  if (any(greater_than_equal_xe(block_index.xy, load_info.size_blocks.xy))) {
+    return;
+  }
+  uint2_xe pixel_base = uint2_xe(block_index.x, block_index.y);
+  uint block_offset_guest =
+      XeTextureLoadSourceAddress(load_info, block_index, 2u);
+  uint4_xe guest_blocks = XeEndianSwap32(
+      byte_buffer_align16_load16_xe(xe_texture_load_source, block_offset_guest),
+      load_info.endian_32);
+  // 8 texels per invocation; guard every store because the texture width may
+  // not be a multiple of 8 (the buffer path instead relies on host row pitch
+  // padding, which imageStore cannot overrun). The raw uint is stored as-is.
+  if (pixel_base.x < load_info.size_blocks.x) {
+    image_store_2d_r32ui_xe(xe_texture_load_dest_image, pixel_base,
+                            guest_blocks.x);
+  }
+  if (pixel_base.x + 1u < load_info.size_blocks.x) {
+    image_store_2d_r32ui_xe(
+        xe_texture_load_dest_image, pixel_base + uint2_xe(1u, 0u),
+        guest_blocks.y);
+  }
+  if (pixel_base.x + 2u < load_info.size_blocks.x) {
+    image_store_2d_r32ui_xe(
+        xe_texture_load_dest_image, pixel_base + uint2_xe(2u, 0u),
+        guest_blocks.z);
+  }
+  if (pixel_base.x + 3u < load_info.size_blocks.x) {
+    image_store_2d_r32ui_xe(
+        xe_texture_load_dest_image, pixel_base + uint2_xe(3u, 0u),
+        guest_blocks.w);
+  }
+  block_offset_guest +=
+      XeTextureLoadLocalXAddressXor(4u, 2u, load_info.is_tiled);
+  guest_blocks = XeEndianSwap32(
+      byte_buffer_align16_load16_xe(xe_texture_load_source, block_offset_guest),
+      load_info.endian_32);
+  if (pixel_base.x + 4u < load_info.size_blocks.x) {
+    image_store_2d_r32ui_xe(
+        xe_texture_load_dest_image, pixel_base + uint2_xe(4u, 0u),
+        guest_blocks.x);
+  }
+  if (pixel_base.x + 5u < load_info.size_blocks.x) {
+    image_store_2d_r32ui_xe(
+        xe_texture_load_dest_image, pixel_base + uint2_xe(5u, 0u),
+        guest_blocks.y);
+  }
+  if (pixel_base.x + 6u < load_info.size_blocks.x) {
+    image_store_2d_r32ui_xe(
+        xe_texture_load_dest_image, pixel_base + uint2_xe(6u, 0u),
+        guest_blocks.z);
+  }
+  if (pixel_base.x + 7u < load_info.size_blocks.x) {
+    image_store_2d_r32ui_xe(
+        xe_texture_load_dest_image, pixel_base + uint2_xe(7u, 0u),
+        guest_blocks.w);
+  }
+}
+entry_code_end_compute_xe

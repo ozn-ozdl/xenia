@@ -24,12 +24,26 @@
 #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
 #include "xenia/gpu/vulkan/vulkan_texture_cache.h"
 #include "xenia/gpu/xenos.h"
+#include "xenia/gpu/draw_util.h"
 #include "xenia/ui/vulkan/single_layout_descriptor_set_pool.h"
 #include "xenia/ui/vulkan/vulkan_upload_buffer_pool.h"
 
 namespace xe {
 namespace gpu {
 namespace vulkan {
+
+// Push constants shared by all direct FBO resolve compute shaders (fast,
+// full and depth variants) - the copy shader constants plus the direct
+// resolve extras.
+struct DirectResolveFast32bppConstants {
+  draw_util::ResolveCopyShaderConstants copy;
+  uint32_t source_info;
+  uint32_t flags;
+  uint32_t source_sample;
+  uint32_t msaa_2x_sample_0;
+  uint32_t msaa_2x_sample_1;
+  uint32_t height;
+};
 
 class VulkanCommandProcessor;
 
@@ -183,6 +197,13 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   VkFormat GetColorOwnershipTransferVulkanFormat(
       xenos::ColorRenderTargetFormat format,
       bool* is_integer_out = nullptr) const;
+
+  // If a direct FBO resolve batch is open (--vulkan_batch_direct_resolves),
+  // records all pending barriers at once and the deferred resolve dispatches
+  // back-to-back in a single compute encoder. No-op otherwise. Called by the
+  // command processor before any other command recording that could depend on
+  // the resolves (draws, texture loads, fallbacks) and at EndSubmission.
+  void FlushDirectResolveBatch();
 
  protected:
   bool IsGammaFormatHostStorageSeparate() const override;
@@ -989,6 +1010,27 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       uint32_t base, uint32_t row_length_used, uint32_t rows, uint32_t pitch,
       std::vector<DumpedEdramResolveRange>& ranges_out);
   std::vector<DumpedEdramResolveRange> dumped_edram_resolve_ranges_;
+
+  // Batching of consecutive standalone direct FBO resolves into one Metal
+  // compute encoder (--vulkan_batch_direct_resolves). TryDirectFboResolve
+  // pushes each resolve's barriers to the command processor's pending queue
+  // and stores its state here without recording anything; FlushDirectResolveBatch
+  // then submits all the barriers once and records the deferred dispatches
+  // back-to-back (barrier first, then per entry: pipeline, descriptor sets,
+  // push constants, dispatch), so MoltenVK produces a single compute encoder
+  // for the whole batch. The batch is flushed by the command processor before
+  // any other SubmitBarriers (draws, loads, fallbacks) and at EndSubmission.
+  struct DirectResolveBatchEntry {
+    VkPipelineLayout pipeline_layout;
+    VkPipeline pipeline;
+    std::array<VkDescriptorSet, 4> descriptor_sets;
+    uint32_t descriptor_set_count;
+    DirectResolveFast32bppConstants constants;
+    uint32_t group_count_x;
+    uint32_t group_count_y;
+  };
+  std::vector<DirectResolveBatchEntry> direct_resolve_batch_entries_;
+  bool direct_resolve_batch_open_ = false;
 
   struct ResolveCopyDestFrameStats {
     uint32_t copy_dest_base;

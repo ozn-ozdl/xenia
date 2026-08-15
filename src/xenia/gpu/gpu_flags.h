@@ -51,6 +51,9 @@ DECLARE_uint32(vulkan_direct_fbo_texture_materialization_rgb10a2_max_bytes);
 DECLARE_bool(vulkan_direct_fbo_resolve_log);
 DECLARE_uint32(vulkan_direct_fbo_resolve_log_limit);
 DECLARE_bool(vulkan_direct_fbo_clear_outside_render_pass);
+DECLARE_bool(vulkan_direct_texture_load_storage_image_2_10_10_10);
+DECLARE_bool(vulkan_batch_direct_resolves);
+DECLARE_uint32(vulkan_max_frames_in_flight);
 
 DECLARE_bool(no_discard_stencil_in_transfer_pipelines);
 

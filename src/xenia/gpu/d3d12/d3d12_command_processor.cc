@@ -2736,7 +2736,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
       // 2 happens occasionally. did not test many games though pre-acquire the
       // critical region so we're not repeatedly re-acquiring it in requestrange
       auto shared_memory_request_range_hoisted =
-          global_critical_region::Acquire();
+          gpu_critical_region::Acquire();
 
       for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
         if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2,

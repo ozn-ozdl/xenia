@@ -238,6 +238,37 @@ class global_critical_region {
   }
 };
 
+// Like global_critical_region, but scoped to the GPU subsystem only (graphics
+// emulation: shared memory page tracking, texture/render target caches, index
+// buffer processing). Uses the same recursive mutex type (so callback
+// signatures taking `const global_unique_lock_type&` remain valid), but a
+// separate singleton mutex instance so per-frame GPU work never serializes
+// against unrelated emulator subsystems (kernel, APU, file I/O, ...) that hold
+// the process-global critical region.
+class gpu_critical_region {
+ public:
+  constexpr gpu_critical_region() {}
+  static global_mutex_type& mutex();
+
+  static global_unique_lock_type AcquireDirect() {
+    return global_unique_lock_type(mutex());
+  }
+
+  static inline global_unique_lock_type Acquire() {
+    return global_unique_lock_type(mutex());
+  }
+
+  static inline void PrepareToAcquire() { swcache::PrefetchW(&mutex()); }
+
+  static inline global_unique_lock_type AcquireDeferred() {
+    return global_unique_lock_type(mutex(), std::defer_lock);
+  }
+
+  static inline global_unique_lock_type TryAcquire() {
+    return global_unique_lock_type(mutex(), std::try_to_lock);
+  }
+};
+
 }  // namespace xe
 
 #endif  // XENIA_BASE_MUTEX_H_

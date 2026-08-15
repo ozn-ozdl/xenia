@@ -123,6 +123,14 @@ class VulkanTextureCache final : public TextureCache {
                                   uint32_t& height_scaled_out,
                                   xenos::TextureFormat& format_out);
   VkImage GetSwapTextureImage() const { return swap_texture_image_; }
+  // The component swizzle (xenos encoding, 3 bits per component) the swap
+  // texture view was created with - the guest fetch swizzle composed with the
+  // host format swizzle. The Vulkan gamma render pass gets this for free via
+  // the VkImageView, but a Metal-exported texture does not carry it, so native
+  // presentation must replicate it explicitly.
+  uint32_t GetSwapTextureViewSwizzle() const {
+    return swap_texture_view_swizzle_;
+  }
 
   enum class DirectResolveTextureFormat : uint32_t {
     kNone,
@@ -382,6 +390,17 @@ class VulkanTextureCache final : public TextureCache {
     VkImageView image_view_3d_as_2d_signed_ = VK_NULL_HANDLE;
   };
 
+  // Direct storage-image variant of the generic 32bpp texture load for
+  // eligible textures (single-level, single-layer, unscaled, 2D,
+  // non-signed-separate k_8_8_8_8 with a storage-capable device). Writes the
+  // detiled pixels straight into the destination image, skipping the scratch
+  // buffer and the CopyBufferToImage upload. Returns false if the load
+  // couldn't be performed (caller falls back to the buffer + blit path).
+  bool LoadTextureDataDirectImage(
+      VulkanTexture& vulkan_texture, const TextureKey& texture_key,
+      const texture_util::TextureGuestLayout& guest_layout, uint32_t width,
+      uint32_t height, uint32_t bytes_per_block, bool raw_r32ui = false);
+
   struct VulkanTextureBinding {
     VkImageView image_view_unsigned;
     VkImageView image_view_signed;
@@ -491,8 +510,19 @@ class VulkanTextureCache final : public TextureCache {
   HostFormatPair host_formats_[64];
 
   VkPipelineLayout load_pipeline_layout_ = VK_NULL_HANDLE;
+  // Pipeline layout for the direct storage-image texture load variant (set 0
+  // is the destination storage image instead of a storage buffer).
+  VkPipelineLayout load_pipeline_layout_direct_image_ = VK_NULL_HANDLE;
   std::array<VkPipeline, kLoadShaderCount> load_pipelines_{};
   std::array<VkPipeline, kLoadShaderCount> load_pipelines_scaled_{};
+  // Storage-image direct-load pipeline for the generic 32bpp loader with an
+  // R8G8B8A8 host format (guest k_8_8_8_8), skipping the scratch buffer and
+  // the CopyBufferToImage upload for eligible textures.
+  VkPipeline texture_load_32bpb_direct_image_pipeline_ = VK_NULL_HANDLE;
+  // Storage-image direct-load pipeline for the generic 32bpp loader with an
+  // A2B10G10R10 host format (guest k_2_10_10_10), writing raw 32-bit words
+  // through an R32_UINT view of the image.
+  VkPipeline texture_load_32bpb_direct_image_r32ui_pipeline_ = VK_NULL_HANDLE;
 
   // If both images can be placed in the same allocation, it's one allocation,
   // otherwise it's two separate.
@@ -504,6 +534,7 @@ class VulkanTextureCache final : public TextureCache {
   VkImageView null_image_view_3d_ = VK_NULL_HANDLE;
   bool null_images_cleared_ = false;
   VkImage swap_texture_image_ = VK_NULL_HANDLE;
+  uint32_t swap_texture_view_swizzle_ = xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA;
 
   VkBuffer texture_upload_batch_buffer_ = VK_NULL_HANDLE;
   VmaAllocation texture_upload_batch_allocation_ = VK_NULL_HANDLE;
@@ -520,7 +551,8 @@ class VulkanTextureCache final : public TextureCache {
       texture_load_dispatches_by_shader_this_frame_{};
   std::array<uint64_t, kLoadShaderCount>
       texture_load_dispatch_groups_by_shader_this_frame_{};
-  uint32_t texture_upload_copy_commands_this_frame_ = 0;
+  uint32_t texture_load_direct_image_dispatches_this_frame_ = 0;
+  uint64_t texture_load_direct_image_dispatch_groups_this_frame_ = 0;  uint32_t texture_upload_copy_commands_this_frame_ = 0;
   uint32_t texture_upload_copy_regions_this_frame_ = 0;
   uint64_t texture_upload_bytes_this_frame_ = 0;
   uint32_t texture_upload_batch_flushes_this_frame_ = 0;

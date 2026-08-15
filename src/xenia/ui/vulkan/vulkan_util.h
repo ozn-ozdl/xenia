@@ -103,6 +103,14 @@ void FlushMappedMemoryRange(const VulkanDevice* vulkan_device,
                             VkDeviceSize memory_size = VK_WHOLE_SIZE,
                             VkDeviceSize size = VK_WHOLE_SIZE);
 
+// Same as FlushMappedMemoryRange, but invalidates (vkInvalidateMappedMemoryRanges)
+// so GPU-written data is visible to the CPU before reading a host-visible mapping.
+void InvalidateMappedMemoryRange(const VulkanDevice* vulkan_device,
+                                 VkDeviceMemory memory, uint32_t memory_type,
+                                 VkDeviceSize offset = 0,
+                                 VkDeviceSize memory_size = VK_WHOLE_SIZE,
+                                 VkDeviceSize size = VK_WHOLE_SIZE);
+
 inline VkExtent2D GetMax2DFramebufferExtent(
     const VulkanDevice::Properties& device_properties) {
   VkExtent2D max_extent;

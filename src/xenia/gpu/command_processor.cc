@@ -306,10 +306,15 @@ void CommandProcessor::RestoreGammaRamp(
 }
 
 void CommandProcessor::CallInThread(std::function<void()> fn) {
-  if (pending_fns_.empty() &&
-      kernel::XThread::IsInThread(worker_thread_.get())) {
-    fn();
+  if (kernel::XThread::IsInThread(worker_thread_.get())) {
+    std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+    if (pending_fns_.empty()) {
+      fn();
+      return;
+    }
+    pending_fns_.push(std::move(fn));
   } else {
+    std::lock_guard<std::mutex> lock(pending_fns_mutex_);
     pending_fns_.push(std::move(fn));
   }
 }
@@ -336,10 +341,15 @@ void CommandProcessor::WorkerThreadMain() {
   xe::trace::SetThreadName("GPU Command Processor");
 
   while (worker_running_) {
-    while (!pending_fns_.empty()) {
-      auto fn = std::move(pending_fns_.front());
-      pending_fns_.pop();
-      fn();
+    {
+      std::unique_lock<std::mutex> lock(pending_fns_mutex_);
+      while (!pending_fns_.empty()) {
+        auto fn = std::move(pending_fns_.front());
+        pending_fns_.pop();
+        lock.unlock();
+        fn();
+        lock.lock();
+      }
     }
 
     uint32_t write_ptr_index = write_ptr_index_.load();
@@ -361,12 +371,23 @@ void CommandProcessor::WorkerThreadMain() {
         }
         loop_count++;
         write_ptr_index = write_ptr_index_.load();
-      } while (worker_running_ && pending_fns_.empty() &&
-               (write_ptr_index == 0xBAADF00D ||
-                read_ptr_index_ == write_ptr_index));
+      } while (
+          worker_running_ &&
+          [this]() {
+            std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+            return pending_fns_.empty();
+          }() &&
+          (write_ptr_index == 0xBAADF00D ||
+           read_ptr_index_ == write_ptr_index));
       ReturnFromWait();
-      if (!worker_running_ || !pending_fns_.empty()) {
+      if (!worker_running_) {
         continue;
+      }
+      {
+        std::lock_guard<std::mutex> lock(pending_fns_mutex_);
+        if (!pending_fns_.empty()) {
+          continue;
+        }
       }
     }
     assert_true(read_ptr_index_ != write_ptr_index);

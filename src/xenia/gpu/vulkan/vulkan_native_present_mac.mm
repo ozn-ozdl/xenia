@@ -140,19 +140,6 @@ static bool IsSRGBFormat(MTLPixelFormat fmt) {
 }
 
 // ---------------------------------------------------------------------------
-// Helper: detect if a Metal pixel format is BGRA.
-// ---------------------------------------------------------------------------
-static bool IsBGRAFormat(MTLPixelFormat fmt) {
-  switch (fmt) {
-    case MTLPixelFormatBGRA8Unorm:
-    case MTLPixelFormatBGRA8Unorm_sRGB:
-      return true;
-    default:
-      return false;
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Helper: strip the sRGB suffix from a Metal pixel format.
 // ---------------------------------------------------------------------------
 static MTLPixelFormat LinearFormatForSRGB(MTLPixelFormat fmt) {
@@ -177,7 +164,8 @@ bool MetalNativePresentBlit(void* metal_command_queue,
                             void* source_texture,
                             void* dest_texture,
                             uint32_t width, uint32_t height,
-                            bool force_swap_rb) {
+                            bool force_swap_rb,
+                            bool wait_for_completion) {
   @autoreleasepool {
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)metal_command_queue;
     id<MTLTexture> src = (__bridge id<MTLTexture>)source_texture;
@@ -203,8 +191,16 @@ bool MetalNativePresentBlit(void* metal_command_queue,
 
     // Determine if we need a shader-based conversion.
     bool format_differs = srcLinear != dstLinear;
-    bool need_swap_rb = force_swap_rb ||
-                        (IsBGRAFormat(srcLinear) != IsBGRAFormat(dstLinear));
+    // The R<->B swap is AUTHORITATIVE here, passed down from the swap
+    // texture view's component swizzle (guest fetch swizzle composed with the
+    // host format swizzle), which the Metal export does not carry. It must
+    // NOT be derived from the src/dst pixel format byte order: sampling a
+    // texture in a shader normalizes channel order to logical RGBA regardless
+    // of storage format, so the shader path below only needs to compensate
+    // for the lost view swizzle, never for format byte order. The hardware
+    // blit path (byte-for-byte copy) is only reached when srcLinear ==
+    // dstLinear, i.e. identical storage, so it needs no swap either.
+    bool need_swap_rb = force_swap_rb;
     bool decode_srgb = IsSRGBFormat(srcFormat) && !IsSRGBFormat(dstFormat);
     bool encode_srgb = !IsSRGBFormat(srcFormat) && IsSRGBFormat(dstFormat);
     bool need_shader = format_differs || need_swap_rb || decode_srgb || encode_srgb;
@@ -238,8 +234,11 @@ bool MetalNativePresentBlit(void* metal_command_queue,
 
       [blit endEncoding];
       [cmd commit];
-      [cmd waitUntilCompleted];
-      return cmd.status != MTLCommandBufferStatusError;
+      if (wait_for_completion) {
+        [cmd waitUntilCompleted];
+        return cmd.status != MTLCommandBufferStatusError;
+      }
+      return true;
     }
 
     // -----------------------------------------------------------------------
@@ -263,8 +262,11 @@ bool MetalNativePresentBlit(void* metal_command_queue,
         [blit endEncoding];
       }
       [cmd commit];
-      [cmd waitUntilCompleted];
-      return cmd.status != MTLCommandBufferStatusError;
+      if (wait_for_completion) {
+        [cmd waitUntilCompleted];
+        return cmd.status != MTLCommandBufferStatusError;
+      }
+      return true;
     }
 
     id<MTLComputePipelineState> pipeline =
@@ -307,9 +309,11 @@ bool MetalNativePresentBlit(void* metal_command_queue,
     [compute endEncoding];
 
     [cmd commit];
-    [cmd waitUntilCompleted];
-
-    return cmd.status != MTLCommandBufferStatusError;
+    if (wait_for_completion) {
+      [cmd waitUntilCompleted];
+      return cmd.status != MTLCommandBufferStatusError;
+    }
+    return true;
   }
 }
 

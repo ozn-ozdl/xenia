@@ -253,4 +253,9 @@ global_mutex_type& global_critical_region::mutex() {
   return global_mutex;
 }
 
+global_mutex_type& gpu_critical_region::mutex() {
+  static global_mutex_type gpu_mutex;
+  return gpu_mutex;
+}
+
 }  // namespace xe

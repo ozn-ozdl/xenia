@@ -52,6 +52,39 @@ void FlushMappedMemoryRange(const VulkanDevice* const vulkan_device,
                                                        1, &range);
 }
 
+// Same as FlushMappedMemoryRange, but for reading GPU-written data back on the
+// CPU (vkInvalidateMappedMemoryRanges) - no-op for host-coherent memory.
+void InvalidateMappedMemoryRange(const VulkanDevice* const vulkan_device,
+                                 const VkDeviceMemory memory,
+                                 const uint32_t memory_type,
+                                 const VkDeviceSize offset,
+                                 const VkDeviceSize memory_size,
+                                 const VkDeviceSize size) {
+  assert_false(size != VK_WHOLE_SIZE && memory_size == VK_WHOLE_SIZE);
+  assert_true(memory_size == VK_WHOLE_SIZE || offset <= memory_size);
+  assert_true(memory_size == VK_WHOLE_SIZE || size <= memory_size - offset);
+  if (!size || (vulkan_device->memory_types().host_coherent &
+                (uint32_t(1) << memory_type))) {
+    return;
+  }
+  VkMappedMemoryRange range;
+  range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+  range.pNext = nullptr;
+  range.memory = memory;
+  range.offset = offset;
+  range.size = size;
+  const VkDeviceSize non_coherent_atom_size =
+      vulkan_device->properties().nonCoherentAtomSize;
+  range.offset = offset / non_coherent_atom_size * non_coherent_atom_size;
+  if (size != VK_WHOLE_SIZE) {
+    range.size = std::min(xe::round_up(offset + size, non_coherent_atom_size),
+                          memory_size) -
+                 range.offset;
+  }
+  vulkan_device->functions().vkInvalidateMappedMemoryRanges(
+      vulkan_device->device(), 1, &range);
+}
+
 bool CreateDedicatedAllocationBuffer(
     const VulkanDevice* const vulkan_device, const VkDeviceSize size,
     const VkBufferUsageFlags usage, const MemoryPurpose memory_purpose,

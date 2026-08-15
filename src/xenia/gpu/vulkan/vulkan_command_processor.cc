@@ -9,6 +9,7 @@
 
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -50,6 +51,7 @@ DECLARE_bool(readback_resolve_fast_submit_on_swap);
 DECLARE_bool(vulkan_native_metal_uploads);
 DECLARE_bool(vulkan_native_metal_resolves);
 DECLARE_bool(vulkan_native_metal_presentation);
+DECLARE_bool(vulkan_log_present_timing);
 DECLARE_bool(vulkan_native_metal_metalfx);
 DECLARE_int32(vulkan_native_metal_metalfx_color_processing);
 
@@ -1237,6 +1239,8 @@ void VulkanCommandProcessor::ShutdownContext() {
                                          memexport_readback_buffer_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
                                          memexport_readback_buffer_memory_);
+  memexport_readback_buffer_mapping_ = nullptr;
+  memexport_readback_buffer_memory_type_ = UINT32_MAX;
   memexport_readback_buffer_size_ = 0;
 
   ui::vulkan::util::DestroyAndNullHandle(
@@ -1616,6 +1620,25 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   SCOPE_profile_cpu_f("gpu");
   XE_TRACE_SCOPED("gpu", "IssueSwap");
 
+  // Present-timing instrumentation for vulkan_log_present_timing: the guest
+  // frame boundary. The interval from the previous swap to this one is the
+  // guest-visible frame time; everything inside IssueSwap is CPU work on the
+  // guest thread (including the refresher submit of the present blit);
+  // refresher_to_swap is the gap between the previous present-blit submit and
+  // this swap, i.e. where any per-frame CPU wait lives.
+  const bool log_present_timing = cvars::vulkan_log_present_timing;
+  auto issue_swap_begin = std::chrono::steady_clock::now();
+  uint64_t issue_swap_begin_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          issue_swap_begin.time_since_epoch())
+          .count();
+  uint64_t swap_interval_ns = 0;
+  if (last_issue_swap_start_ns_ != 0 &&
+      issue_swap_begin_ns >= last_issue_swap_start_ns_) {
+    swap_interval_ns = issue_swap_begin_ns - last_issue_swap_start_ns_;
+  }
+  last_issue_swap_start_ns_ = issue_swap_begin_ns;
+
   // Reset vertex buffer cache at frame boundaries to pick up any memory
   // changes. This still provides significant savings by avoiding redundant
   // RequestRange calls within the same frame (potentially 100k+ calls reduced
@@ -1637,8 +1660,15 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   // resolution-scaled if it's a resolve destination, or not otherwise.
   uint32_t frontbuffer_width_scaled, frontbuffer_height_scaled;
   xenos::TextureFormat frontbuffer_format;
+  auto swap_texture_timing_begin = std::chrono::steady_clock::now();
   VkImageView swap_texture_view = texture_cache_->RequestSwapTexture(
       frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format);
+  uint64_t swap_texture_cpu_ns = 0;
+  if (log_present_timing) {
+    swap_texture_cpu_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - swap_texture_timing_begin)
+        .count();
+  }
   if (swap_texture_view == VK_NULL_HANDLE) {
     return;
   }
@@ -1688,7 +1718,31 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         // Uses a Metal blit encoder to copy the swap source directly to the
         // guest output image, avoiding MoltenVK encoder overhead. Enabled by
         // the vulkan_native_metal_presentation cvar.
-        if (cvars::vulkan_native_metal_presentation && metal_interop_ &&
+        // The Metal blit can only replicate an identity or R<->B-swapped
+        // component mapping (the two frontbuffer cases seen in practice: the
+        // guest fetch swizzle composed with the host format swizzle). Any
+        // other swizzle (channel constants, alpha remapping, ...) must use
+        // the Vulkan gamma render pass below, which carries the full swizzle
+        // in the VkImageView. The VkImageView swizzle is NOT carried by a
+        // Metal-exported texture (MoltenVK applies swizzles in shaders), so
+        // it must be replicated explicitly by the blit.
+        uint32_t swap_swizzle = texture_cache_->GetSwapTextureViewSwizzle();
+        bool native_present_supported_swizzle;
+        bool present_swap_rb;
+        if (swap_swizzle ==
+            uint32_t(XE_GPU_MAKE_TEXTURE_SWIZZLE(R, G, B, A))) {
+          native_present_supported_swizzle = true;
+          present_swap_rb = false;
+        } else if (swap_swizzle ==
+                   uint32_t(XE_GPU_MAKE_TEXTURE_SWIZZLE(B, G, R, A))) {
+          native_present_supported_swizzle = true;
+          present_swap_rb = true;
+        } else {
+          native_present_supported_swizzle = false;
+          present_swap_rb = false;
+        }
+        if (native_present_supported_swizzle &&
+            cvars::vulkan_native_metal_presentation && metal_interop_ &&
             metal_interop_->is_initialized()) {
           void* metal_queue = metal_interop_->metal_command_queue();
           VkImage swap_image = texture_cache_->GetSwapTextureImage();
@@ -1698,28 +1752,45 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             void* dst_mtl = ui::vulkan::VulkanMetalInterop::ExportTexture(
                 *vulkan_device, vulkan_context.image(),
                 vulkan_context.image_view());
-            bool present_swap_rb = false;
-            // Detect if the frontbuffer format needs R<->B swap.
-            // The Xbox 360 frontbuffer is often BGRA-ordered while the
-            // guest output texture may be RGBA-ordered. The Metal blit
-            // auto-detects format differences from the exported MTLTexture
-            // pixelFormat, so force_swap_rb=false is safe here.
-            if (src_mtl && dst_mtl &&
-                MetalNativePresentBlit(
-                    metal_queue, src_mtl, dst_mtl, frontbuffer_width_scaled,
-                    frontbuffer_height_scaled, present_swap_rb)) {
-              // Metal wrote to the guest output image externally. Transition
-              // the Vulkan layout from UNDEFINED to the presenter's internal
-              // layout so the presenter can issue a proper present barrier.
+            if (src_mtl && dst_mtl) {
+              // Transition the Vulkan layout from UNDEFINED to the
+              // presenter's internal layout so the presenter can issue a
+              // proper present barrier. This is layout bookkeeping for the
+              // presenter's paint pass only - the actual content ordering is
+              // guaranteed by the single-MTLCommandQueue ordering below.
               PushImageMemoryBarrier(
                   vulkan_context.image(),
                   ui::vulkan::util::InitializeSubresourceRange(),
                   VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                  ui::vulkan::VulkanPresenter::kGuestOutputInternalStageMask, 0,
+                  ui::vulkan::VulkanPresenter::kGuestOutputInternalStageMask,
+                  0,
                   ui::vulkan::VulkanPresenter::kGuestOutputInternalAccessMask,
                   VK_IMAGE_LAYOUT_UNDEFINED,
                   ui::vulkan::VulkanPresenter::kGuestOutputInternalLayout);
+              // CRITICAL: commit the frame's Vulkan submission BEFORE the
+              // blit. The frontbuffer draws of the current frame are recorded
+              // in this submission; the blit must read the swap texture after
+              // they execute. Both the Vulkan submissions and this raw Metal
+              // command buffer are enqueued on the same MTLCommandQueue (the
+              // one MoltenVK drives), so queue order guarantees the blit runs
+              // after the frame's rendering. The presenter's paint pass for
+              // this guest output image is enqueued even later (after the
+              // mailbox notification), and the presenter's post-refresh empty
+              // fence submit - which gates destruction of this image - is
+              // enqueued after the blit, so the image lifetime is covered.
               EndSubmission(true);
+              // Non-blocking: never waitUntilCompleted on the per-frame
+              // present path, or the CPU-GPU pipeline collapses to serial
+              // execution and frame pacing is destroyed. On failure (nil
+              // command/encoder, before commit) the image just isn't updated
+              // this frame - present it as-is rather than stalling.
+              if (MetalNativePresentBlit(
+                      metal_queue, src_mtl, dst_mtl, frontbuffer_width_scaled,
+                      frontbuffer_height_scaled, present_swap_rb,
+                      /*wait_for_completion=*/false)) {
+                return true;
+              }
+              XELOGW("Native Metal present blit failed to commit");
               return true;
             }
           }
@@ -2006,6 +2077,39 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
   // End the frame even if did not present for any reason (the image refresher
   // was not called), to prevent leaking per-frame resources.
   EndSubmission(true);
+
+  if (log_present_timing && presenter) {
+    auto issue_swap_end = std::chrono::steady_clock::now();
+    uint64_t issue_swap_end_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            issue_swap_end.time_since_epoch())
+            .count();
+    uint64_t issue_swap_cpu_ns = issue_swap_end_ns - issue_swap_begin_ns;
+    // Gap from the previous present-blit (refresher) submission to this swap -
+    // the per-frame pacing wait. Clamp against the UI thread racing ahead.
+    uint64_t refresher_submit_ns =
+        static_cast<ui::vulkan::VulkanPresenter*>(presenter)
+            ->last_refresher_submit_ns();
+    uint64_t refresher_to_swap_ns = 0;
+    if (refresher_submit_ns != 0 &&
+        issue_swap_begin_ns >= refresher_submit_ns) {
+      refresher_to_swap_ns = issue_swap_begin_ns - refresher_submit_ns;
+    }
+    auto* vulkan_presenter =
+        static_cast<ui::vulkan::VulkanPresenter*>(presenter);
+    XELOGI(
+        "[PresentTiming] interval={:.2f}ms swap_texture_cpu={:.3f}ms "
+        "submit_wait={:.3f}ms issue_swap_cpu={:.3f}ms refresher_to_swap={:.3f}ms "
+        "acquire_wait={:.3f}ms present_cpu={:.3f}ms",
+        double(swap_interval_ns) / 1000000.0,
+        double(swap_texture_cpu_ns) / 1000000.0,
+        double(last_swap_submit_wait_ns_) / 1000000.0,
+        double(issue_swap_cpu_ns) / 1000000.0,
+        double(refresher_to_swap_ns) / 1000000.0,
+        double(vulkan_presenter->last_acquire_wait_ns()) / 1000000.0,
+        double(vulkan_presenter->last_present_cpu_ns()) / 1000000.0);
+    last_swap_submit_wait_ns_ = 0;
+  }
 }
 
 bool VulkanCommandProcessor::PushBufferMemoryBarrier(
@@ -2163,6 +2267,13 @@ void VulkanCommandProcessor::NotePendingSharedMemoryBarrierTransition(
 bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
                                             BarrierSubmitSource source) {
   assert_true(submission_open_);
+  // If a direct FBO resolve batch is open (--vulkan_batch_direct_resolves),
+  // its dispatches are deferred - record all its barriers and dispatches
+  // before any other command recording that could depend on them (draws,
+  // texture loads, fallbacks). No-op when no batch is open.
+  if (render_target_cache_) {
+    render_target_cache_->FlushDirectResolveBatch();
+  }
   SplitPendingBarrier();
   if (pending_barriers_.empty()) {
     if (force_end_render_pass) {
@@ -2179,6 +2290,8 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
         ++render_pass_barrier_ends_this_frame_;
         ++render_pass_barrier_ends_by_source_this_frame_[size_t(source)];
       }
+      last_barrier_ended_render_pass_ = current_render_pass_;
+      last_barrier_ended_framebuffer_ = current_framebuffer_;
       EndRenderPass();
     }
     return false;
@@ -2230,6 +2343,8 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
       uint32_t(pending_barriers_buffer_memory_barriers_.size());
   image_memory_barriers_this_frame_ +=
       uint32_t(pending_barriers_image_memory_barriers_.size());
+  last_barrier_ended_render_pass_ = current_render_pass_;
+  last_barrier_ended_framebuffer_ = current_framebuffer_;
   EndRenderPass();
   for (auto it = pending_barriers_.cbegin(); it != pending_barriers_.cend();
        ++it) {
@@ -2270,6 +2385,9 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
     const VulkanRenderTargetCache::Framebuffer* framebuffer,
     bool has_direct_resolve_subpass) {
   XE_TRACE_SCOPED("gpu", "EnterRenderPass");
+  if (render_target_cache_) {
+    render_target_cache_->FlushDirectResolveBatch();
+  }
   SubmitBarriers(false);
   if (current_render_pass_ == render_pass &&
       current_framebuffer_ == framebuffer) {
@@ -2284,6 +2402,17 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
     deferred_command_buffer_.CmdVkEndRenderPass();
     ++render_pass_ends_this_frame_;
     ++render_pass_switch_ends_this_frame_;
+  }
+  // A begin that exactly re-enters the pass+framebuffer ended by a barrier
+  // flush is a same-target re-entry (a full teardown/begin and an Apple GPU
+  // tile store/load cycle). A real (different-target) switch clears the
+  // recorded barrier-ended pass so it can't be miscounted later.
+  if (render_pass == last_barrier_ended_render_pass_ &&
+      framebuffer == last_barrier_ended_framebuffer_) {
+    ++render_pass_same_target_reentries_this_frame_;
+  } else {
+    last_barrier_ended_render_pass_ = VK_NULL_HANDLE;
+    last_barrier_ended_framebuffer_ = nullptr;
   }
   current_render_pass_ = render_pass;
   current_framebuffer_ = framebuffer;
@@ -3284,9 +3413,6 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       VkBuffer readback_buffer = RequestReadbackBuffer(memexport_total_size);
       if (readback_buffer != VK_NULL_HANDLE) {
         const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
-        const ui::vulkan::VulkanDevice::Functions& dfn =
-            vulkan_device->functions();
-        const VkDevice device = vulkan_device->device();
 
         VkBuffer shared_memory_buffer = shared_memory_->buffer();
 
@@ -3315,31 +3441,27 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
 
         // Wait for GPU to finish (SYNCHRONIZATION STALL)
         if (AwaitAllQueueOperationsCompletion()) {
-          // Map staging buffer and copy to guest memory.
-          void* mapped_data;
-          if (dfn.vkMapMemory(device, memexport_readback_buffer_memory_, 0,
-                              memexport_total_size, 0,
-                              &mapped_data) == VK_SUCCESS) {
-            if (mapped_data) {
-              const uint8_t* readback_bytes =
-                  static_cast<const uint8_t*>(mapped_data);
-              for (const draw_util::MemExportRange& memexport_range :
-                   memexport_ranges_) {
-                std::memcpy(memory_->TranslatePhysical(
-                                memexport_range.base_address_dwords << 2),
-                            readback_bytes, memexport_range.size_bytes);
-                readback_bytes += memexport_range.size_bytes;
-              }
-            } else {
-              XELOGE(
-                  "VulkanCommandProcessor: Failed to map readback buffer "
-                  "(mapped_data is null)");
+          // Persistent mapping - no map/unmap per drain.
+          if (memexport_readback_buffer_mapping_) {
+            if (memexport_readback_buffer_memory_ != VK_NULL_HANDLE) {
+              ui::vulkan::util::InvalidateMappedMemoryRange(
+                  vulkan_device, memexport_readback_buffer_memory_,
+                  memexport_readback_buffer_memory_type_, 0, VK_WHOLE_SIZE,
+                  VK_WHOLE_SIZE);
             }
-            dfn.vkUnmapMemory(device, memexport_readback_buffer_memory_);
+            const uint8_t* readback_bytes =
+                static_cast<const uint8_t*>(memexport_readback_buffer_mapping_);
+            for (const draw_util::MemExportRange& memexport_range :
+                 memexport_ranges_) {
+              std::memcpy(memory_->TranslatePhysical(
+                              memexport_range.base_address_dwords << 2),
+                          readback_bytes, memexport_range.size_bytes);
+              readback_bytes += memexport_range.size_bytes;
+            }
           } else {
             XELOGE(
-                "VulkanCommandProcessor: Failed to map readback buffer memory "
-                "for memexport");
+                "VulkanCommandProcessor: memexport readback buffer is not "
+                "mapped");
           }
         } else {
           XELOGE(
@@ -3402,8 +3524,6 @@ bool VulkanCommandProcessor::IssueCopy() {
     rb.last_used_frame = frame_current_;
 
     const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
-    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-    const VkDevice device = vulkan_device->device();
 
     const bool use_delayed_sync = readback_mode == ReadbackResolveMode::kFast;
     uint32_t write_index = rb.current_index;
@@ -3424,27 +3544,27 @@ bool VulkanCommandProcessor::IssueCopy() {
           return false;
         }
       }
-      void* mapped_data;
-      if (dfn.vkMapMemory(device, rb.memories[read_index],
-                          rb.offsets[read_index], written_length, 0,
-                          &mapped_data) != VK_SUCCESS) {
-        XELOGE(
-            "VulkanCommandProcessor: Failed to map readback buffer memory for "
-            "resolve");
+      // Persistent mapping: the buffer is mapped once at creation and stays
+      // mapped for its whole lifetime (vkFreeMemory unmaps implicitly), so no
+      // per-read vkMapMemory/vkUnmapMemory round trips on the frame path.
+      if (!rb.mappings[read_index]) {
         return false;
       }
-      if (mapped_data) {
+      if (rb.memories[read_index] != VK_NULL_HANDLE &&
+          rb.memory_types[read_index] != UINT32_MAX) {
+        ui::vulkan::util::InvalidateMappedMemoryRange(
+            vulkan_device, rb.memories[read_index],
+            rb.memory_types[read_index], 0, VK_WHOLE_SIZE, VK_WHOLE_SIZE);
+      }
+      {
         // Memory accessibility already checked at the start of this function.
         uint8_t* dest_ptr = memory_->TranslatePhysical(written_address);
-        memory::vastcpy(dest_ptr, static_cast<uint8_t*>(mapped_data),
+        memory::vastcpy(dest_ptr,
+                        static_cast<uint8_t*>(rb.mappings[read_index]) +
+                            rb.offsets[read_index],
                         written_length);
-      } else {
-        XELOGE(
-            "VulkanCommandProcessor: Failed to map readback buffer "
-            "(mapped_data is null)");
       }
-      dfn.vkUnmapMemory(device, rb.memories[read_index]);
-      return mapped_data != nullptr;
+      return true;
     };
 
     if (use_delayed_sync) {
@@ -3532,6 +3652,14 @@ bool VulkanCommandProcessor::IssueCopy() {
 
     if (!PrepareReadbackResolveWriteBuffer(rb, write_index, size)) {
       return true;
+    }
+
+    // If a direct resolve batch is open, its dispatches are deferred - flush
+    // it now so the readback copy below reads the resolved data (the copy is
+    // recorded into the same deferred command buffer and must come after the
+    // resolve dispatches in the stream).
+    if (render_target_cache_) {
+      render_target_cache_->FlushDirectResolveBatch();
     }
 
     VkBuffer shared_memory_buffer = shared_memory_->buffer();
@@ -3626,6 +3754,19 @@ bool VulkanCommandProcessor::PrepareReadbackResolveWriteBuffer(
     return false;
   }
 
+  // Persistent mapping - map once at allocation, keep for the buffer's whole
+  // lifetime (vkFreeMemory unmaps implicitly). Avoids vkMapMemory/vkUnmapMemory
+  // pairs on every per-frame CPU read of the resolve staging copy.
+  void* new_mapping = nullptr;
+  if (dfn.vkMapMemory(device, new_memory, 0, VK_WHOLE_SIZE, 0, &new_mapping) !=
+      VK_SUCCESS) {
+    XELOGE(
+        "VulkanCommandProcessor: Failed to map readback buffer memory");
+    dfn.vkFreeMemory(device, new_memory, nullptr);
+    dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+    return false;
+  }
+
   if (readback_buffer.owns_buffers[write_index] &&
       readback_buffer.buffers[write_index] != VK_NULL_HANDLE) {
     if (readback_buffer.submissions[write_index] > GetCompletedSubmission()) {
@@ -3648,6 +3789,8 @@ bool VulkanCommandProcessor::PrepareReadbackResolveWriteBuffer(
 
   readback_buffer.buffers[write_index] = new_buffer;
   readback_buffer.memories[write_index] = new_memory;
+  readback_buffer.mappings[write_index] = new_mapping;
+  readback_buffer.memory_types[write_index] = memory_type_index;
   readback_buffer.sizes[write_index] = size;
   readback_buffer.offsets[write_index] = 0;
   readback_buffer.submissions[write_index] = 0;
@@ -3721,6 +3864,18 @@ bool VulkanCommandProcessor::PrepareFastReadbackBatchBuffer(
     return false;
   }
 
+  // Persistent mapping, same rationale as the per-resolve readback buffers.
+  void* new_mapping = nullptr;
+  if (dfn.vkMapMemory(device, new_memory, 0, VK_WHOLE_SIZE, 0, &new_mapping) !=
+      VK_SUCCESS) {
+    XELOGE(
+        "VulkanCommandProcessor: Failed to map fast readback batch buffer "
+        "memory");
+    dfn.vkFreeMemory(device, new_memory, nullptr);
+    dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+    return false;
+  }
+
   if (batch_buffer.buffer != VK_NULL_HANDLE) {
     if (batch_buffer.submission > GetCompletedSubmission()) {
       destroy_buffers_.emplace_back(batch_buffer.submission,
@@ -3740,6 +3895,8 @@ bool VulkanCommandProcessor::PrepareFastReadbackBatchBuffer(
 
   batch_buffer.buffer = new_buffer;
   batch_buffer.memory = new_memory;
+  batch_buffer.mapping = new_mapping;
+  batch_buffer.memory_type = memory_type_index;
   batch_buffer.size = size;
   batch_buffer.submission = 0;
   return true;
@@ -3845,6 +4002,9 @@ void VulkanCommandProcessor::SubmitQueuedFastReadbackResolves() {
 
     readback_buffer.buffers[pending.write_index] = batch_buffer.buffer;
     readback_buffer.memories[pending.write_index] = batch_buffer.memory;
+    readback_buffer.mappings[pending.write_index] = batch_buffer.mapping;
+    readback_buffer.memory_types[pending.write_index] =
+        batch_buffer.memory_type;
     readback_buffer.sizes[pending.write_index] = pending.length;
     readback_buffer.offsets[pending.write_index] = batch_offset;
     readback_buffer.submissions[pending.write_index] = GetCurrentSubmission();
@@ -3887,6 +4047,8 @@ void VulkanCommandProcessor::DestroyReadbackBuffer(
       readback_buffer.buffers[i] = VK_NULL_HANDLE;
       readback_buffer.memories[i] = VK_NULL_HANDLE;
     }
+    readback_buffer.mappings[i] = nullptr;
+    readback_buffer.memory_types[i] = 0;
     readback_buffer.sizes[i] = 0;
     readback_buffer.offsets[i] = 0;
     readback_buffer.submissions[i] = 0;
@@ -3908,6 +4070,8 @@ void VulkanCommandProcessor::DestroyFastReadbackBatchBuffer(
                                          batch_buffer.buffer);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
                                          batch_buffer.memory);
+  batch_buffer.mapping = nullptr;
+  batch_buffer.memory_type = UINT32_MAX;
   batch_buffer.size = 0;
   batch_buffer.submission = 0;
   batch_buffer.generation = 0;
@@ -4041,6 +4205,18 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
       return VK_NULL_HANDLE;
     }
 
+    // Persistent mapping: mapped once at allocation, stays mapped for the
+    // buffer's whole lifetime (vkFreeMemory unmaps implicitly), so the
+    // per-draw memexport drain doesn't pay vkMapMemory/vkUnmapMemory each time.
+    void* new_mapping = nullptr;
+    if (dfn.vkMapMemory(device, new_memory, 0, VK_WHOLE_SIZE, 0, &new_mapping) !=
+        VK_SUCCESS) {
+      XELOGE("VulkanCommandProcessor: Failed to map readback buffer memory");
+      dfn.vkFreeMemory(device, new_memory, nullptr);
+      dfn.vkDestroyBuffer(device, new_buffer, nullptr);
+      return VK_NULL_HANDLE;
+    }
+
     // Destroy old buffer if it exists.
     if (memexport_readback_buffer_ != VK_NULL_HANDLE) {
       dfn.vkDestroyBuffer(device, memexport_readback_buffer_, nullptr);
@@ -4049,6 +4225,8 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
 
     memexport_readback_buffer_ = new_buffer;
     memexport_readback_buffer_memory_ = new_memory;
+    memexport_readback_buffer_mapping_ = new_mapping;
+    memexport_readback_buffer_memory_type_ = memory_type_index;
     memexport_readback_buffer_size_ = size;
   }
 
@@ -4195,10 +4373,20 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
   // resources early) and specifically for frames (not to queue too many), and
   // await the availability of the current frame. Also check whether the device
   // is still available, and whether the await was successful.
-  uint64_t await_submission =
-      is_opening_frame
-          ? closed_frame_submissions_[frame_current_ % kMaxFramesInFlight]
-          : 0;
+  const uint64_t frames_in_flight =
+      GetFramesInFlight();  // 1-3, runtime-tunable pipeline depth.
+  uint64_t await_submission = 0;
+  if (is_opening_frame) {
+    // Wait for the completion of frame (current - depth) to throttle the CPU
+    // to the GPU. The ring storage is still sized for kMaxFramesInFlight (3),
+    // so the slot is (frame_current_ - frames_in_flight) % 3; frames older
+    // than frame 0 don't exist, so nothing is awaited during startup.
+    if (frame_current_ >= frames_in_flight) {
+      await_submission =
+          closed_frame_submissions_[(frame_current_ - frames_in_flight) %
+                                    kMaxFramesInFlight];
+    }
+  }
   CheckSubmissionCompletionAndDeviceLoss(await_submission);
   const uint64_t completed_submission = GetCompletedSubmission();
   if (device_lost_ || completed_submission < await_submission) {
@@ -4207,10 +4395,10 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 
   if (is_opening_frame) {
     // Update the completed frame index, also obtaining the actual completed
-    // frame number (since the CPU may be actually less than 3 frames behind)
-    // before reclaiming resources tracked with the frame number.
-    frame_completed_ = std::max(frame_current_, uint64_t(kMaxFramesInFlight)) -
-                       kMaxFramesInFlight;
+    // frame number (since the CPU may be actually less than the pipeline depth
+    // behind) before reclaiming resources tracked with the frame number.
+    frame_completed_ = std::max(frame_current_, uint64_t(frames_in_flight)) -
+                       frames_in_flight;
     for (uint64_t frame = frame_completed_ + 1; frame < frame_current_;
          ++frame) {
       if (closed_frame_submissions_[frame % kMaxFramesInFlight] >
@@ -4373,6 +4561,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
           "VulkanFrameCounters[{}] cp render_pass_begins={} "
           "render_pass_reuses={} render_pass_ends={} "
           "render_pass_switch_ends={} render_pass_barrier_ends={} "
+          "render_pass_same_target_reentries={} "
           "barrier_ends_cp={} barrier_ends_rt={} barrier_ends_texture={} "
           "barrier_ends_shared={} "
           "barrier_producer_ends_cp={} barrier_producer_ends_primitive={} "
@@ -4387,6 +4576,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
           render_pass_reuses_this_frame_, render_pass_ends_this_frame_,
           render_pass_switch_ends_this_frame_,
           render_pass_barrier_ends_this_frame_,
+          render_pass_same_target_reentries_this_frame_,
           render_pass_barrier_ends_by_source_this_frame_[size_t(
               BarrierSubmitSource::kCommandProcessor)],
           render_pass_barrier_ends_by_source_this_frame_[size_t(
@@ -4474,6 +4664,8 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
                      render_pass_switch_ends_this_frame_);
     XE_TRACE_COUNTER("vk_render_pass_barrier_ends",
                      render_pass_barrier_ends_this_frame_);
+    XE_TRACE_COUNTER("vk_render_pass_same_target_reentries",
+                     render_pass_same_target_reentries_this_frame_);
     XE_TRACE_COUNTER("vk_render_pass_barrier_ends_cp",
                      render_pass_barrier_ends_by_source_this_frame_[size_t(
                          BarrierSubmitSource::kCommandProcessor)]);
@@ -4524,6 +4716,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     render_pass_ends_this_frame_ = 0;
     render_pass_switch_ends_this_frame_ = 0;
     render_pass_barrier_ends_this_frame_ = 0;
+    render_pass_same_target_reentries_this_frame_ = 0;
+    last_barrier_ended_render_pass_ = VK_NULL_HANDLE;
+    last_barrier_ended_framebuffer_ = nullptr;
     render_pass_barrier_ends_by_source_this_frame_.fill(0);
     render_pass_barrier_ends_by_producer_this_frame_.fill(0);
     for (auto& producer_mask_counts :
@@ -4615,6 +4810,15 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       ++render_pass_submission_ends_this_frame_;
     }
     EndRenderPass();
+
+    // Record any deferred direct resolve batch (consecutive standalone
+    // resolves with no intervening commands) before the subcomponent
+    // end-of-submission work and the deferred command buffer replay, so the
+    // resolve dispatches and any queued readback copies that depend on them
+    // are in the correct order.
+    if (render_target_cache_) {
+      render_target_cache_->FlushDirectResolveBatch();
+    }
 
     render_target_cache_->EndSubmission();
 
@@ -4724,8 +4928,15 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     submit_info.pCommandBuffers = &command_buffer.buffer;
     {
       XE_TRACE_SCOPED("gpu", "vkQueueSubmit");
+      auto submit_timing_begin = std::chrono::steady_clock::now();
       const VkResult submit_result = completion_timeline_.AcquireFenceAndSubmit(
           vulkan_device->queue_family_graphics_compute(), 0, 1, &submit_info);
+      if (is_swap && cvars::vulkan_log_present_timing) {
+        last_swap_submit_wait_ns_ += std::chrono::duration_cast<
+            std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                      submit_timing_begin)
+            .count();
+      }
       if (submit_result != VK_SUCCESS) {
         XELOGE("Failed to submit a GPU emulation Vulkan command buffer: {}",
                vk::to_string(vk::Result(submit_result)));

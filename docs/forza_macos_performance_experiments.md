@@ -5959,3 +5959,503 @@ Conclusion: reject the no-fence helper. Reducing the yield further requires
 liveness-aware spilling at the yield point so only live VEC regs are preserved
 (the "register preservation must be proven" risk the docs flagged) - an
 opt-in, visually-validated experiment with at most ~1 ms upside, deferred.
+
+## Direct Resolve Source-Format Equivalence, 2026-08-14
+
+Status: **implemented, built, pending visual/perf validation** (gated by the
+existing `--vulkan_direct_fbo_resolves` flag; fallback unchanged).
+
+### Context
+
+Per-frame `VulkanFrameCounters` in the current GPU-bound Forza scene:
+
+- `direct_candidates=91`, `direct_dispatches=83`, `direct_fallbacks=8`
+- fallback reasons: `source_format=6`, `color_format=1`, `multi_rt=1`
+- `dump_dispatches=9`, `resolve_copy_dispatches=8` (the fallback path)
+
+Each direct-resolve fallback costs a duplicate pair of compute dispatches
+(dump + resolve-copy) plus the associated barrier/render-pass re-entry, so the
+last few percent of direct coverage has a disproportionate encoder footprint.
+
+### Change
+
+`TryDirectFboResolve` previously rejected a direct resolve whenever
+`rt_key.GetColorFormat() != source_edram_info.format`. That check is stricter
+than necessary: the direct resolve samples the source *host image* and packs
+the destination using the resolve's own format, so two guest formats that map
+to the same host image are interchangeable as a direct source:
+
+- `k_2_10_10_10` vs `k_2_10_10_10_AS_10_10_10_10` (both
+  `A8B8G8R8_UNORM_PACK32`).
+- `k_2_10_10_10_FLOAT` vs `k_2_10_10_10_FLOAT_AS_16_16_16_16` (both
+  `R16G16B16A16_SFLOAT`).
+
+Formats with distinct host storage must stay rejected (sampling the wrong
+image corrupts): in particular `k_8_8_8_8` vs `k_8_8_8_8_GAMMA` map to
+different images while `gamma_render_target_as_unorm16` (default true) is
+enabled, so that pair is correctly left a fallback.
+
+The equivalence is computed by comparing `GetColorVulkanFormat` of the two
+guest formats (the definitive same-image test), not a hand-maintained pair
+list.
+
+The verbose fallback log (`--vulkan_direct_fbo_resolve_log=true`) now prints
+the actual RT and resolve format names on `source format mismatch`, so any
+remaining mismatches can be attributed precisely.
+
+### Build status
+
+Both Checked and Release `xenia_canary` binaries built clean (only the
+pre-existing section-alignment linker warning).
+
+### Validation run
+
+Run with the existing direct-resolve + frame-counter flags and confirm:
+
+- `direct_fallbacks` drops below 8 (ideally toward the residual
+  `color_format`/`multi_rt` buckets only).
+- `dump_dispatches` / `resolve_copy_dispatches` fall accordingly.
+- Visuals unchanged versus the current build (fallback path still hits for any
+  genuinely-different-format resolve).
+```
+
+## Direct Storage-Image Texture Load, 2026-08-14
+
+Status: **implemented, built, pending visual/perf validation** (opt-in cvar
+`--vulkan_direct_texture_load_storage_image=true`, default off; every
+non-eligible texture keeps the buffer + CopyBufferToImage path).
+
+### Idea
+
+The generic 32bpp texture-load path currently detiles guest memory into a
+linear scratch buffer (compute dispatch) and then copies it into the
+destination image with CopyBufferToImage (blit): every uploaded texel is
+written twice and two encoder types are involved. The shipped RGB10A2/RGBA8
+direct-resolve materialization already proves that xenia-owned storage-image
+writes into texture-cache images are correct on MoltenVK, so the same
+mechanism can eliminate the blit for the most common diffuse-texture case.
+
+### Implementation
+
+- New shader `texture_load_32bpb_direct_image.cs.xesl`: identical guest
+  addressing, group layout (4x32, 8 blocks per thread) and endian handling to
+  `texture_load_32bpb.xesli`, but each invocation writes its 8 detiled host
+  pixels straight into the destination image with per-pixel `imageStore`
+  (guarded against widths that are not a multiple of 8, where the buffer path
+  relies on host row pitch padding instead). Destination: storage image
+  `image_format_rgba8_xe` at set 0 / binding 0; source unchanged at set 1.
+- SPIR-V header regenerated via `xb buildshaders --target spirv`.
+- New cvar, pipeline (`texture_load_32bpb_direct_image_pipeline_`) and a
+  dedicated pipeline layout (set 0 = storage image, reusing the existing
+  single-transient storage-image descriptor layout and push-constant range).
+- `VK_IMAGE_USAGE_STORAGE_BIT` is added to k_8_8_8_8 texture images when the
+  cvar is on and the device supports RGBA8 storage images (same probe as the
+  materialization).
+- `LoadTextureDataDirectImage`: eligibility = generic 32bpp load shader,
+  k_8_8_8_8 guest format (host R8G8B8A8), single-level, single-layer,
+  unscaled, 2D, non-signed-separate, not a 3D-as-2D wrapper. It transitions
+  the image to kComputeWrite (GENERAL), submits barriers (always - the
+  per-texture image transition must be applied before the storage writes, so
+  the load batch's encoder-sharing skip is not used), binds the image +
+  shared-memory descriptors, and dispatches with the exact level-0 geometry
+  of the buffer path. The later transition to SHADER_READ_ONLY happens at the
+  first sampling use, exactly like the materialization.
+- New counters: `direct_image_load_dispatches` / `direct_image_load_groups`
+  in the periodic `VulkanFrameCounters texture` log.
+
+### Why the pixel mapping is bit-exact
+
+The buffer path stores the endian-swapped guest 32-bit words (identity
+transform for k_8_8_8_8) into a linear R8G8B8A8 buffer and blits them; the
+direct kernel unpacks the same words with `XeUnpackR8G8B8A8UNorm`
+(byte0 = R, as in the buffer) and imageStores them at the same coordinates.
+Both paths therefore produce identical texels.
+
+### Build status
+
+Both Checked and Release `xenia_canary` binaries build clean.
+
+### A/B run
+
+Run A (direct on):
+
+```sh
+MTL_HUD_ENABLED=1 ./build/bin/macOS/Release/xenia_canary ../forzaHorizon.iso \
+  --vulkan_native_metal_presentation=true \
+  --vulkan_direct_texture_load_storage_image=true \
+  --log_file=/tmp/forzaDirectLoad.log
+```
+
+Run B (control): same command without `--vulkan_direct_texture_load_storage_image=true`.
+
+What to watch:
+
+- Visuals must be unchanged (this is the critical check - any corruption in
+  k_8_8_8_8 textures means the direct path is broken; the fallback is
+  `--vulkan_direct_texture_load_storage_image=false`).
+- `direct_image_load_dispatches` in the frame counters should be nonzero
+  (expect tens per frame; the ~95 generic 32bpp dispatches are the pool).
+- `upload_copy_commands` should drop (the CopyBufferToImage commands for the
+  converted textures disappear) and the blit encoder count should fall.
+- HUD: blit encoder count down, compute slightly up or flat, CB GPU should
+  drop if the texel round trip was material.
+
+Expected magnitude: eliminating ~45 blit encoders and one full texel round
+trip over ~50-80 MB/frame, worth roughly 1-2 ms on the 25 ms frame if the
+coverage is as broad as the 32bpp dispatch share suggests. The measurement
+may be partially masked by the GPU being memory-bound on the compute side.
+
+### Measured result (2026-08-14, native-present build, GPU-bound Forza scene)
+
+A/B: direct storage-image loads ON (20:38) vs control (20:34), 30 s Metal HUD
+captures each, 1252 vs 1108 frames:
+
+| Metric (per frame avg) | Control | Direct-on | Delta |
+| --- | ---: | ---: | ---: |
+| Command-buffer GPU | 24.29 ms | 23.27 ms | -1.02 ms (-4.2%) |
+| Encoder GPU | 15.22 ms | 14.79 ms | -0.43 ms |
+| Blit encoders | 80 | 71 | -9 |
+| CopyBufferToImage ops | 40.8 | 31.7 | -9.1 (-22%) |
+| Blit GPU | 0.87 ms | 0.57 ms | -0.30 ms |
+| CopyBufferToImage GPU avg | 17.89 us | 12.95 us | -4.9 us |
+| Compute encoders / GPU | 133 / 3.46 ms | 133 / 3.40 ms | flat |
+| Present delay | 4.65 ms | 3.25 ms | -1.40 ms |
+| Frame interval median / mean | 25.09 / 27.07 ms | 23.13 / 23.97 ms | -2.0 / -3.1 ms |
+| Frames > 33.3 ms | 11.8% | 2.2% | smoother |
+
+Interpretation:
+
+- The path engages and does exactly what it was designed to: ~9 fewer
+  CopyBufferToImage blits per frame, blit GPU nearly halved, remaining blits
+  cheaper (less queue contention). Compute is flat (the direct loads are the
+  same dispatch count, now writing into the image instead of the scratch
+  buffer).
+- Command-buffer GPU -1.02 ms (-4.2%) is the honest GPU-work reduction. The
+  larger frame-interval delta (-2 to -3 ms) is partly scene variance (the
+  control scene had 271 vs 269 render encoders and a much worse tail), but
+  the min frame times are identical (21.5 ms both), so the median/CB-GPU
+  deltas are credible.
+- Coverage is narrow: only ~9 of ~40 upload blits converted. The single-level,
+  single-layer, k_8_8_8_8 gate excludes mipmapped textures; a "direct base
+  level + buffer mips" hybrid could roughly triple the win, deferred per user
+  decision.
+
+### Shipped
+
+- Default is now enabled on macOS only
+  (`kVulkanDirectTextureLoadStorageImageDefault = true` behind
+  `XE_PLATFORM_MAC`), with a config migration
+  (`UPDATE_from_bool(vulkan_direct_texture_load_storage_image, 2026, 8, 14, 0,
+  false)`) and `kLastCommittedUpdateDate` bumped to 2026-08-14. Non-macOS
+  hosts keep the feature off.
+- Visuals validated as correct by the user for both the storage-image loads
+  and the earlier direct-resolve source-format equivalence change.
+
+## Mip-Base Hybrid for Direct Storage-Image Texture Loads, 2026-08-14
+
+The single-level direct storage-image load (above) only converted ~9 of ~40
+upload blits per frame because Forza's diffuse textures are mostly
+mipmapped and the eligibility required `mip_max_level == 0`. The hybrid
+extends the same storage-image dispatch to the **base level (mip 0) of
+mipmapped textures** - the largest level, ~75% of a texture's bytes - while
+the remaining mips keep the scratch buffer + CopyBufferToImage path.
+
+Implementation (vulkan_texture_cache.cc, in LoadTextureDataFromResidentMemoryImpl):
+
+- New eligibility: single-layer, unscaled 2D, non-signed-separate k_8_8_8_8,
+  generic 32bpp shader, AND `guest_layout.packed_level != 0` (the base level
+  must be a normal mip, not the packed mip tail - if the tail is level 0,
+  one storage-image dispatch cannot cover the whole base, so those textures
+  stay on the buffer path).
+- `LoadTextureDataDirectImage` runs for level 0; on success `level_first`
+  is set to 1 so the existing buffer path loads and copies only the mip
+  levels. The storage-image view spans the full mip chain
+  (InitializeSubresourceRange), but imageStore writes land in the view's
+  baseMipLevel (0), so the later mip blits are untouched. The transition
+  chain is compute-write (GENERAL) -> transfer-dst -> sampled, all via the
+  existing usage tracking; on any direct-load failure the code falls through
+  to the plain full buffer path (level_first stays 0).
+- Same dispatch geometry, guest addressing, endianness and pixel mapping as
+  the single-level path - bit-exact texels, mip level 0 only.
+
+Validation status: builds clean (Checked + Release). **Visual check required**
+- the hybrid path writes mip 0 of mipmapped k_8_8_8_8 textures, which was
+  previously buffer-blitted. Compare against the control run; the fallback is
+  `--vulkan_direct_texture_load_storage_image=false`. Watch for mip-chain
+  artifacts (far-distance shimmering / incorrect LOD bands) which would mean
+  the direct base write or the mip blit ordering is off.
+
+## GPU Work Flame Graph Tooling, 2026-08-14
+
+Two tools in tools/:
+
+- `tools/xenia_gpu_trace.sh [DURATION_S] [OUT.trace] [-- xenia args]` -
+  records a Metal System Trace of the game via `xctrace record` (launches
+  xenia with the native-present flag; game boot ~15-20s, so the default 60s
+  includes ~40s of gameplay). xctrace keeps running while the game runs, so
+  the script SIGINTs it after the time limit to finalize. Final .trace is
+  ~20 MB/s of game time (a 2.6 GB intermediate .atrc compresses to ~300 MB).
+  MTL_HUD is deliberately NOT enabled during the trace (keeps the profile
+  clean); run a separate HUD session for cross-checking.
+- `tools/xenia_gpu_flame.py CAPTURE.trace [OUT.html]` - exports the trace's
+  per-encoder list (xctrace export, metal-application-encoders-list) and
+  renders a self-contained interactive HTML flame graph: overall
+  render/compute/blit/other totals, a per-frame stacked breakdown (the
+  "what limits each frame" view), a per-frame encoder timeline (Gantt,
+  hover for details), and the longest individual encoders table.
+
+What it shows / how to read it:
+
+- Encoder labels come from MoltenVK: vkCmdBeginRenderPass RenderEncoder,
+  vkCmdDispatch ComputeEncoder, vkCmdCopyBuffer(ToImage) BlitEncoder.
+- Per-frame totals vs MTL_HUD CB GPU from a separate run tell you the
+  render/compute/blit balance per frame; the top-encoders table shows which
+  individual passes/dispatches/blits dominate.
+- Known limits: per-encoder granularity only (not per-draw); no per-pass
+  labels yet (MoltenVK's default labels; adding xenia-side
+  VK_EXT_debug_utils pass labels is a possible follow-up, unverified whether
+  MoltenVK surfaces them as encoder labels in the trace); the encoder
+  intervals come from the Metal System Trace - cross-check the clock domain
+  (GPU execution vs CPU encoding) against HUD per-encoder-type GPU averages
+  from the same scene.
+
+### Validated example (2026-08-14, 15s boot-phase capture)
+
+- 50 frames / 1157 encoders: render 15.4 ms, compute 2.9 ms, blit 5.6 ms
+  total; largest single encoder 2.54 ms render pass. Confirms the pipeline
+  end-to-end: xctrace record -> export -> flame HTML.
+
+### Tooling learnings (2026-08-15)
+
+- **Attach mode is the reliable capture path** (`tools/xenia_gpu_trace.sh
+  --attach 15 out.trace`): attach to an already-booted in-game xenia. The
+  time-limit fires cleanly and the trace finalizes with full metadata; the
+  game is left running. Launch mode's "game exits on its own" finalize
+  produced traces without template metadata (unreadable), and finalize-at-
+  limit with a live app stalled for ~35 min on a 10 GB capture (then SIGINT
+  completed it in ~30 min more - the finalize cost is roughly 1 min per GB
+  of intermediate data; keep captures to 10-15 s).
+- **Space**: ~175 MB/s intermediate during recording (~2.6 GB for 15 s), final
+  .trace ~20 MB/s. Interrupted captures leave instruments*.ktrace files
+  (~2-10 GB each) in /private/var/folders/.../T - the tool cleans its own.
+- **The xctrace export id/ref format**: encoder labels are emitted once per
+  unique label (id="N") and referenced from later rows
+  (`<metal-object-label ref="N"/>`). The flame tool resolves these, so labels
+  are never lost. A 30 s capture exports to ~177 MB XML (26 KB/row) - the
+  export takes ~35 s, parsing ~5 s.
+- **Frame attribution**: gpu-frame-number is also id/ref; frame-scoped totals
+  are only as good as the frame numbers board.
+- **Boot vs gameplay**: Forza boots very slowly under xenia (many minutes of
+  soundbank loading); the first 30 s of a capture started during boot are
+  sparse (median 7 ms frame spans, 6 encoders/frame). Attach only after the
+  game is in the scene you want to profile.
+
+### First real trace (2026-08-14, 30 s attach during boot)
+
+758 frames, 6,682 encoders. Encoder-type totals: render 945 ms (79%),
+blit 102 ms (9%), compute 51 ms (4%). Largest individual encoders: a 5.37 ms
+render pass, 4.55 ms, 4.10 ms...; a 3.4 ms CopyBufferToImage blit. Boot-phase
+only - repeat the capture in-game for the real breakdown. The render-heavy
+split matches the earlier conclusion (GPU-bound on fragment/render work).
+
+### Gameplay flame graph (2026-08-15, 8 s attach, in-game)
+
+The working capture recipe: attach to an already-running in-game xenia for
+**8 s** (`tools/xenia_gpu_trace.sh --attach 8 out.trace`) - ~3 GB intermediate,
+~2 min finalize, 399 MB final trace. Longer captures cost ~1 min per GB of
+intermediate and can exceed the drive.
+
+**Critical parser lesson**: xctrace's export deduplicates EVERY column by
+id/ref - `<duration id="310">...` defined once, then `<duration ref="310"/>`
+in thousands of rows. Parsers must resolve id/ref for start-time, duration,
+frame number AND labels, or they silently keep only ~2% of the rows (3,535 of
+154,881 in this capture). The flame tool now resolves all of them.
+
+**Result (325 frames, 154,881 encoders, ~40 fps in-game):**
+
+- Encoders/frame: 477 (267 render / 135 compute / 74 blit) - matches the
+  HUD-validated counts (269/133/80) almost exactly, confirming the trace
+  durations are GPU-side execution times.
+- Per-frame GPU span: median 18.7 ms, mean 17.9 ms, max 39.3 ms.
+- Type totals: render 70% (1,195 ms), compute 17% (285 ms), blit 13% (221 ms).
+- Largest single encoders: 1.35 ms render pass, 1.27 ms render, 1.22 ms
+  CopyBuffer blit; the rest are 0.4-0.7 ms. **No single pass dominates** -
+  the GPU is bound by ~267 render passes/frame at ~50 us each plus the
+  encoder-transition floor and ~135 compute dispatches (17% - texture loads,
+  direct resolves), not by any one heavy pass.
+
+This is the per-encoder confirmation of the earlier plateau analysis: the
+frame cost is render-pass count x per-pass overhead + transitions, with
+compute and blit as secondary. Render = the limiting factor.
+
+## Present-Path Timing Instrumentation, 2026-08-15
+
+Added `--vulkan_log_present_timing=true` (default false) to pin down the per-frame
+CPU pacing wait. The present flow spans two threads (guest thread: IssueSwap +
+guest-output refresher blit submit; UI thread: vkAcquireNextImageKHR +
+vkQueuePresentKHR), so the cvar measures each site and logs one line per swap:
+
+- `interval` - guest-visible frame time (IssueSwap start to next IssueSwap).
+- `issue_swap_cpu` - CPU time spent inside IssueSwap itself.
+- `refresher_to_swap` - gap from the previous present-blit (refresher) submit
+  to this swap start. This is where a per-frame CPU wait would show up
+  (the trace's ~11 ms boundary gap).
+- `acquire_wait` - vkAcquireNextImageKHR blocking time (drawable recycling).
+- `present_cpu` - vkQueuePresentKHR CPU call time.
+
+Run: add `--vulkan_log_present_timing=true --log_file=/tmp/present.log` to the
+usual launch. If `refresher_to_swap` is small but `interval` is still ~25 ms,
+the wait is guest/emulation-side (Forza's own 60 Hz-style frame sync, not
+fixable in the GPU pipeline). If `acquire_wait` is large, the swapchain
+drawable recycling is limiting (image-count / present-mode tuning). If
+`issue_swap_cpu` is large, the CPU frame-processing is the cost.
+
+Also fixed a flame-graph tool bug: per-frame encoder labels that interned to
+index 0 fell back to the command-buffer label in the Gantt/detail view
+(an `or` on a 0-based index). Aggregate statistics were unaffected; the
+transition analysis and per-frame detail are now correct.
+
+### The per-frame "15 ms wait" - RESOLVED (2026-08-15)
+
+The present-timing instrumentation (`--vulkan_log_present_timing=true`) broke
+the wait down:
+
+- `swap_texture_cpu` ~0.01 ms - the per-frame frontbuffer texture load is NOT
+  the cost (cache hit).
+- `submit_wait` ~0.013 ms - vkQueueSubmit does NOT block.
+- `acquire_wait` ~0.05 ms / `present_cpu` ~0.005 ms - no drawable blocking.
+- `issue_swap_cpu` ~11.5 ms (median, 8-21 ms) - the ENTIRE per-frame wait is
+  inside IssueSwap itself, in `BeginSubmission`.
+
+Root cause: `BeginSubmission` awaits the completion of frame `frame_current_ -
+kMaxFramesInFlight` (kMaxFramesInFlight = 3) via a blocking fence wait
+(`CheckSubmissionCompletionAndDeviceLoss` ->
+`completion_timeline_.AwaitSubmissionAndUpdateCompleted`). The CPU runs 3
+frames ahead of the GPU and blocks until the GPU finishes the oldest in-flight
+frame. The wait duration tracks the GPU frame time (short interval ~ short
+wait), confirming the CPU is throttled to the GPU, not stalling on its own.
+
+Conclusion: there is NO separate pacing bug. The frame time is entirely
+GPU-determined (Command Buffer GPU 25.24 ms = 15.9 ms encoder work + ~9.3 ms
+inter-encoder transition/dependency overhead). The CPU does ~2-4 ms of real
+work per frame and waits ~11.5 ms for the GPU. The only lever for frame time
+is the GPU work + the ~9.3 ms transition/dependency overhead (of which only
+~2.2 ms is the ~500-encoder switch floor at ~4 us each; the rest is
+inter-pass dependency stalls and MoltenVK encoder machinery between the ~271
+render passes).
+
+Keep the instrumentation (default off): `vulkan_log_present_timing` logs
+interval / swap_texture_cpu / submit_wait / issue_swap_cpu /
+refresher_to_swap / acquire_wait / present_cpu per swap.
+
+### Four GPU-pipeline experiments behind separate flags (2026-08-15)
+
+All four are OFF by default except existing defaults; test each in ISOLATION
+(one new flag at a time), comparing against the current best baseline
+(native present + direct texture loads + direct resolves + materialization).
+Both Release and Checked build clean.
+
+1. RGB10A2 direct texture load (`--vulkan_direct_texture_load_storage_image_2_10_10_10`)
+   Extends the direct storage-image texture load to guest k_2_10_10_10 (host
+   A2B10G10R10): a new shader (texture_load_32bpb_direct_image_r32ui.cs.xesl)
+   writes raw 32-bit words through the R32_UINT raw storage view (same
+   mechanism as the RGB10A2 direct resolve materialization). Covers
+   single-level + the mip-base hybrid. The image gets STORAGE_BIT and R32_UINT
+   in its format list when the flag is on. Fallback to the buffer path on any
+   failure. Expected: removes more shared-memory round trips (mostly mipmapped
+   2_10_10_10 textures), ~1-3 ms. Visual check: no RGB10A2 banding/color
+   artifacts where the old buffer path was used.
+
+2. In-render-pass resolve (`--vulkan_direct_fbo_resolve_in_render_pass`)
+   kDirectResolveInRenderPassSafe flipped to true; the runtime flag now
+   actually enables the direct resolve as a second render-pass subpass
+   (fragment shader over input attachments, writing shared memory). Eliminates
+   the compute encoder + barrier + pass re-entry entirely for resolves whose
+   source is the current pass attachment. This is the high-risk experiment
+   that corrupted visuals before - test carefully (default off).
+
+3. Batched direct resolves (`--vulkan_batch_direct_resolves`)
+   Consecutive standalone direct resolves defer their dispatches; the barriers
+   are recorded once and all dispatches run back-to-back in one Metal compute
+   encoder. Flushed by the command processor before any other command
+   (SubmitBarriers hook, clears, readbacks, EndSubmission), so ordering is
+   preserved. Forza's readback_resolve=full drains flush the batch after each
+   resolve, limiting the merge to resolves whose readback is skipped; expect
+   partial encoder reduction (~1 ms if many resolves merge).
+
+4. Frames in flight (`--vulkan_max_frames_in_flight=2` or `=1`)
+   Runtime pipeline depth (1-3, default 3). Lowering reduces input latency
+   (BeginSubmission waits for frame N-depth instead of N-3) but trades GPU
+   starvation tolerance on slow CPU frames. Does NOT change frame time (GPU
+   sets the pace). Check input lag feel + hitch frequency.
+
+Undesired visuals with any experiment: disable that flag (each is independent).
+The 60 fps threshold (item 3 of the plan) is the measurement target: CB GPU
+span must drop below ~16.7 ms consistently, which requires the encoder-count
+work from 1+2+3 to stick.
+
+### A/B results: four pipeline experiments (2026-08-15) - NO frame-time win
+
+All four flags were visually CLEAN (no corruption) when run alone and in the
+"all" combination, but NONE improved average frame time. The ~8.5 ms
+non-encoder overhead is invariant to encoder-count reduction.
+
+| Run | CB GPU avg | Enc GPU | R/C/B enc | overhead (CB-Enc) |
+|---|---:|---:|---:|---:|
+| none | 23.45 | 14.93 | 272/136/78 | 8.52 |
+| 1a 2_10_10_10 load | 23.68 | 15.12 | 277/139/60 | 8.56 |
+| 1b in-render-pass | 29.17 | 17.57 | 419/106/73 | 11.60 |
+| 2 batch | 24.14 | 15.33 | 275/133/77 | 8.81 |
+| 4 frames=2 | 23.16 | 14.69 | 268/133/73 | 8.47 |
+| all | 28.85 | 17.87 | 437/108/59 | 10.98 |
+
+- 1a (2_10_10_10 direct load): neutral avg, but -18 blit enc/frame, CopyToImage
+  -75% (43k->10.7k/30s), min frame interval improved to 16.2 ms (a 60fps-cadence
+  frame). No downside; keep as an available flag.
+- 1b (in-render-pass): CLEAR REGRESSION. Render encoders 272->419: the
+  unconditional `direct_resolve_subpass` pass-key stamp makes every host-RT pass
+  a distinct 2-subpass pass -> pass-cache misses -> +147 MTL render encoders and
+  +5.7 ms CB GPU. Only removed 30 compute encoders. A correct version must add
+  the subpass only to passes that actually resolve in-pass (needs the resolve to
+  be known at pass-open time). Keep the flag but default off.
+- 2 (batch): no-op for Forza - readback_resolve=full drains flush the batch
+  after every resolve, so consecutive resolves never merge (compute encoders
+  flat: 133 vs 136). The 285 ms max in the batch run is a CPU-side event
+  (shader compile), not the batch.
+- 4 (frames=2): -0.3 ms CB GPU, fast frames appear (min 10.1 ms), real input-
+  latency reduction, but a 753 ms starvation hitch (only 1 frame of GPU buffer;
+  a slow CPU frame starves the GPU). Depth 3 remains the safe default.
+
+### Pass-re-entry probe (2026-08-15) - the real overhead, and its size
+
+The ~8.5 ms CB-GPU-minus-Encoder-GPU overhead is NOT blits/resolves/encoder
+count (proven by the flat overhead across 1a/2/4). It is the render-pass
+machinery: each of the ~270 render passes costs ~20-31 us (MoltenVK encoder
+begin/end + Apple GPU tile store/load). 1b proved it directly: +147 passes ->
++2.6 ms Encoder GPU (~18 us/pass).
+
+Mechanism (vulkan_command_processor.cc
+SubmitBarriersAndEnterRenderTargetCacheRenderPass): a pass request that finds
+the SAME pass+framebuffer already open is a free "reuse" (no command). A REAL
+re-entry happens when the FBO round trip (render RT -> resolve compute ->
+texture load compute -> shared memory transition) flushes a barrier that ENDS
+the pass; the very next begin re-enters the same framebuffer. Per frame:
+render_pass_begins ~272 = switch_ends ~23 (real RT-set switches) + ~249
+same-target re-entries + first frame begin. Each ~20-31 us.
+
+Sizing: eliminating all ~249 same-target re-entries would take CB GPU from
+23.45 ms to roughly 15.7-18.5 ms - the ONLY path toward the 16.7 ms / 60 fps
+goal, IF the in-pass work added by the fix doesn't offset the win.
+
+New exact counter added: render_pass_same_target_reentries_this_frame_, logged
+in VulkanFrameCounters (vulkan_log_frame_counters). It counts a begin that
+re-enters exactly the pass+framebuffer ended by a barrier flush.
+
+Confirm command (drive same scene ~30 s):
+  MTL_HUD_ENABLED=1 ./build/bin/macOS/Release/xenia_canary ../forzaHorizon.iso \
+    --vulkan_native_metal_presentation=true --vulkan_log_frame_counters=true \
+    --vulkan_log_frame_counters_interval=60 --log_file=/tmp/counters.log
+Expect per-frame: render_pass_begins ~272, switch_ends ~20-30,
+render_pass_barrier_ends ~240-260, render_pass_same_target_reentries ~240;
+the barrier_ends_by_producer_* split (texture_cache=loads, rt=resolves,
+shared=transitions) tells whether to attack loads or resolves first.

@@ -29,14 +29,26 @@ extern "C" {
 // source_texture:      MTLTexture exported from the swap source VkImage.
 // dest_texture:        MTLTexture exported from the guest output VkImage.
 // width, height:       Dimensions of the blit in pixels.
-// force_swap_rb:       Force R<->B channel swap (for BGRA->RGBA conversion).
+// force_swap_rb:       Authoritative R<->B channel swap, taken from the swap
+//                      texture VkImageView's component swizzle (the Metal
+//                      export does not carry view swizzles). NOT derived from
+//                      pixel format byte order - shader sampling normalizes
+//                      channel order, and the hardware blit path is only used
+//                      for identical source/destination formats.
+// wait_for_completion: If true (default), blocks until the GPU completes the
+//                      blit. If false, commits the command buffer and returns
+//                      immediately - the caller must ensure the destination
+//                      is consumed in queue order on the same MTLCommandQueue
+//                      and that the source/destination lifetimes are covered
+//                      by the submission that follows.
 //
-// Returns true on success. Blocks until the GPU completes the blit.
+// Returns true on success.
 bool MetalNativePresentBlit(void* metal_command_queue,
                             void* source_texture,
                             void* dest_texture,
                             uint32_t width, uint32_t height,
-                            bool force_swap_rb);
+                            bool force_swap_rb,
+                            bool wait_for_completion = true);
 
 // Clears an MTLTexture to a solid color using a native Metal blit encoder.
 // Faster than a Vulkan render pass for simple clears.

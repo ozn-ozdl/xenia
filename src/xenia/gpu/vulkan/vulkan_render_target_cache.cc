@@ -65,10 +65,11 @@ namespace vulkan {
 
 namespace {
 
-// Both the sampled-image and coordinate-local input attachment revisions have
-// produced resolve corruption on MoltenVK. Keep the experimental plumbing for
-// future investigation, but never select it even if the cvar is supplied.
-constexpr bool kDirectResolveInRenderPassSafe = false;
+// Both the sampled-image and coordinate-local input attachment revisions
+// have produced resolve corruption on MoltenVK. Keep the implementation
+// selectable at runtime behind --vulkan_direct_fbo_resolve_in_render_pass
+// (default false) for A/B testing, but never enable it by default.
+constexpr bool kDirectResolveInRenderPassSafe = true;
 
 enum DirectResolveDescriptorSet : uint32_t {
   kDirectResolveDescriptorSetDest,
@@ -78,16 +79,6 @@ enum DirectResolveDescriptorSet : uint32_t {
   kDirectResolveDescriptorSetMaterializedTexture =
       kDirectResolveDescriptorSetCount,
   kDirectResolveMaterializeDescriptorSetCount,
-};
-
-struct DirectResolveFast32bppConstants {
-  draw_util::ResolveCopyShaderConstants copy;
-  uint32_t source_info;
-  uint32_t flags;
-  uint32_t source_sample;
-  uint32_t msaa_2x_sample_0;
-  uint32_t msaa_2x_sample_1;
-  uint32_t height;
 };
 
 constexpr uint32_t kDirectResolveInputFlagFast = 1u << 1;
@@ -2083,6 +2074,13 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
   bool clear_depth = resolve_info.IsClearingDepth();
   bool clear_color = resolve_info.IsClearingColor();
   if (clear_depth || clear_color) {
+    // If a direct resolve batch is open, its dispatches are deferred - flush
+    // it now, before any clear barrier is pushed for the source render target
+    // (the clear would otherwise transition the source image while the batch's
+    // compute reads are still pending, and its barrier would be merged into
+    // the batch's barrier submit, putting the source into the wrong layout
+    // before the deferred resolve dispatches run).
+    FlushDirectResolveBatch();
     switch (GetPath()) {
       case Path::kHostRenderTargets: {
         Transfer::Rectangle clear_rectangle;
@@ -7257,9 +7255,32 @@ bool VulkanRenderTargetCache::TryDirectFboResolve(
       return fallback(DirectResolveFallbackReason::kSourceDepthFormatMismatch,
                       "source depth format mismatch");
     }
-  } else if (uint32_t(rt_key.GetColorFormat()) != source_edram_info.format) {
-    return fallback(DirectResolveFallbackReason::kSourceFormatMismatch,
-                    "source format mismatch");
+  } else {
+    xenos::ColorRenderTargetFormat rt_color_format = rt_key.GetColorFormat();
+    xenos::ColorRenderTargetFormat resolve_source_format =
+        xenos::ColorRenderTargetFormat(source_edram_info.format);
+    // The direct resolve samples the source host image and packs the
+    // destination using the resolve's own format, so two guest formats that
+    // map to the same host image (for instance k_2_10_10_10 vs
+    // k_2_10_10_10_AS_10_10_10_10, both A8B8G8R8_UNORM_PACK32, or
+    // k_2_10_10_10_FLOAT vs k_2_10_10_10_FLOAT_AS_16_16_16_16, both
+    // R16G16B16A16_SFLOAT) are interchangeable as a direct source. Formats
+    // with different host storage (for instance k_8_8_8_8 vs k_8_8_8_8_GAMMA
+    // when gamma render targets are UNORM16) must stay rejected - the wrong
+    // image would be sampled.
+    bool source_formats_equivalent =
+        GetColorVulkanFormat(rt_color_format) ==
+        GetColorVulkanFormat(resolve_source_format);
+    if (!source_formats_equivalent) {
+      if (should_log_direct_resolve()) {
+        XELOGI("Direct FBO resolve fallback: source format mismatch (RT "
+               "format {}, resolve format {})",
+               xenos::GetColorRenderTargetFormatName(rt_color_format),
+               xenos::GetColorRenderTargetFormatName(resolve_source_format));
+      }
+      return fallback(DirectResolveFallbackReason::kSourceFormatMismatch,
+                      "source format mismatch");
+    }
   }
   if (dump_base < rt_key.base_tiles) {
     return fallback(DirectResolveFallbackReason::kSourceWrapsBeforeDumpSpan,
@@ -7465,6 +7486,34 @@ bool VulkanRenderTargetCache::TryDirectFboResolve(
     vulkan_rt.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                        VK_ACCESS_SHADER_READ_BIT,
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  }
+  // With --vulkan_batch_direct_resolves, consecutive standalone (not
+  // in-render-pass) direct resolves defer their dispatches: the barriers stay
+  // in the command processor's pending queue and the state + dispatch geometry
+  // are stored in direct_resolve_batch_entries_. FlushDirectResolveBatch then
+  // records all barriers once and the dispatches back-to-back, so MoltenVK
+  // produces one Metal compute encoder for the whole batch instead of one per
+  // resolve (each pipeline barrier between resolves would otherwise end the
+  // encoder). The batch is flushed by the command processor before any other
+  // command recording (draws, texture loads, fallbacks, readbacks, clears,
+  // EndSubmission), so ordering is preserved: all sources are already rendered
+  // when the batch opens, and nothing between the entries needs the resolves.
+  const bool batch_direct_resolve =
+      !resolved_in_render_pass && cvars::vulkan_batch_direct_resolves;
+  if (batch_direct_resolve) {
+    DirectResolveBatchEntry& batch_entry =
+        direct_resolve_batch_entries_.emplace_back();
+    batch_entry.pipeline_layout = direct_pipeline_layout;
+    batch_entry.pipeline = direct_pipeline;
+    batch_entry.descriptor_set_count = descriptor_set_count;
+    for (uint32_t j = 0; j < descriptor_set_count; ++j) {
+      batch_entry.descriptor_sets[j] = descriptor_sets[j];
+    }
+    batch_entry.constants = direct_constants;
+    batch_entry.group_count_x = direct_group_count_x;
+    batch_entry.group_count_y = direct_group_count_y;
+    direct_resolve_batch_open_ = true;
+  } else {
     command_processor_.BindExternalComputePipeline(direct_pipeline);
     command_buffer.CmdVkBindDescriptorSets(
         VK_PIPELINE_BIND_POINT_COMPUTE, direct_pipeline_layout, 0,
@@ -7542,10 +7591,43 @@ bool VulkanRenderTargetCache::TryDirectFboResolve(
   if (resolved_in_render_pass) {
     command_buffer.CmdVkDraw(3, 1, 0, 0);
     command_processor_.EndRenderPass();
-  } else {
+  } else if (!batch_direct_resolve) {
+    // For a batched resolve, the dispatch is recorded by
+    // FlushDirectResolveBatch after all the barriers.
     command_buffer.CmdVkDispatch(direct_group_count_x, direct_group_count_y, 1);
   }
   return true;
+}
+
+void VulkanRenderTargetCache::FlushDirectResolveBatch() {
+  if (!direct_resolve_batch_open_) {
+    return;
+  }
+  direct_resolve_batch_open_ = false;
+  if (direct_resolve_batch_entries_.empty()) {
+    return;
+  }
+  DeferredCommandBuffer& command_buffer =
+      command_processor_.deferred_command_buffer();
+  // Record all the pending barriers (source transitions, shared-memory writes,
+  // materialization destinations) once, then all the deferred dispatches
+  // back-to-back - one Metal compute encoder for the whole batch. The barrier
+  // submit ends the current encoder; the state (pipeline, descriptor sets,
+  // push constants) is re-recorded per entry right before its dispatch so
+  // each dispatch executes with its own state.
+  command_processor_.SubmitBarriers(
+      true, VulkanCommandProcessor::BarrierSubmitSource::kRenderTargetCache);
+  for (const DirectResolveBatchEntry& entry : direct_resolve_batch_entries_) {
+    command_processor_.BindExternalComputePipeline(entry.pipeline);
+    command_buffer.CmdVkBindDescriptorSets(
+        VK_PIPELINE_BIND_POINT_COMPUTE, entry.pipeline_layout, 0,
+        entry.descriptor_set_count, entry.descriptor_sets.data(), 0, nullptr);
+    command_buffer.CmdVkPushConstants(
+        entry.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+        sizeof(DirectResolveFast32bppConstants), &entry.constants);
+    command_buffer.CmdVkDispatch(entry.group_count_x, entry.group_count_y, 1);
+  }
+  direct_resolve_batch_entries_.clear();
 }
 
 void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,

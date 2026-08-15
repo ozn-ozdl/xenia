@@ -25,6 +25,7 @@
 #include "xenia/base/hash.h"
 #include "xenia/gpu/command_processor.h"
 #include "xenia/gpu/draw_util.h"
+#include "xenia/gpu/gpu_flags.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/spirv_shader_translator.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
@@ -614,6 +615,15 @@ class VulkanCommandProcessor final : public CommandProcessor {
       submissions_in_flight_semaphores_;
 
   static constexpr uint32_t kMaxFramesInFlight = 3;
+  // Runtime-tunable pipeline depth (1-3, clamped), defaulting to
+  // kMaxFramesInFlight. Lowering it reduces input latency but hurts tolerance
+  // of slow CPU frames (GPU starvation). Resource arrays are sized for
+  // kMaxFramesInFlight regardless.
+  static uint32_t GetFramesInFlight() {
+    return std::min<uint32_t>(std::max<uint32_t>(
+                                  cvars::vulkan_max_frames_in_flight, 1),
+                              kMaxFramesInFlight);
+  }
   bool frame_open_ = false;
   // Guest frame index, since some transient resources can be reused across
   // submissions. Values updated in the beginning of a frame.
@@ -851,6 +861,21 @@ class VulkanCommandProcessor final : public CommandProcessor {
   uint32_t render_pass_ends_this_frame_ = 0;
   uint32_t render_pass_switch_ends_this_frame_ = 0;
   uint32_t render_pass_barrier_ends_this_frame_ = 0;
+  // The render pass + framebuffer ended by the most recent barrier flush
+  // (EndRenderPass from SubmitBarriers), and the count of times a begin
+  // re-entered exactly that pass+framebuffer right after such an end - the
+  // FBO round-trip "same-pass re-entry" (each costs a full render-pass
+  // teardown/begin and an Apple GPU tile store/load cycle on MoltenVK).
+  VkRenderPass last_barrier_ended_render_pass_ = VK_NULL_HANDLE;
+  const VulkanRenderTargetCache::Framebuffer* last_barrier_ended_framebuffer_ =
+      nullptr;
+  uint32_t render_pass_same_target_reentries_this_frame_ = 0;
+  // Present-timing instrumentation for vulkan_log_present_timing: wall-clock
+  // start of the previous IssueSwap (for the frame interval), nanoseconds.
+  uint64_t last_issue_swap_start_ns_ = 0;
+  // Accumulated wall time of vkQueueSubmit during the last swap (the
+  // MoltenVK in-flight throttle shows up here), nanoseconds.
+  uint64_t last_swap_submit_wait_ns_ = 0;
   std::array<uint32_t, size_t(BarrierSubmitSource::kCount)>
       render_pass_barrier_ends_by_source_this_frame_ = {};
   // One bucket per sole producer, plus one bucket for batches containing
@@ -958,6 +983,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   struct FastReadbackBatchBuffer {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
+    // Persistent host mapping (mapped once at allocation, never per-read).
+    void* mapping = nullptr;
+    uint32_t memory_type = UINT32_MAX;
     uint32_t size = 0;
     uint64_t submission = 0;
     uint64_t generation = 0;
@@ -967,6 +995,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
   struct ReadbackBuffer {
     VkBuffer buffers[kReadbackResolveSlotCount] = {};
     VkDeviceMemory memories[kReadbackResolveSlotCount] = {};
+    // Persistent host mappings of the corresponding buffers (owned buffers are
+    // mapped once at creation; batch-buffer slots borrow the batch buffer's
+    // persistent mapping, generation-gated on read).
+    void* mappings[kReadbackResolveSlotCount] = {};
+    uint32_t memory_types[kReadbackResolveSlotCount] = {};
     uint32_t sizes[kReadbackResolveSlotCount] = {};
     uint32_t offsets[kReadbackResolveSlotCount] = {};
     uint64_t submissions[kReadbackResolveSlotCount] = {};
@@ -1008,6 +1041,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Simple single buffer for memexport (always syncs, no double-buffering)
   VkBuffer memexport_readback_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory memexport_readback_buffer_memory_ = VK_NULL_HANDLE;
+  // Persistent host mapping of memexport_readback_buffer_memory_.
+  void* memexport_readback_buffer_mapping_ = nullptr;
+  uint32_t memexport_readback_buffer_memory_type_ = UINT32_MAX;
   uint32_t memexport_readback_buffer_size_ = 0;
 };
 

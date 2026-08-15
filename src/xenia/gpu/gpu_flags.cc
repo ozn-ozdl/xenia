@@ -197,6 +197,31 @@ DEFINE_bool(
     "render target. Requires vulkan_direct_fbo_resolves.",
     "GPU");
 
+DEFINE_bool(vulkan_direct_texture_load_storage_image_2_10_10_10, false,
+            "Extend direct storage-image texture loads to guest 2_10_10_10 "
+            "(host A2B10G10R10) textures, both single-level and the mip-base "
+            "hybrid, writing raw 32-bit words through an R32_UINT view (the "
+            "same mechanism as the RGB10A2 direct resolve materialization). "
+            "Requires vulkan_direct_texture_load_storage_image (default on "
+            "macOS). Experimental: verify visuals, disable if corruption.",
+            "GPU");
+DEFINE_bool(
+    vulkan_batch_direct_resolves, false,
+    "Batch consecutive direct Vulkan FBO resolves that are not resolved "
+    "inside a render pass into a single Metal compute encoder by deferring "
+    "their dispatches and submitting all barriers once. Reduces compute "
+    "encoder machinery cost per frame. Requires vulkan_direct_fbo_resolves. "
+    "Experimental: verify visuals, disable if corruption.",
+    "GPU");
+DEFINE_uint32(
+    vulkan_max_frames_in_flight, 3,
+    "Maximum number of frames the CPU may stay ahead of the GPU before "
+    "blocking in BeginSubmission (pipeline depth). Lowering to 1-2 reduces "
+    "input latency at the cost of GPU starvation tolerance on slow CPU "
+    "frames; it does not change frame time (the GPU sets the pace). Must be "
+    "1-3 (resource arrays are sized for 3).",
+    "GPU");
+
 DEFINE_bool(no_discard_stencil_in_transfer_pipelines, false,
             "Skip stencil bit discard in render target transfer pipelines. "
             "May improve performance on some GPUs.",

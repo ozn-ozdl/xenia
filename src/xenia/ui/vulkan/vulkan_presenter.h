@@ -441,6 +441,13 @@ class VulkanPresenter final : public Presenter {
     std::vector<VkImage> swapchain_images;
     std::vector<SwapchainFramebuffer> swapchain_framebuffers;
     std::vector<VkSemaphore> swapchain_image_present_semaphores;
+    // One acquire semaphore per swapchain image, indexed by the paint frame
+    // number modulo the image count. With FIFO presentation (1:1 image cycling
+    // per present) this guarantees a semaphore is never re-signaled by
+    // vkAcquireNextImageKHR while its previous wait is still pending on the
+    // GPU, eliminating the need for the vkQueueWaitIdle-based
+    // vulkan_semaphore_reuse_workaround.
+    std::vector<VkSemaphore> swapchain_image_acquire_semaphores;
   };
 
   explicit VulkanPresenter(HostGpuLossCallback host_gpu_loss_callback,
@@ -493,6 +500,22 @@ class VulkanPresenter final : public Presenter {
   // UI submission completion timeline with the submission index that can be
   // given to UI drawers (accessible from the UI thread only, at any time).
   VulkanGPUCompletionTimeline ui_completion_timeline_;
+
+  // Present timing instrumentation for vulkan_log_present_timing. Wall-clock
+  // nanoseconds, debug-only (benign races acceptable - the command processor
+  // reads these from the guest thread while the UI thread writes them).
+  uint64_t last_refresher_submit_ns_ = 0;
+  uint64_t last_acquire_wait_ns_ = 0;
+  uint64_t last_present_cpu_ns_ = 0;
+
+ public:
+  uint64_t last_refresher_submit_ns() const {
+    return last_refresher_submit_ns_;
+  }
+  uint64_t last_acquire_wait_ns() const { return last_acquire_wait_ns_; }
+  uint64_t last_present_cpu_ns() const { return last_present_cpu_ns_; }
+
+ private:
 
   // Accessible only by painting and by surface connection lifetime management
   // (ConnectOrReconnectPaintingToSurfaceFromUIThread,
