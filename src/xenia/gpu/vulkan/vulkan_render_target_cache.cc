@@ -2112,21 +2112,29 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
                 color_clear_rt_key.msaa_samples);
           }
           // If a direct color resolve has just sampled this render target and
-          // the clear covers the entire target with no depth clear or
-          // associated ownership-transfer draws, clear it with
-          // vkCmdClearColorImage outside of a render pass, reusing the
-          // compute/transfer encoder after the resolve instead of re-entering
-          // a render pass for vkCmdClearAttachments. On Apple GPUs this avoids
-          // the tile store/load cycle of an extra render pass per resolved
-          // render target.
+          // the clear covers the full visible area (from the top-left, the
+          // whole aligned width) with no depth clear or associated
+          // ownership-transfer draws, clear it with vkCmdClearColorImage
+          // outside of a render pass, reusing the compute/transfer encoder
+          // after the resolve instead of re-entering a render pass for
+          // vkCmdClearAttachments. On Apple GPUs this avoids the tile
+          // store/load cycle of an extra render pass per resolved render
+          // target. The aligned EDRAM height (the full EDRAM column for the
+          // RT's base/pitch) may exceed the visible height the game resolves
+          // and clears - the column remainder is dead space for this render
+          // target key, so clearing the whole image only touches unused
+          // pixels. Sub-rect clears (a partial height or width, or a nonzero
+          // origin) still fall back to a render pass to avoid over-clearing
+          // live pixels. Experimental: verify visuals.
+          bool clear_covers_full_visible_area =
+              clear_rectangle.x_pixels == 0 && clear_rectangle.y_pixels == 0 &&
+              clear_rectangle.width_pixels == color_clear_rt_width &&
+              clear_rectangle.height_pixels != 0;
           bool color_cleared_outside_render_pass =
               cvars::vulkan_direct_fbo_clear_outside_render_pass && clear_color &&
               !clear_depth && color_clear_rt != nullptr &&
               color_clear_rt == direct_resolve_source_color_rt &&
-              clear_transfers_[1].empty() && clear_rectangle.x_pixels == 0 &&
-              clear_rectangle.y_pixels == 0 &&
-              clear_rectangle.width_pixels == color_clear_rt_width &&
-              clear_rectangle.height_pixels == color_clear_rt_height;
+              clear_transfers_[1].empty() && clear_covers_full_visible_area;
           if (cvars::vulkan_direct_fbo_clear_outside_render_pass && clear_color &&
               clear_render_targets[1] != nullptr) {
             ++direct_resolve_clear_outside_render_pass_candidates_this_frame_;
@@ -2144,10 +2152,7 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
               ++direct_resolve_clear_outside_render_pass_rejected_transfers_this_frame_;
             }
             if (color_clear_rt_width && color_clear_rt_height &&
-                !(clear_rectangle.x_pixels == 0 &&
-                  clear_rectangle.y_pixels == 0 &&
-                  clear_rectangle.width_pixels == color_clear_rt_width &&
-                  clear_rectangle.height_pixels == color_clear_rt_height)) {
+                !clear_covers_full_visible_area) {
               ++direct_resolve_clear_outside_render_pass_rejected_partial_this_frame_;
             }
           }

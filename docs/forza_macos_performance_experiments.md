@@ -6487,3 +6487,36 @@ Clears via vkCmdClearColorImage outside a render pass (in the resolve's
 compute/transfer context), skipping the clear's pass re-entry for the 82/frame
 resolve+clear cycles. Expected ~1.7-2.5 ms. The in-render-pass resolve (1b,
 done correctly - subpass only for passes that resolve) is the follow-up.
+
+### Clear-outside-render-pass A/B + LOCKED-IN STATE (2026-08-15)
+
+The relaxed full-visible-area guard (top-left origin, full aligned width, any
+height) fires only ~2/frame for Forza: its resolve+clears are mostly small
+sub-rects (32x32 to 320x192, 1x MSAA, at EDRAM origin), with only a few
+full-visible 1280x720 clears. vkCmdClearColorImage clears the whole image
+only, so the ~80 sub-rect clears must stay on the transfer-pass path; a
+rect-based compute clear (new shader + STORAGE_BIT on RT images) is the
+deferred option, valued at ~1.5-2 ms, NOT implemented.
+
+Final state - LOCKED IN (all changes gated, nothing changed by default):
+- Native Metal present, per-swapchain acquire semaphores, GPU-subsystem lock,
+  persistent readback mappings, pending_fns_ race fix: shipped.
+- Direct FBO resolves + materialization + direct texture loads (RGBA8 default-
+  on macOS) + mip-base hybrid: shipped.
+- vulkan_direct_texture_load_storage_image_2_10_10_10 (1a): neutral, flag only.
+- vulkan_direct_fbo_resolve_in_render_pass (1b): REGRESSION (+5.7ms, +147
+  render encoders - unconditional subpass stamping), flag only, keep OFF.
+- vulkan_batch_direct_resolves (2): no-op for Forza (readback drains flush the
+  batch), flag only.
+- vulkan_max_frames_in_flight (4): latency knob, 3 default; =2 cuts latency but
+  causes GPU-starvation hitches.
+- vulkan_direct_fbo_clear_outside_render_pass: relaxed full-visible guard,
+  ~2/frame for Forza, flag only.
+- Pass-reentry instrumentation (vulkan_log_frame_counters): render_pass_begins/
+  switch_ends/barrier_ends/same_target_reentries/key_changes + producer splits.
+- Frame time is GPU-determined (CB GPU ~23.5-25 ms = ~15.9 ms encoder work +
+  ~8.5 ms pass-reentry overhead at ~25 us per re-entry). Realistic ceiling with
+  ALL structural work done: ~19-20 ms (~45-48 fps, 2-vsync cadence). 60 fps is
+  out of reach (encoder work alone is ~95% of the 16.7 ms budget + ~2 ms
+  irreducible encoder switch floor).
+- Checked builds no longer maintained for experiments (Release only).
