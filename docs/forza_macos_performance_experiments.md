@@ -6459,3 +6459,31 @@ Expect per-frame: render_pass_begins ~272, switch_ends ~20-30,
 render_pass_barrier_ends ~240-260, render_pass_same_target_reentries ~240;
 the barrier_ends_by_producer_* split (texture_cache=loads, rt=resolves,
 shared=transitions) tells whether to attack loads or resolves first.
+
+### Pass-re-entry probe - DECISIVE results (2026-08-15, counters2.log)
+
+In-game median/frame (vulkan_log_frame_counters, interval 60):
+- render_pass_begins = 263, render_pass_switch_ends = 24 (real RT-set switches)
+- render_pass_key_changes = 30  <-- the frame uses only ~30 DISTINCT draw-pass
+  configs; ~230 of the 263 begins are re-entries of those configs.
+- render_pass_barrier_ends = 239 (the round-trip tax: resolves/clears/loads/
+  transitions tear down the pass), render_pass_same_target_reentries = 34
+  (exact same pass+fb immediately re-entered; the rest have the clear/transfer
+  passes interleaved).
+- barrier ends by source: rt=91 (resolves/clears/transfers), cp=84 (draw-pass-
+  entry flushes), texture=36, shared=23; barriers_flushed=449, image
+  barriers=460, buffer barriers=325.
+- 89 direct resolves, 82 followed by color clears, 53 materializations,
+  texture loads in-game = 0 (fully cached/materialized).
+
+Conclusion: the ~8.5 ms overhead is the round-trip re-entry cycle, not
+pass-config diversity and not texture loads. ~230 begins of ~263 are
+re-entries of ~30 configs. Biggest single chunk: the 82 resolve+clear cycles
+(each = clear transfer-pass begin + draw pass re-entry, ~2 encoders).
+
+Next experiment (existing flag, never A/B'd, LOW RISK):
+--vulkan_direct_fbo_clear_outside_render_pass=true
+Clears via vkCmdClearColorImage outside a render pass (in the resolve's
+compute/transfer context), skipping the clear's pass re-entry for the 82/frame
+resolve+clear cycles. Expected ~1.7-2.5 ms. The in-render-pass resolve (1b,
+done correctly - subpass only for passes that resolve) is the follow-up.

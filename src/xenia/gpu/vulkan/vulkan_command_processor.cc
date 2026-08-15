@@ -2289,9 +2289,9 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
         COUNT_profile_add("gpu/vulkan/barriers/forced_render_pass_ends", 1);
         ++render_pass_barrier_ends_this_frame_;
         ++render_pass_barrier_ends_by_source_this_frame_[size_t(source)];
+        last_barrier_ended_render_pass_ = current_render_pass_;
+        last_barrier_ended_framebuffer_ = current_framebuffer_;
       }
-      last_barrier_ended_render_pass_ = current_render_pass_;
-      last_barrier_ended_framebuffer_ = current_framebuffer_;
       EndRenderPass();
     }
     return false;
@@ -2343,8 +2343,13 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
       uint32_t(pending_barriers_buffer_memory_barriers_.size());
   image_memory_barriers_this_frame_ +=
       uint32_t(pending_barriers_image_memory_barriers_.size());
-  last_barrier_ended_render_pass_ = current_render_pass_;
-  last_barrier_ended_framebuffer_ = current_framebuffer_;
+  // Remember the last pass actually ended by a barrier flush (not overwritten
+  // by no-op flushes that end a NULL pass), for counting same-key re-entries
+  // at the next begin.
+  if (current_render_pass_ != VK_NULL_HANDLE) {
+    last_barrier_ended_render_pass_ = current_render_pass_;
+    last_barrier_ended_framebuffer_ = current_framebuffer_;
+  }
   EndRenderPass();
   for (auto it = pending_barriers_.cbegin(); it != pending_barriers_.cend();
        ++it) {

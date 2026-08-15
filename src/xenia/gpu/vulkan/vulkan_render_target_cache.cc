@@ -1576,6 +1576,7 @@ void VulkanRenderTargetCache::BeginFrame() {
         "direct_source_current_attachment_dispatches={} "
         "direct_source_active_attachment_dispatches={} "
         "direct_in_render_pass_dispatches={} "
+        "render_pass_key_changes={} "
         "direct_dispatch_groups={} direct_resolve_consecutive={} "
         "direct_fallbacks={} "
         "direct_materialization_attempts={} direct_materializations={}",
@@ -1606,6 +1607,7 @@ void VulkanRenderTargetCache::BeginFrame() {
         direct_resolve_source_current_attachment_dispatches_this_frame_,
         direct_resolve_source_active_attachment_dispatches_this_frame_,
         direct_resolve_in_render_pass_dispatches_this_frame_,
+        render_pass_key_changes_this_frame_,
         direct_resolve_dispatch_groups_this_frame_,
         direct_resolve_consecutive_batch_this_frame_,
         direct_resolve_fallbacks_this_frame_,
@@ -1696,6 +1698,8 @@ void VulkanRenderTargetCache::BeginFrame() {
                    direct_resolve_materializations_this_frame_);
   XE_TRACE_COUNTER("rt_direct_resolve_materialization_attempts",
                    direct_resolve_materialization_attempts_this_frame_);
+  XE_TRACE_COUNTER("rt_render_pass_key_changes",
+                   render_pass_key_changes_this_frame_);
   resolve_copy_dispatches_this_frame_ = 0;
   resolve_copy_dispatch_groups_this_frame_ = 0;
   resolve_fsi_clear_dispatches_this_frame_ = 0;
@@ -1726,6 +1730,7 @@ void VulkanRenderTargetCache::BeginFrame() {
   direct_resolve_source_current_attachment_dispatches_this_frame_ = 0;
   direct_resolve_source_active_attachment_dispatches_this_frame_ = 0;
   direct_resolve_in_render_pass_dispatches_this_frame_ = 0;
+  render_pass_key_changes_this_frame_ = 0;
   direct_resolve_dispatch_groups_this_frame_ = 0;
   direct_resolve_fallbacks_this_frame_ = 0;
   direct_resolve_materialization_attempts_this_frame_ = 0;
@@ -2324,6 +2329,11 @@ bool VulkanRenderTargetCache::Update(
                                      ? last_update_render_pass_
                                      : VK_NULL_HANDLE;
       if (render_pass == VK_NULL_HANDLE) {
+        // The draw pass key changed relative to the previous Update - count
+        // the transition for the pass-re-entry probe (distinct pass-key
+        // transitions per frame, vs the barrier-forced re-begins of the same
+        // key).
+        ++render_pass_key_changes_this_frame_;
         render_pass = GetHostRenderTargetsRenderPass(render_pass_key);
         if (render_pass == VK_NULL_HANDLE) {
           return false;

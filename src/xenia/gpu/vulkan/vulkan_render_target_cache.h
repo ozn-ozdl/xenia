@@ -1080,6 +1080,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   uint32_t direct_resolve_source_current_attachment_dispatches_this_frame_ = 0;
   uint32_t direct_resolve_source_active_attachment_dispatches_this_frame_ = 0;
   uint32_t direct_resolve_in_render_pass_dispatches_this_frame_ = 0;
+  // Number of draw render-pass key transitions (pass key differs from the
+  // previous Update) - the real pass-config diversity per frame, vs the
+  // barrier-forced re-begins of the same key (command processor
+  // render_pass_same_target_reentries / render_pass_barrier_ends).
+  uint32_t render_pass_key_changes_this_frame_ = 0;
   uint64_t direct_resolve_dispatch_groups_this_frame_ = 0;
   uint32_t direct_resolve_fallbacks_this_frame_ = 0;
   uint32_t direct_resolve_materialization_attempts_this_frame_ = 0;
