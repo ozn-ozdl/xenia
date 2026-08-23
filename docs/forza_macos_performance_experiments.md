@@ -7115,3 +7115,60 @@ one-encoder-break-per-sync-point model. Further reduction requires either
 MoltenVK-side changes or guest-invisible reordering with full dependency
 tracking (the parked lazy-resolve project). Coalescing kept behind the
 default-off flag as infrastructure with provable counters.
+
+## 2026-08-24 (night): native Metal compute texture loads (Tier 1) - correct, negative in driving
+
+Implemented Tier 1 of docs/native_metal_compute_stream_design.md:
+--vulkan_native_metal_loads (default OFF). New NativeMetalComputeStream
+(gpu/vulkan/native_metal_compute_stream.{h,_mac.mm}): runtime-compiled MSL
+port of texture_load_32bpb_direct_image.cs.xesl (tiled addressing macros
+transcribed verbatim), dispatched on the MTLCommandQueue exported via
+VK_EXT_metal_objects, MTLTexture cached per VulkanTexture, shared-memory
+MTLBuffer exported once (allocation-time export create info now also chained
+when the loads flag is on). Sync contract v1 as designed: per load, submit
+all recorded commands, CPU-wait for completion (new
+VulkanCommandProcessor::AwaitQuiescenceForNativeMetal), dispatch, block on
+waitUntilCompleted. Counters native_metal_load_dispatches/bytes in
+VulkanFrameCounters; --vulkan_native_metal_loads_probe_index dumps the Nth
+direct-image load's destination image for A/B memcmp.
+
+### Byte-exact validation: PASS
+
+Same texture (1280x720, tiled, 8in32, base_page 1D728), load #1, flag off vs
+on: /tmp/xenia_native_load_probe_{vulkan,metal}.bin, 3,686,400 bytes each,
+`cmp` clean. The MSL transcription is byte-identical to the Vulkan kernel on
+this input (which also proves the two paths agree; it cannot prove both are
+right - see the half-shadow note below).
+
+### Encoder A/B (Metal System Trace, attach after 150 s, 30 s window)
+
+Baseline (flag off): median 468 encoders/frame (range 458-500), span 7.5 ms,
+render 3.6 / compute 0.84 / blit 0.68 ms.
+Flag on, in-game frames: 491-535 encoders, span 62-101 ms. Encoder count did
+NOT drop (slightly up: each load forces an extra submission boundary); spans
+ballooned by ~18-30 ms per direct-image load.
+
+### Why: the premise was misattributed
+
+VulkanFrameCounters in driving: ~150 pipeline_barrier_calls/frame (the
+2026-08-23 night ~409-428 figure was a different scene), producer breakdown
+texture=5, rt=11, shared=10-12, mixed=44, cp=2. Direct-image loads are only
+1-3 per driving frame (~5 texture-producer flushes, ~1% of encoder
+boundaries), so Tier 1's ceiling was ~5 encoder breaks while each load's
+contract-v1 quiescent drain idles the GPU for the depth of the submission
+pipeline (~3 frames in flight). Net: large steady-state regression
+(~10 fps vs baseline in the traced window).
+
+### Conclusion
+
+Keep the flag default OFF. The kernel port, interop plumbing, probe and
+counters are keepers (byte-exact, low risk). What Tier 1 disproved is the
+cheap-win hypothesis: texture loads are not the encoder-boundary driver, and
+CPU-drain-per-load cannot pay for itself. Any future native-stream win
+requires (a) MTLSharedEvent/handoff scheduling with zero CPU drains (design
+doc's "later"), or (b) targeting the actual dominant producers (mixed=44,
+rt=11, shared=10 flushes/frame - i.e. the resolve/transition families of
+Tier 2) with batched dispatch into ONE encoder per frame at a single
+quiescent point. Note: the pre-existing main-menu stall (reproduces on plain
+Vulkan) interfered with two measurement runs; runs above are from clean
+sessions.

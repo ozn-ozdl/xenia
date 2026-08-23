@@ -1,6 +1,13 @@
 # Native Metal compute stream - Tier 1 design (texture-load kernels)
 
-Status: DESIGNED, NOT IMPLEMENTED. Written 2026-08-23 late evening after the
+Status: IMPLEMENTED 2026-08-24 (--vulkan_native_metal_loads, default OFF).
+Byte-exact vs the Vulkan kernel (probe memcmp). A/B result: NEGATIVE in
+steady-state driving - see forza_macos_performance_experiments.md 2026-08-24
+entry: texture loads are only 1-3/frame (~5 texture-producer barrier flushes)
+and the contract-v1 CPU drain costs ~18-30 ms GPU idle per load. Keepers: the
+MSL kernel, interop plumbing, probe, counters. A win requires MTLSharedEvent
+handoff (no CPU drains) or Tier-2 producers (mixed/rt/shared dominate).
+Written 2026-08-23 late evening after the
 barrier/encoder investigation; capture the derivation before it evaporates.
 
 ## Goal
