@@ -6937,3 +6937,62 @@ No base-class (Shader::Translation) changes were needed; the previously
 scoped 256-bit widening is unnecessary. Consistency between the baked mode
 and the bound _u/_s descriptors is guaranteed because both derive from the
 same GetActiveTextureSwizzledSigns state within the same draw.
+
+### Post-test correction (2026-08-23): stale signs source + dead unsigned branch
+
+First in-game test showed wrong lighting. Two defects in the P2 code above:
+
+1. Stale state (the visual corruption): GetStaticTextureSignMode read
+   TextureCache::GetActiveTextureSwizzledSigns, but "active" means as of the
+   previous RequestTextures - and the mode is computed before this draw's
+   RequestTextures refreshes the bindings. Any draw whose fetch constants
+   changed since the previous draw (scene transitions, per-frame constant
+   rewrites, draws alternating textures on one t#) baked a sign word that
+   contradicted both the uploaded system constant and the views bound for
+   that exact draw -> wrong sign conversion against the wrong view.
+   The doc claim above ("both derive from the same state") was wrong.
+2. Dead predicate: `else if (!IsAnySignSigned(signs))` was unreachable -
+   IsAnySignSigned really means "not all four components are kSigned", so
+   after failing the all-signed check it was always true -> return 0.
+   Mode 1 never triggered; only mode 2 was reachable, fed by (1)'s stale data.
+
+Fix: VulkanCommandProcessor::GetStaticTextureSignMode now derives each
+binding's signs via new TextureCache::ComputeSwizzledSigns(fetch) (public
+wrapper over BindingInfoFromFetchConstant) from the CURRENT register values -
+the same pure function RequestTextures runs for this draw, so the baked word,
+the uniform and the bound views agree by construction regardless of when
+bindings were last refreshed. Classification is now exact byte equality:
+all bytes kUnsigned -> candidate mode 1, all kSigned -> candidate mode 2,
+anything else (mixed / kUnsignedBiased / kGamma / invalid-but-sampled stays
+unsigned) -> per-binding fallback to mode 0; mixed shader -> mode 0.
+
+3. Wrong bake constant (still too bright after the fix above): mode 2 baked
+   `(kSigned) * 0x01010101`, but sign bytes pack FOUR 2-bit fields per byte -
+   all-signed is 0x55 per byte, i.e. word 0x55555555, not 0x01010101 (which
+   marks only component 0 of each texture signed). Every mode-2 pipeline then
+   sampled the unsigned view without conversion for 3 of 4 channels ->
+   negatives wrapped high -> lighting too bright. Now bakes
+   `(sign) * 0x55555555u`; mode 1 stays 0x00000000.
+   (Also retracted the earlier "dead predicate" claim: IsAnySignSigned means
+   "at least one component is kSigned", so the original classifier accepted
+   all-biased/gamma bytes as mode 1 - biased normals baked without their
+   2x-1 remap was the actual too-bright channel. Fixed by exact 0x00/0x55
+   byte equality.)
+
+### Follow-up (2026-08-23): explicit single-view emission - baking wasn't enough
+
+Dump forensics showed mode-1 SPIR-V structurally identical to mode-0 (16
+OpImageSampleExplicitLod, 352 selects for ps_E9CD565D): neither xenia's
+builder nor MoltenVK/SPIRV-Cross folds OpBitFieldUExtract on a constant -
+the bake only replaced a uniform load, so perf was unchanged (~8% fragment
+GPU delta vs baseline was scene noise). Fix: thread a compile-time
+signedness through SpirvShaderTranslator::SampleTexture / ::QueryTextureLod
+(static_signs: -1 runtime / 0 unsigned / 1 signed):
+- Single unconditional OpImageSampleExplicitLod / OpImageQueryLod against
+  the one known view; the other sample result is a dummy const float4(0).
+- Per-component signs become OpConstant / constant bools; the biased/gamma
+  transform OpSwitch is not emitted at all (impossible in static modes).
+- In-shader swizzle selection takes the sampled view directly.
+Descriptor layouts unchanged (both image bindings still registered/valid);
+the unused view's load goes dead and SPIRV-Cross drops it.
+

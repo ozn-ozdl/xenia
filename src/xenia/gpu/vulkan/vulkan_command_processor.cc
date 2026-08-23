@@ -9,6 +9,7 @@
 
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -34,7 +35,6 @@
 #include "xenia/gpu/shader.h"
 #include "xenia/gpu/spirv_shader.h"
 #include "xenia/gpu/spirv_shader_translator.h"
-#include "xenia/gpu/texture_util.h"
 #include "xenia/gpu/vulkan/vulkan_native_present.h"
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
 #include "xenia/gpu/vulkan/vulkan_render_target_cache.h"
@@ -2399,20 +2399,33 @@ uint32_t VulkanCommandProcessor::GetStaticTextureSignMode(
   if (texture_bindings.empty()) {
     return 0;
   }
+  // The signs must be taken from the current fetch constant values, not from
+  // the active bindings - this is called before this draw's RequestTextures,
+  // so the active bindings may still hold the signs of an earlier draw (or
+  // the reset default for fetch constants not requested yet), while the baked
+  // word must match both the system constant uploaded and the views bound by
+  // RequestTextures for this exact draw. ComputeSwizzledSigns is
+  // deterministic in the register values, so it returns exactly what
+  // RequestTextures will store for these fetch constants.
+  constexpr uint8_t kAllUnsignedByte =
+      uint8_t(xenos::TextureSign::kUnsigned) * 0b01010101;
   constexpr uint8_t kAllSignedByte =
       uint8_t(xenos::TextureSign::kSigned) * 0b01010101;
   bool any_unsigned = false;
   bool any_signed = false;
   for (const SpirvShader::TextureBinding& binding : texture_bindings) {
-    uint8_t swizzled_signs =
-        texture_cache_->GetActiveTextureSwizzledSigns(binding.fetch_constant);
-    if (swizzled_signs == kAllSignedByte) {
-      any_signed = true;
-    } else if (!texture_util::IsAnySignSigned(swizzled_signs)) {
+    uint8_t swizzled_signs;
+    TextureCache::ComputeSwizzledSigns(
+        register_file_->GetTextureFetch(binding.fetch_constant),
+        swizzled_signs);
+    if (swizzled_signs == kAllUnsignedByte) {
       any_unsigned = true;
+    } else if (swizzled_signs == kAllSignedByte) {
+      any_signed = true;
     } else {
-      // Mixed component signs or biased/gamma components - keep the runtime
-      // sign branches for this shader.
+      // Mixed component signs or unsigned-biased / gamma components - not
+      // representable as either of the two bakeable words, keep the runtime
+      // sign branches.
       return 0;
     }
   }
@@ -3160,6 +3173,41 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
            ? pixel_shader->GetUsedTextureMaskAfterTranslation()
            : 0);
   texture_cache_->RequestTextures(used_texture_mask);
+
+  // Verify the static texture sign specialization invariant (--vulkan_static_
+  // texture_signs): the signs computed from the fetch constants before this
+  // draw's RequestTextures must match the active bindings it just refreshed -
+  // otherwise the baked sign word contradicts the bound views. Capped to keep
+  // a broken session from flooding the log.
+  if (cvars::vulkan_static_texture_signs && pixel_shader) {
+    static std::atomic<uint32_t> static_texture_sign_mismatch_count{0};
+    uint32_t mismatch_count = static_texture_sign_mismatch_count.load(
+        std::memory_order_relaxed);
+    if (mismatch_count < 32) {
+      const auto& texture_bindings =
+          pixel_shader->GetTextureBindingsAfterTranslation();
+      for (const SpirvShader::TextureBinding& binding : texture_bindings) {
+        uint8_t computed_swizzled_signs;
+        TextureCache::ComputeSwizzledSigns(
+            register_file_->GetTextureFetch(binding.fetch_constant),
+            computed_swizzled_signs);
+        uint8_t active_swizzled_signs =
+            texture_cache_->GetActiveTextureSwizzledSigns(
+                binding.fetch_constant);
+        if (computed_swizzled_signs != active_swizzled_signs) {
+          if (static_texture_sign_mismatch_count.fetch_add(
+                  1, std::memory_order_relaxed) < 32) {
+            XELOGE(
+                "Static texture signs mismatch: shader {:016X}, fetch "
+                "constant {}, computed signs {:02X}, active signs {:02X}",
+                pixel_shader->ucode_data_hash(), binding.fetch_constant,
+                computed_swizzled_signs, active_swizzled_signs);
+          }
+          break;
+        }
+      }
+    }
+  }
 
   // Update the graphics pipeline, and if the new graphics pipeline has a
   // different layout, invalidate incompatible descriptor sets before updating

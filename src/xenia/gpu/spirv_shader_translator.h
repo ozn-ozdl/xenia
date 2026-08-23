@@ -708,6 +708,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // set internally, optionally doing linear interpolation between the an
   // existing value and the new one (the result location may be the same as for
   // the first lerp endpoint, but not across signedness).
+  // static_signs: -1 if the signedness is a runtime condition, otherwise 0 for
+  // always-unsigned or 1 for always-signed (--vulkan_static_texture_signs) -
+  // in that case, a single direct sample of the one view is emitted.
   void SampleTexture(spv::Builder::TextureParameters& texture_parameters,
                      spv::ImageOperandsMask image_operands_mask,
                      spv::Id image_unsigned, spv::Id image_signed,
@@ -716,12 +719,14 @@ class SpirvShaderTranslator : public ShaderTranslator {
                      spv::Id& result_signed_out,
                      spv::Id lerp_factor = spv::NoResult,
                      spv::Id lerp_first_unsigned = spv::NoResult,
-                     spv::Id lerp_first_signed = spv::NoResult);
+                     spv::Id lerp_first_signed = spv::NoResult,
+                     int static_signs = -1);
   // `texture_parameters` need to be set up except for `sampler`, which will be
-  // set internally.
+  // set internally. static_signs is like in SampleTexture.
   spv::Id QueryTextureLod(spv::Builder::TextureParameters& texture_parameters,
                           spv::Id image_unsigned, spv::Id image_signed,
-                          spv::Id sampler, spv::Id is_all_signed);
+                          spv::Id sampler, spv::Id is_all_signed,
+                          int static_signs = -1);
 
   spv::Id LoadMsaaSamplesFromFlags();
   // Whether it's possible and worth skipping running the translated shader for

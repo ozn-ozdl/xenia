@@ -142,6 +142,15 @@ class TextureCache {
         GetValidTextureBinding(fetch_constant_index);
     return binding ? binding->swizzled_signs : kSwizzledSignsUnsigned;
   }
+  // Computes the swizzled texture signs directly from a texture fetch constant
+  // value, not relying on the active bindings (which reflect the latest
+  // RequestTextures call, so they may be outdated until the next one). This is
+  // what RequestTextures will store for the binding of this fetch constant if
+  // the guest doesn't rewrite it before that call. For an invalid fetch
+  // constant, kSwizzledSignsUnsigned is written, same as in the active
+  // getters.
+  static void ComputeSwizzledSigns(const xenos::xe_gpu_texture_fetch_t& fetch,
+                                   uint8_t& swizzled_signs_out);
   bool IsActiveTextureResolutionScaled(uint32_t fetch_constant_index) const {
     const TextureBinding* binding =
         GetValidTextureBinding(fetch_constant_index);

@@ -299,7 +299,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Computes the static texture sign mode for the pixel shader modification
   // (--vulkan_static_texture_signs): 1 if every texture binding of the shader
   // is uniformly unsigned for this draw, 2 if uniformly signed, 0 if mixed or
-  // the feature is disabled (runtime sign branches).
+  // the feature is disabled (runtime sign branches). The signs are computed
+  // from the current fetch constant values, not the active texture bindings,
+  // because this is called before this draw's RequestTextures updates them.
   uint32_t GetStaticTextureSignMode(const SpirvShader& pixel_shader) const;
 
   VkDescriptorSetLayout GetSingleTransientDescriptorLayout(

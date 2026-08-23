@@ -1180,6 +1180,12 @@ void TextureCache::BindingInfoFromFetchConstant(
   }
 }
 
+void TextureCache::ComputeSwizzledSigns(
+    const xenos::xe_gpu_texture_fetch_t& fetch, uint8_t& swizzled_signs_out) {
+  TextureKey key;
+  BindingInfoFromFetchConstant(fetch, key, &swizzled_signs_out);
+}
+
 void TextureCache::ResetTextureBindings(bool from_destructor) {
   uint32_t bindings_reset = 0;
   for (size_t i = 0; i < texture_bindings_.size(); ++i) {
