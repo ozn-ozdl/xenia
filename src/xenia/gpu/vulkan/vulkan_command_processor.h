@@ -869,6 +869,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // framebuffer.
   VkRenderPass current_render_pass_;
   bool current_render_pass_has_direct_resolve_subpass_ = false;
+  // Whether the current render pass was entered for a guest draw (render pass
+  // fragmentation debug log attribution).
+  bool current_render_pass_from_draw_ = false;
   bool current_render_pass_in_direct_resolve_subpass_ = false;
   // vulkan_gpu_shader_labels: hashes of the most recently configured draw's
   // shaders (for render pass label attribution), and whether an open debug

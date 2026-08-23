@@ -213,6 +213,12 @@ DEFINE_bool(vulkan_gpu_shader_labels, false,
             "regions carrying the shader hashes, so GPU profilers (Metal "
             "System Trace encoder labels, flame graph tooling) can attribute "
             "render encoder time to specific guest shaders.", "GPU");
+DEFINE_bool(vulkan_debug_pass_end_log, false,
+            "Log the first render pass ends and same-target re-entries per "
+            "process with the requesting barrier source / producer and the "
+            "shader hashes of the pass - for diagnosing render pass "
+            "fragmentation (many short render passes into the same render "
+            "target per frame).", "GPU");
 DEFINE_bool(vulkan_static_texture_signs, false,
             "Resolve texture signedness at pipeline creation instead of "
             "runtime shader branches: when all textures used by a pixel "

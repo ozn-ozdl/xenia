@@ -2268,6 +2268,68 @@ void VulkanCommandProcessor::NotePendingSharedMemoryBarrierTransition(
                       destination_usage);
 }
 
+namespace {
+
+// Names for the render pass fragmentation debug log
+// (--vulkan_debug_pass_end_log).
+constexpr char kVulkanBarrierSourceNames[4][10] = {"cp", "rt", "texture",
+                                                  "sharedmem"};
+constexpr char kVulkanBarrierProducerNames[5][10] = {
+    "cp", "primitive", "rt", "texture", "shared"};
+constexpr char kVulkanSharedMemoryUsageNames[4][14] = {
+    "read", "draw_rw", "compute_write", "xfer_dst"};
+
+std::string VulkanPassDebugProducers(uint32_t producer_mask) {
+  if (!producer_mask) {
+    return "?";
+  }
+  std::string names;
+  for (uint32_t i = 0; i < 5; ++i) {
+    if (producer_mask & (UINT32_C(1) << i)) {
+      if (!names.empty()) {
+        names += '+';
+      }
+      names += kVulkanBarrierProducerNames[i];
+    }
+  }
+  if (producer_mask >> 5) {
+    names += "+hex:" + fmt::format("{:x}", producer_mask);
+  }
+  return names;
+}
+
+std::string VulkanPassDebugSharedMemoryTransitions(uint32_t transition_mask) {
+  if (!transition_mask) {
+    return "-";
+  }
+  constexpr uint32_t kUsageCount = 4;
+  std::string names;
+  for (uint32_t i = 0; i < kUsageCount * kUsageCount; ++i) {
+    if (transition_mask & (UINT32_C(1) << i)) {
+      if (!names.empty()) {
+        names += ',';
+      }
+      names += kVulkanSharedMemoryUsageNames[i / kUsageCount];
+      names += "->";
+      names += kVulkanSharedMemoryUsageNames[i % kUsageCount];
+    }
+  }
+  return names;
+}
+
+// Capped so a fragmented session doesn't flood the log - enough lines to
+// cover the initial loading burst plus several minutes of steady gameplay.
+bool VulkanShouldLogPassDebug() {
+  static std::atomic<uint32_t> vulkan_pass_debug_lines{0};
+  if (!cvars::vulkan_debug_pass_end_log) {
+    return false;
+  }
+  return vulkan_pass_debug_lines.fetch_add(1, std::memory_order_relaxed) <
+         16384;
+}
+
+}  // namespace
+
 bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
                                             BarrierSubmitSource source) {
   assert_true(submission_open_);
@@ -2291,6 +2353,10 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
       }
       if (current_render_pass_ != VK_NULL_HANDLE) {
         COUNT_profile_add("gpu/vulkan/barriers/forced_render_pass_ends", 1);
+        if (VulkanShouldLogPassDebug()) {
+          XELOGI("VulkanPassEnd why=forced_no_barriers vs={:016X} ps={:016X}",
+                 draw_label_vertex_hash_, draw_label_pixel_hash_);
+        }
         ++render_pass_barrier_ends_this_frame_;
         ++render_pass_barrier_ends_by_source_this_frame_[size_t(source)];
         last_barrier_ended_render_pass_ = current_render_pass_;
@@ -2325,6 +2391,16 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
     ++render_pass_barrier_ends_by_producer_this_frame_[producer_bucket];
     ++render_pass_barrier_ends_by_source_and_producer_mask_this_frame_[size_t(
         source)][pending_barrier_producer_mask_];
+    if (VulkanShouldLogPassDebug()) {
+      XELOGI(
+          "VulkanPassEnd why=barrier_flush src={} prod={} smt={} vs={:016X} "
+          "ps={:016X}",
+          kVulkanBarrierSourceNames[size_t(source)],
+          VulkanPassDebugProducers(pending_barrier_producer_mask_),
+          VulkanPassDebugSharedMemoryTransitions(
+              pending_shared_memory_usage_transition_mask_),
+          draw_label_vertex_hash_, draw_label_pixel_hash_);
+    }
     const uint32_t shared_memory_producer_mask =
         UINT32_C(1) << uint32_t(BarrierProducer::kSharedMemory);
     if (pending_barrier_producer_mask_ == shared_memory_producer_mask) {
@@ -2472,12 +2548,18 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
   if (render_pass == last_barrier_ended_render_pass_ &&
       framebuffer == last_barrier_ended_framebuffer_) {
     ++render_pass_same_target_reentries_this_frame_;
+    if (VulkanShouldLogPassDebug()) {
+      XELOGI("VulkanPassReentry vs={:016X} ps={:016X} from_draw={}",
+             draw_label_vertex_hash_, draw_label_pixel_hash_,
+             uint32_t(from_draw));
+    }
   } else {
     last_barrier_ended_render_pass_ = VK_NULL_HANDLE;
     last_barrier_ended_framebuffer_ = nullptr;
   }
   current_render_pass_ = render_pass;
   current_framebuffer_ = framebuffer;
+  current_render_pass_from_draw_ = from_draw;
   current_render_pass_has_direct_resolve_subpass_ = has_direct_resolve_subpass;
   current_render_pass_in_direct_resolve_subpass_ = false;
   VkRenderPassBeginInfo render_pass_begin_info;
@@ -3146,14 +3228,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
     return false;
   }
   // Remember the shaders of this draw for render pass label attribution
-  // (vulkan_gpu_shader_labels) - the pass is entered later in this function.
-  if (cvars::vulkan_gpu_shader_labels) {
-    draw_label_vertex_hash_ = vertex_shader_translation->shader().ucode_data_hash();
-    draw_label_pixel_hash_ =
-        pixel_shader_translation
-            ? pixel_shader_translation->shader().ucode_data_hash()
-            : 0;
-  }
+  // (vulkan_gpu_shader_labels) and the render pass fragmentation debug log
+  // (--vulkan_debug_pass_end_log) - the pass is entered later in this
+  // function.
+  draw_label_vertex_hash_ =
+      vertex_shader_translation->shader().ucode_data_hash();
+  draw_label_pixel_hash_ =
+      pixel_shader_translation
+          ? pixel_shader_translation->shader().ucode_data_hash()
+          : 0;
 
   VkPipeline current_pipeline =
       pipeline->pipeline.load(std::memory_order_acquire);

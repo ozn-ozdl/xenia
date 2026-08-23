@@ -19,6 +19,8 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/frame_trace.h"
 #include "xenia/base/logging.h"
+
+#include <atomic>
 #include "xenia/base/math.h"
 #include "xenia/base/platform.h"
 #include "xenia/base/profiling.h"
@@ -7831,6 +7833,14 @@ void VulkanRenderTargetCache::FlushDirectResolveBatch() {
   direct_resolve_batch_open_ = false;
   if (direct_resolve_batch_entries_.empty()) {
     return;
+  }
+  if (cvars::vulkan_debug_pass_end_log) {
+    static std::atomic<uint32_t> vulkan_resolve_batch_logs{0};
+    if (vulkan_resolve_batch_logs.fetch_add(1, std::memory_order_relaxed) <
+        1024) {
+      XELOGI("VulkanResolveBatch entries={}",
+             uint32_t(direct_resolve_batch_entries_.size()));
+    }
   }
   DeferredCommandBuffer& command_buffer =
       command_processor_.deferred_command_buffer();

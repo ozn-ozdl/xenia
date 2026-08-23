@@ -7030,3 +7030,58 @@ biased-only), halving samples and removing sign switches/selects in every
 specialized shader regardless of biased/gamma content.
 
 
+
+---
+
+## 2026-08-23 (evening): render pass fragmentation - investigation & dead ends
+
+With static texture signs landed (fragment GPU 8.37 -> 7.36 ms/frame, -12%,
+ps_E9CD565D 16 -> 8 samples), the next overhead was identified using a new
+--vulkan_debug_pass_end_log probe (logs every forced render pass end with
+barrier source / producer / shared-memory transition and the pass's guest
+shader hashes, capped; also logs same-target re-entries and direct-resolve
+batch flush sizes).
+
+Findings over a ~2 minute session (Forza, same scene throughout):
+
+- 12.5k forced render pass ends per session, ALL via barrier_flush (the
+  speculative no-barrier teardown never fires thanks to
+  --vulkan_skip_noop_end_render_pass style checks).
+- Families: ~4.7k src=rt prod=rt+shared(/texture) smt=read->compute_write -
+  direct FBO resolve/materialization compute writes into shared memory;
+  ~2k sharedmem read->xfer_dst - guest texture upload copies; ~1.3k
+  texture-cache invalidations; rest misc cp/rt barriers.
+- 3.7-4.4k same-target render pass re-entries per session (~100+/frame,
+  half of all ~190-200 pass begins). Worst single case: ps_21937679208E59A5
+  rendered in 48 perfectly consecutive render passes into the SAME color
+  attachment (verified via HUD frame-encoding attachment dump) - pure
+  teardown/re-entry overhead at ~15 us GPU each.
+
+### Attempted fixes
+
+1. --vulkan_batch_direct_resolves: batches consecutive standalone direct
+   resolves into one compute encoder. DEAD END: 916 of 1024 batches were
+   single-entry (the game interleaves draws between resolves), pass-end
+   count unchanged (12,476), no perf change. ALSO reported visually broken:
+   daytime lighting corruption (circular shadow region following the player)
+   - consistent with deferred dispatches executing after their source render
+   target state moved on. Do not use.
+2. --vulkan_direct_fbo_resolve_in_render_pass: executes qualifying resolves
+   (1x MSAA color, current attachment) as an in-pass subpass instead of
+   ending the pass. Functionally active (~29 dispatches/frame moved),
+   pass-ends only -480, but Fragment GPU +3.4 ms (7.0 -> 10.65): MoltenVK
+   maps the subpass input-attachment machinery onto Apple TBDR tile memory
+   at a per-resolve cost far above the encoder teardown it saves. NEGATIVE,
+   do not use.
+
+### Conclusion
+
+Both existing levers are dead ends on MoltenVK/Apple silicon. The correct
+fix is a true lazy resolve flush: keep resolve dispatches pending until a
+consumer of their written shared-memory range appears (draw-scope overlap
+test against sampled texture ranges, which are precisely known via
+GetGuestBaseSize), PLUS flush-before-source-reuse tracking (the visual
+corruption in (1) shows deferring past source re-render is hazardous).
+Estimated ceiling ~0.5-0.8 ms/frame GPU plus a share of ~1.4 ms/frame CPU
+render-pass encoder churn (~209 begins x 6.5 us CPU). Parked: risk/benefit
+not favorable right now; revisit if the remaining budget tightens further.

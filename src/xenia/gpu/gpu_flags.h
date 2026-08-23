@@ -53,6 +53,7 @@ DECLARE_uint32(vulkan_direct_fbo_resolve_log_limit);
 DECLARE_bool(vulkan_direct_fbo_clear_outside_render_pass);
 DECLARE_bool(vulkan_direct_fbo_clear_compute_rect);
 DECLARE_bool(vulkan_gpu_shader_labels);
+DECLARE_bool(vulkan_debug_pass_end_log);
 DECLARE_bool(vulkan_static_texture_signs);
 DECLARE_bool(vulkan_direct_texture_load_storage_image_2_10_10_10);
 DECLARE_bool(vulkan_batch_direct_resolves);
