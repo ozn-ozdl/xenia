@@ -2431,29 +2431,63 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
     last_barrier_ended_framebuffer_ = current_framebuffer_;
   }
   EndRenderPass();
-  for (auto it = pending_barriers_.cbegin(); it != pending_barriers_.cend();
-       ++it) {
-    auto it_next = std::next(it);
-    bool is_last = it_next == pending_barriers_.cend();
-    // .data() + offset, not &[offset], for buffer and image barriers, because
-    // if there are no buffer or image memory barriers in the last pipeline
-    // barriers, the offsets may be equal to the sizes of the vectors.
+  ++pipeline_barrier_calls_this_frame_;
+  pipeline_barrier_entries_this_frame_ +=
+      uint32_t(pending_barriers_.size());
+  pipeline_barriers_this_frame_ += uint32_t(
+      pending_barriers_buffer_memory_barriers_.size() +
+      pending_barriers_image_memory_barriers_.size());
+  if (cvars::vulkan_coalesce_pipeline_barriers &&
+      pending_barriers_.size() > 1) {
+    // Consecutive vkCmdPipelineBarrier calls with no intervening commands are
+    // semantically equivalent to a single call with the union of the
+    // execution stage masks and all the memory barriers (each barrier keeps
+    // its own memory dependency; the execution scopes only widen). MoltenVK
+    // maps each barrier call to a Metal encoder boundary on Apple silicon,
+    // so emitting one call for all the entries directly reduces GPU encoder
+    // switches across all stages.
+    uint32_t src_stage_mask_union = 0;
+    uint32_t dst_stage_mask_union = 0;
+    for (const auto& entry : pending_barriers_) {
+      src_stage_mask_union |= entry.src_stage_mask;
+      dst_stage_mask_union |= entry.dst_stage_mask;
+    }
     deferred_command_buffer_.CmdVkPipelineBarrier(
-        it->src_stage_mask ? it->src_stage_mask
-                           : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        it->dst_stage_mask ? it->dst_stage_mask
-                           : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        src_stage_mask_union ? src_stage_mask_union
+                             : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        dst_stage_mask_union ? dst_stage_mask_union
+                             : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
         0, 0, nullptr,
-        uint32_t((is_last ? pending_barriers_buffer_memory_barriers_.size()
-                          : it_next->buffer_memory_barriers_offset) -
-                 it->buffer_memory_barriers_offset),
-        pending_barriers_buffer_memory_barriers_.data() +
-            it->buffer_memory_barriers_offset,
-        uint32_t((is_last ? pending_barriers_image_memory_barriers_.size()
-                          : it_next->image_memory_barriers_offset) -
-                 it->image_memory_barriers_offset),
-        pending_barriers_image_memory_barriers_.data() +
-            it->image_memory_barriers_offset);
+        uint32_t(pending_barriers_buffer_memory_barriers_.size()),
+        pending_barriers_buffer_memory_barriers_.data(),
+        uint32_t(pending_barriers_image_memory_barriers_.size()),
+        pending_barriers_image_memory_barriers_.data());
+  } else {
+    for (auto it = pending_barriers_.cbegin(); it != pending_barriers_.cend();
+         ++it) {
+      auto it_next = std::next(it);
+      bool is_last = it_next == pending_barriers_.cend();
+      // .data() + offset, not &[offset], for buffer and image barriers,
+      // because if there are no buffer or image memory barriers in the last
+      // pipeline barriers, the offsets may be equal to the sizes of the
+      // vectors.
+      deferred_command_buffer_.CmdVkPipelineBarrier(
+          it->src_stage_mask ? it->src_stage_mask
+                             : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+          it->dst_stage_mask ? it->dst_stage_mask
+                             : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+          0, 0, nullptr,
+          uint32_t((is_last ? pending_barriers_buffer_memory_barriers_.size()
+                            : it_next->buffer_memory_barriers_offset) -
+                   it->buffer_memory_barriers_offset),
+          pending_barriers_buffer_memory_barriers_.data() +
+              it->buffer_memory_barriers_offset,
+          uint32_t((is_last ? pending_barriers_image_memory_barriers_.size()
+                            : it_next->image_memory_barriers_offset) -
+                   it->image_memory_barriers_offset),
+          pending_barriers_image_memory_barriers_.data() +
+              it->image_memory_barriers_offset);
+    }
   }
   pending_barriers_.clear();
   pending_barriers_buffer_memory_barriers_.clear();
@@ -4790,6 +4824,8 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
           "barrier_producer_ends_rt={} barrier_producer_ends_texture={} "
           "barrier_producer_ends_shared={} barrier_producer_ends_mixed={} "
           "render_pass_submission_ends={} barriers_flushed={} "
+          "pipeline_barrier_calls={} pipeline_barriers={} "
+          "pipeline_barrier_entries={} "
           "buffer_memory_barriers={} image_memory_barriers={} "
           "copy_buffer_gamma_ramp={} "
           "copy_buffer_memexport={} copy_buffer_readback_resolve={} "
@@ -4820,6 +4856,8 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
           render_pass_barrier_ends_by_producer_this_frame_[size_t(
               BarrierProducer::kCount)],
           render_pass_submission_ends_this_frame_, barriers_flushed_this_frame_,
+          pipeline_barrier_calls_this_frame_, pipeline_barriers_this_frame_,
+          pipeline_barrier_entries_this_frame_,
           buffer_memory_barriers_this_frame_, image_memory_barriers_this_frame_,
           copy_buffer_gamma_ramp_this_frame_, copy_buffer_memexport_this_frame_,
           copy_buffer_readback_resolve_this_frame_,
@@ -4964,6 +5002,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     render_pass_switch_ends_this_frame_ = 0;
     render_pass_barrier_ends_this_frame_ = 0;
     render_pass_same_target_reentries_this_frame_ = 0;
+    pipeline_barrier_calls_this_frame_ = 0;
+    pipeline_barriers_this_frame_ = 0;
+    pipeline_barrier_entries_this_frame_ = 0;
     last_barrier_ended_render_pass_ = VK_NULL_HANDLE;
     last_barrier_ended_framebuffer_ = nullptr;
     render_pass_barrier_ends_by_source_this_frame_.fill(0);

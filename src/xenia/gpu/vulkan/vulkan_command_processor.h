@@ -872,6 +872,14 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // Whether the current render pass was entered for a guest draw (render pass
   // fragmentation debug log attribution).
   bool current_render_pass_from_draw_ = false;
+  // Pipeline barrier emission counters for the frame (--vulkan_coalesce_
+  // pipeline_barriers A/B): vkCmdPipelineBarrier calls vs individual barriers.
+  uint32_t pipeline_barrier_calls_this_frame_ = 0;
+  uint32_t pipeline_barriers_this_frame_ = 0;
+  // Pending barrier entries summed over all flushes - compared against
+  // pipeline_barrier_calls to see whether flushes actually carry multiple
+  // entries (coalescing headroom).
+  uint32_t pipeline_barrier_entries_this_frame_ = 0;
   bool current_render_pass_in_direct_resolve_subpass_ = false;
   // vulkan_gpu_shader_labels: hashes of the most recently configured draw's
   // shaders (for render pass label attribution), and whether an open debug

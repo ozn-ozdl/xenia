@@ -7085,3 +7085,33 @@ corruption in (1) shows deferring past source re-render is hazardous).
 Estimated ceiling ~0.5-0.8 ms/frame GPU plus a share of ~1.4 ms/frame CPU
 render-pass encoder churn (~209 begins x 6.5 us CPU). Parked: risk/benefit
 not favorable right now; revisit if the remaining budget tightens further.
+
+### Barrier coalescing experiment (2026-08-23 night): neutral, headroom zero
+
+Built --vulkan_coalesce_pipeline_barriers (single vkCmdPipelineBarrier with
+unioned execution stages per flush instead of one call per pending entry -
+consecutive calls without intervening commands are equivalent to the unioned
+call) plus pipeline_barrier_calls/barriers/entries frame counters.
+
+Result across same-scene A/B laps (Metal System Trace encoder tables +
+VulkanFrameCounters): 490 -> 496 encoders/frame, gap/frame 2.49 -> 2.69 ms,
+and the decisive counters: ~409-428 pipeline_barrier_calls vs ~409-428
+pipeline_barrier_entries per frame - every flush carries exactly ONE entry.
+There is no multi-entry coalescing headroom; xenia already flushes one
+barrier per dependency event.
+
+Corrected attribution while investigating: guest texture uploads were
+suspected for the sharedmem read->xfer_dst family, but the upload path is
+already two-phase (one barrier, all image transitions, all copies
+back-to-back in FlushTextureUploadBatch) and writes staging -> host images,
+never shared memory as transfer destination. The read->xfer_dst family is
+resolve copies writing results into guest-shared surfaces between draws -
+the same guest-driven interleaving that defeated resolve batching and lazy
+flushing.
+
+Status: the ~500 encoder boundaries/frame and their ~2.6 ms median gap are
+the genuine dependency density of the workload meeting MoltenVK's
+one-encoder-break-per-sync-point model. Further reduction requires either
+MoltenVK-side changes or guest-invisible reordering with full dependency
+tracking (the parked lazy-resolve project). Coalescing kept behind the
+default-off flag as infrastructure with provable counters.

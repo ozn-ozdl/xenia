@@ -213,6 +213,13 @@ DEFINE_bool(vulkan_gpu_shader_labels, false,
             "regions carrying the shader hashes, so GPU profilers (Metal "
             "System Trace encoder labels, flame graph tooling) can attribute "
             "render encoder time to specific guest shaders.", "GPU");
+DEFINE_bool(vulkan_coalesce_pipeline_barriers, false,
+            "Emit one vkCmdPipelineBarrier per barrier flush (unioned "
+            "execution stages) instead of one call per pending entry. "
+            "Consecutive barrier calls with no intervening commands are "
+            "equivalent to a single unioned call; MoltenVK maps each barrier "
+            "call to a Metal encoder boundary on Apple silicon, so this "
+            "directly reduces GPU encoder switches across all stages.", "GPU");
 DEFINE_bool(vulkan_debug_pass_end_log, false,
             "Log the first render pass ends and same-target re-entries per "
             "process with the requesting barrier source / producer and the "
