@@ -2568,11 +2568,11 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
   D3D12Shader::D3D12Translation* vertex_shader_translation =
       static_cast<D3D12Shader::D3D12Translation*>(
           vertex_shader->GetOrCreateTranslation(
-              vertex_shader_modification.value));
+              vertex_shader_modification));
   D3D12Shader::D3D12Translation* pixel_shader_translation =
       pixel_shader ? static_cast<D3D12Shader::D3D12Translation*>(
                          pixel_shader->GetOrCreateTranslation(
-                             pixel_shader_modification.value))
+                             pixel_shader_modification))
                    : nullptr;
   uint32_t bound_depth_and_color_render_target_bits;
   uint32_t bound_depth_and_color_render_target_formats

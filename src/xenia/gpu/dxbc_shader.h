@@ -24,7 +24,7 @@ class DxbcShader : public Shader {
  public:
   class DxbcTranslation : public Translation {
    public:
-    DxbcTranslation(DxbcShader& shader, uint64_t modification)
+    DxbcTranslation(DxbcShader& shader, const ShaderModification& modification)
         : Translation(shader, modification) {}
   };
 
@@ -75,7 +75,8 @@ class DxbcShader : public Shader {
   }
 
  protected:
-  Translation* CreateTranslationInstance(uint64_t modification) override;
+  Translation* CreateTranslationInstance(
+      const ShaderModification& modification) override;
 
  private:
   friend class DxbcShaderTranslator;

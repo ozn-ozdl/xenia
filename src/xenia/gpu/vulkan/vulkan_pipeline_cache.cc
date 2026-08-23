@@ -398,7 +398,7 @@ VulkanPipelineCache::GetCurrentVertexShaderModification(
 SpirvShaderTranslator::Modification
 VulkanPipelineCache::GetCurrentPixelShaderModification(
     const Shader& shader, uint32_t interpolator_mask, uint32_t param_gen_pos,
-    uint32_t texture_sign_static_mode) const {
+    bool texture_signs_static, const uint32_t* texture_sign_words) const {
   assert_true(shader.type() == xenos::ShaderType::kPixel);
   assert_true(shader.is_ucode_analyzed());
   const auto& regs = register_file_;
@@ -411,8 +411,11 @@ VulkanPipelineCache::GetCurrentPixelShaderModification(
   modification.pixel.interpolator_mask = interpolator_mask;
   // Static texture sign resolution (--vulkan_static_texture_signs), computed
   // by the command processor from the current texture bindings.
-  modification.pixel.texture_sign_static_mode =
-      texture_sign_static_mode & 0x3u;
+  modification.pixel.texture_sign_static_mode = texture_signs_static ? 1 : 0;
+  if (texture_signs_static && texture_sign_words != nullptr) {
+    std::memcpy(modification.texture_sign_words, texture_sign_words,
+                sizeof(modification.texture_sign_words));
+  }
   xenos::MsaaSamples msaa_samples =
       regs.Get<reg::RB_SURFACE_INFO>().msaa_samples;
   if (cvars::vulkan_debug_force_1x_msaa ||
@@ -591,10 +594,9 @@ bool VulkanPipelineCache::ConfigurePipeline(
   if (description.geometry_shader != PipelineGeometryShader::kNone) {
     GeometryShaderKey geometry_shader_key;
     GetGeometryShaderKey(
-        description.geometry_shader,
-        SpirvShaderTranslator::Modification(vertex_shader->modification()),
-        SpirvShaderTranslator::Modification(
-            pixel_shader ? pixel_shader->modification() : 0),
+        description.geometry_shader, vertex_shader->modification(),
+        pixel_shader ? pixel_shader->modification()
+                     : SpirvShaderTranslator::Modification(),
         geometry_shader_key);
     geometry_shader = GetGeometryShader(geometry_shader_key);
     if (geometry_shader == VK_NULL_HANDLE) {
@@ -968,11 +970,13 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(
 }
 
 void VulkanPipelineCache::TranslateShadersForStorage(
-    const std::set<std::pair<uint64_t, uint64_t>>& translations_needed,
+    const std::set<std::pair<uint64_t, SpirvShaderTranslator::Modification>>&
+        translations_needed,
     bool edram_fsi_used) {
   uint64_t translation_start = xe::Clock::QueryHostTickCount();
 
-  std::vector<std::pair<VulkanShader*, uint64_t>> translations_to_do;
+  std::vector<std::pair<VulkanShader*, SpirvShaderTranslator::Modification>>
+      translations_to_do;
   translations_to_do.reserve(translations_needed.size());
   for (const auto& needed : translations_needed) {
     auto shader_it = shaders_.find(needed.first);
@@ -1019,7 +1023,8 @@ void VulkanPipelineCache::TranslateShadersForStorage(
         break;
       }
       VulkanShader* shader = translations_to_do[index].first;
-      uint64_t modification = translations_to_do[index].second;
+      const SpirvShaderTranslator::Modification& modification =
+          translations_to_do[index].second;
       VulkanShader::VulkanTranslation* translation =
           static_cast<VulkanShader::VulkanTranslation*>(
               shader->GetTranslation(modification));
@@ -3203,8 +3208,10 @@ void VulkanPipelineCache::InitializeShaderStorage(
             return true;
           },
           // Shader translate callback - handles parallel translation.
-          [this, edram_fsi_used](const std::set<std::pair<uint64_t, uint64_t>>
-                                     & translations_needed) {
+          [this, edram_fsi_used](
+              const std::set<std::pair<uint64_t,
+                                        SpirvShaderTranslator::Modification>>&
+                  translations_needed) {
             TranslateShadersForStorage(translations_needed, edram_fsi_used);
           },
           pipeline_stored_descriptions)) {
@@ -3377,10 +3384,9 @@ void VulkanPipelineCache::InitializeShaderStorage(
         GeometryShaderKey geometry_shader_key;
         GetGeometryShaderKey(
             pipeline_description.geometry_shader,
-            SpirvShaderTranslator::Modification(
-                vertex_translation->modification()),
-            SpirvShaderTranslator::Modification(
-                pixel_translation ? pixel_translation->modification() : 0),
+            vertex_translation->modification(),
+            pixel_translation ? pixel_translation->modification()
+                              : SpirvShaderTranslator::Modification(),
             geometry_shader_key);
         geometry_shader = GetGeometryShader(geometry_shader_key);
         if (geometry_shader == VK_NULL_HANDLE) {

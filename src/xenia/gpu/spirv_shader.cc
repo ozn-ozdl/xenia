@@ -22,7 +22,7 @@ SpirvShader::SpirvShader(xenos::ShaderType shader_type,
              ucode_source_endian) {}
 
 Shader::Translation* SpirvShader::CreateTranslationInstance(
-    uint64_t modification) {
+    const ShaderModification& modification) {
   return new SpirvTranslation(*this, modification);
 }
 

@@ -6996,3 +6996,37 @@ signedness through SpirvShaderTranslator::SampleTexture / ::QueryTextureLod
 Descriptor layouts unchanged (both image bindings still registered/valid);
 the unused view's load goes dead and SPIRV-Cross drops it.
 
+### Phase 3 (2026-08-23): full static sign words - per-fetch bytes in the key
+
+Coverage was the limiter: the strict uniform-sign classifier refused shaders
+whose any binding mixed biased/gamma components (Forza normal maps), so the
+hotspot ps_E9CD565D only specialized when its live textures happened to be
+uniform. Now ShaderModification (extracted to shader_modification.h,
+kVersion -> 0x20250823) carries texture_sign_words[8]: the full swizzled-
+signs bytes of all 32 fetch constants, filled per draw by
+VulkanCommandProcessor::GetStaticTextureSignWords from current registers
+(via ComputeSwizzledSigns). A shader specializes unless some binding mixes
+kSigned with non-kSigned components - biased/gamma are fine:
+
+- no kSigned component -> always sample the UNSIGNED view; per-component
+  conversion emitted explicitly from the known byte: unsigned none,
+  biased 2x-1, gamma PWL;
+- all four kSigned -> always sample the SIGNED view, no conversion;
+- mixed -> whole-shader runtime fallback (unchanged codegen).
+
+The translator resolves signs per fetch constant from the word bytes
+(defensively falling back to the runtime path per-fetch if a mixed byte
+appears); the system-constant word loads lazily only when a runtime fetch
+exists. Modification became a standalone struct used as the translation
+cache key (shader.h unordered_map keyed by XXH3 over the zero-initialized
+40-byte POD); PipelineDescription stores full modifications (kVersion ->
+0x20250823, old .xpso/.xbin caches invalidate once); storage warm-up
+translation keys carry the words too (ShaderStorageWriter gained a
+TTranslationModification template parameter, D3D12 keeps uint64).
+Dumped SPIR-V filenames gain a _w<hash> suffix when sign words are set.
+
+Expected: ps_E9CD565D specializes permanently (its normal maps are
+biased-only), halving samples and removing sign switches/selects in every
+specialized shader regardless of biased/gamma content.
+
+

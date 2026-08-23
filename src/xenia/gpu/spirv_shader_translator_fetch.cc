@@ -1432,47 +1432,69 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         }
       }
 
-      id_vector_temp_.clear();
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant(kSystemConstantTextureSwizzledSigns));
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant(fetch_constant_index >> 4));
-      id_vector_temp_.push_back(
-          builder_->makeIntConstant((fetch_constant_index >> 2) & 3));
-      // All 32 bits containing the values for 4 fetch constants (use
-      // OpBitFieldUExtract to get the signednesses for the specific components
-      // of this texture).
-      // With --vulkan_static_texture_signs and a uniformly signed or unsigned
-      // shader, the whole word is a pipeline constant - all the sign branches
-      // below then fold to a single direct sample of one view.
-      //
-      // Byte layout note: each byte holds FOUR 2-bit TextureSign fields (one
-      // per swizzled component of one fetch constant), so the all-signed word
-      // is 0x55 per byte (0x55555555 total), NOT 0x01 replicated - 0x01010101
-      // would mark only the first component of each texture as signed.
-      const uint32_t texture_sign_static_mode =
-          GetSpirvShaderModification().pixel.texture_sign_static_mode;
-      // Compile-time known signedness for direct single-view code emission:
-      // -1 runtime, 0 all-unsigned, 1 all-signed.
-      const int texture_sign_static =
-          texture_sign_static_mode == 1
-              ? 0
-              : (texture_sign_static_mode == 2 ? 1 : -1);
-      spv::Id swizzled_signs_word;
-      if (texture_sign_static >= 0) {
-        swizzled_signs_word = builder_->makeUintConstant(
-            (texture_sign_static != 0
-                 ? uint32_t(xenos::TextureSign::kSigned)
-                 : uint32_t(xenos::TextureSign::kUnsigned)) *
-            0x55555555u);
-      } else {
-        swizzled_signs_word =
-            builder_->createLoad(builder_->createAccessChain(
-                                     spv::StorageClassUniform,
-                                     uniform_system_constants_, id_vector_temp_),
-                                 spv::NoPrecision);
+      // Static texture sign resolution (--vulkan_static_texture_signs): when
+      // enabled, the swizzled signs byte of every texture fetch constant is
+      // known at translation time, so all sign handling below is emitted as
+      // constant-driven direct code - one unconditional sample or query
+      // against the single view the signs select, with biased/gamma
+      // conversions applied explicitly where needed.
+      const SpirvShaderTranslator::Modification shader_modification =
+          GetSpirvShaderModification();
+      const bool texture_signs_static =
+          shader_modification.pixel.texture_sign_static_mode != 0;
+      // Compile-time known view selection for this fetch constant:
+      // -1 runtime signs, 0 always-unsigned view, 1 always-signed view.
+      int texture_sign_static_view = -1;
+      uint8_t texture_signs_byte = 0;
+      if (texture_signs_static) {
+        texture_signs_byte =
+            (shader_modification.texture_sign_words[fetch_constant_index >>
+                                                    2] >>
+             (8 * (fetch_constant_index & 3))) &
+            0xFFu;
+        // Byte layout note: each byte holds FOUR 2-bit TextureSign fields (one
+        // per swizzled component). A byte is statically encodable if no
+        // component is kSigned (the unsigned view covers unsigned, biased and
+        // gamma - each needs either nothing, 2x-1, or the piecewise-linear
+        // gamma expansion, all pure functions of the sampled value), or if
+        // all four components are kSigned (sample the signed view directly).
+        // Mixed kSigned / non-kSigned bytes need both views plus
+        // per-component selection - the command processor doesn't enable the
+        // static mode for shaders containing them; fall back to the runtime
+        // path defensively if one appears anyway.
+        bool has_signed = false;
+        for (uint32_t i = 0; i < 4; ++i) {
+          has_signed |= ((texture_signs_byte >> (2 * i)) & 0x3u) ==
+                        uint32_t(xenos::TextureSign::kSigned);
+        }
+        if (!has_signed ||
+            texture_signs_byte ==
+                uint32_t(xenos::TextureSign::kSigned) * 0b01010101u) {
+          texture_sign_static_view = has_signed ? 1 : 0;
+        }
       }
       uint32_t swizzled_signs_word_offset = 8 * (fetch_constant_index & 3);
+      // The swizzled signs system constant word, loaded on demand for fetch
+      // constants not resolved statically.
+      spv::Id swizzled_signs_word = spv::NoResult;
+      auto get_swizzled_signs_word = [&]() -> spv::Id {
+        if (swizzled_signs_word == spv::NoResult) {
+          id_vector_temp_.clear();
+          id_vector_temp_.push_back(builder_->makeIntConstant(
+              kSystemConstantTextureSwizzledSigns));
+          id_vector_temp_.push_back(
+              builder_->makeIntConstant(fetch_constant_index >> 4));
+          id_vector_temp_.push_back(builder_->makeIntConstant(
+              (fetch_constant_index >> 2) & 3));
+          swizzled_signs_word =
+              builder_->createLoad(builder_->createAccessChain(
+                                       spv::StorageClassUniform,
+                                       uniform_system_constants_,
+                                       id_vector_temp_),
+                                   spv::NoPrecision);
+        }
+        return swizzled_signs_word;
+      };
 
       spv::Builder::TextureParameters texture_parameters = {};
 
@@ -1482,14 +1504,15 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // Check if the signed binding is needs to be accessed rather than the
         // unsigned (if all signednesses are signed).
         spv::Id swizzled_signs_all_signed;
-        if (texture_sign_static >= 0) {
+        if (texture_sign_static_view >= 0) {
           swizzled_signs_all_signed =
-              builder_->makeBoolConstant(texture_sign_static != 0);
+              builder_->makeBoolConstant(texture_sign_static_view != 0);
         } else {
           swizzled_signs_all_signed = builder_->createBinOp(
               spv::OpIEqual, type_bool_,
               builder_->createTriOp(
-                  spv::OpBitFieldUExtract, type_uint_, swizzled_signs_word,
+                  spv::OpBitFieldUExtract, type_uint_,
+                  get_swizzled_signs_word(),
                   builder_->makeUintConstant(swizzled_signs_word_offset),
                   builder_->makeUintConstant(8)),
               builder_->makeUintConstant(uint32_t(xenos::TextureSign::kSigned) *
@@ -1517,7 +1540,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             lod_3d = QueryTextureLod(texture_parameters, image_3d_unsigned,
                                      image_3d_signed, sampler,
                                      swizzled_signs_all_signed,
-                                     texture_sign_static);
+                                     texture_sign_static_view);
           }
           if_data_is_3d.makeBeginElse();
           spv::Id lod_stacked;
@@ -1533,7 +1556,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                                           image_2d_array_or_cube_unsigned,
                                           image_2d_array_or_cube_signed,
                                           sampler, swizzled_signs_all_signed,
-                                          texture_sign_static);
+                                          texture_sign_static_view);
           }
           if_data_is_3d.makeEndIf();
           result[0] = if_data_is_3d.createMergePhi(lod_3d, lod_stacked);
@@ -1551,7 +1574,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                                       image_2d_array_or_cube_unsigned,
                                       image_2d_array_or_cube_signed, sampler,
                                       swizzled_signs_all_signed,
-                                      texture_sign_static);
+                                      texture_sign_static_view);
         }
       } else {
         // kTextureFetch.
@@ -1574,23 +1597,23 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             result_remaining_components &=
                 ~(UINT32_C(1) << result_component_index);
             spv::Id result_component_sign;
-            if (texture_sign_static >= 0) {
+            if (texture_sign_static_view >= 0) {
               result_component_sign = builder_->makeUintConstant(
-                  texture_sign_static != 0
-                      ? uint32_t(xenos::TextureSign::kSigned)
-                      : uint32_t(xenos::TextureSign::kUnsigned));
+                  (texture_signs_byte >> (2 * result_component_index)) & 0x3u);
             } else {
               result_component_sign = builder_->createTriOp(
-                  spv::OpBitFieldUExtract, type_uint_, swizzled_signs_word,
+                  spv::OpBitFieldUExtract, type_uint_,
+                  get_swizzled_signs_word(),
                   builder_->makeUintConstant(swizzled_signs_word_offset +
                                              2 * result_component_index),
                   const_uint_2);
             }
             swizzled_signs[result_component_index] = result_component_sign;
             spv::Id is_component_signed;
-            if (texture_sign_static >= 0) {
-              is_component_signed =
-                  builder_->makeBoolConstant(texture_sign_static != 0);
+            if (texture_sign_static_view >= 0) {
+              is_component_signed = builder_->makeBoolConstant(
+                  ((texture_signs_byte >> (2 * result_component_index)) &
+                   0x3u) == uint32_t(xenos::TextureSign::kSigned));
             } else {
               is_component_signed = builder_->createBinOp(
                   spv::OpIEqual, type_bool_, result_component_sign,
@@ -1903,7 +1926,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                           is_any_unsigned, is_any_signed,
                           sample_result_unsigned_3d, sample_result_signed_3d,
                           spv::NoResult, spv::NoResult, spv::NoResult,
-                          texture_sign_static);
+                          texture_sign_static_view);
           }
           if_data_is_3d.makeBeginElse();
           spv::Id sample_result_unsigned_stacked, sample_result_signed_stacked;
@@ -2038,7 +2061,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                 sampler, is_any_unsigned, is_any_signed,
                 sample_result_unsigned_stacked, sample_result_signed_stacked,
                 spv::NoResult, spv::NoResult, spv::NoResult,
-                texture_sign_static);
+                texture_sign_static_view);
             // Sample the second layer if linear filtering is potentially needed
             // (conditionally or unconditionally, depending on whether the
             // filter needs to be chosen at runtime), and filter.
@@ -2081,7 +2104,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                   is_any_signed, sample_result_unsigned_stacked_filtered,
                   sample_result_signed_stacked_filtered, layer_lerp_factor,
                   sample_result_unsigned_stacked, sample_result_signed_stacked,
-                  texture_sign_static);
+                  texture_sign_static_view);
               if (vol_filter_is_linear != spv::NoResult) {
                 // Get the actual build point after the SampleTexture call for
                 // phi.
@@ -2144,7 +2167,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                         image_2d_array_or_cube_signed, sampler, is_any_unsigned,
                         is_any_signed, sample_result_unsigned,
                         sample_result_signed, spv::NoResult, spv::NoResult,
-                        spv::NoResult, texture_sign_static);
+                        spv::NoResult, texture_sign_static_view);
         }
 
         // Swizzle the result components manually if needed, to `result`.
@@ -2209,10 +2232,10 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               // Select whether the result is signed or unsigned (or biased or
               // gamma-corrected) based on the post-swizzle signedness.
               spv::Id swizzle_sample_result;
-              if (texture_sign_static >= 0) {
+              if (texture_sign_static_view >= 0) {
                 // Statically known signedness - take the one sampled view
                 // directly (the other sample result is a dummy constant).
-                swizzle_sample_result = texture_sign_static != 0
+                swizzle_sample_result = texture_sign_static_view != 0
                                             ? sample_result_signed
                                             : sample_result_unsigned;
               } else {
@@ -2267,23 +2290,42 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                                       &result_component_index)) {
             result_remaining_components &=
                 ~(UINT32_C(1) << result_component_index);
-            if (texture_sign_static >= 0) {
-              // Statically known signs are exactly kUnsigned or kSigned -
-              // neither needs any conversion (the signed view provides the
-              // converted data), so take the component of the one sampled view
-              // directly. With in-shader swizzling, `result` already contains
-              // the selection between the (real vs. dummy) sample results.
-              result[result_component_index] =
-                  (features_.image_view_format_swizzle &&
-                   texture_sign_static != 0)
+            if (texture_sign_static_view >= 0) {
+              // Statically known signs - take the component of the one
+              // sampled view, applying the conversion for the known sign of
+              // the component explicitly. kUnsigned and kSigned need no
+              // conversion (the signed view provides the converted data);
+              // kUnsignedBiased is 2x-1; kGamma is the piecewise-linear
+              // expansion. With in-shader swizzling, `result` already
+              // contains the selection between the (real vs. dummy) sample
+              // results.
+              spv::Id result_component =
+                  features_.image_view_format_swizzle
                       ? builder_->createCompositeExtract(
-                            sample_result_signed, type_float_,
-                            result_component_index)
-                      : (features_.image_view_format_swizzle
-                             ? builder_->createCompositeExtract(
-                                   sample_result_unsigned, type_float_,
-                                   result_component_index)
-                             : result[result_component_index]);
+                            texture_sign_static_view != 0 ? sample_result_signed
+                                                          : sample_result_unsigned,
+                            type_float_, result_component_index)
+                      : result[result_component_index];
+              switch ((texture_signs_byte >>
+                       (2 * result_component_index)) &
+                      0x3u) {
+                case uint32_t(xenos::TextureSign::kUnsignedBiased):
+                  result[result_component_index] =
+                      builder_->createNoContractionBinOp(
+                          spv::OpFAdd, type_float_,
+                          builder_->createNoContractionBinOp(
+                              spv::OpFMul, type_float_, result_component,
+                              const_float_2),
+                          const_float_minus_1);
+                  break;
+                case uint32_t(xenos::TextureSign::kGamma):
+                  result[result_component_index] =
+                      PWLGammaToLinear(result_component, false);
+                  break;
+                default:
+                  result[result_component_index] = result_component;
+                  break;
+              }
               continue;
             }
             spv::Id sample_result_component_unsigned =

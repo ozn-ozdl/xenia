@@ -94,7 +94,8 @@ std::vector<uint8_t> DxbcShaderTranslator::CreateDepthOnlyPixelShader() {
   if (!shader.is_ucode_analyzed()) {
     shader.AnalyzeUcode(instruction_disassembly_buffer_);
   }
-  Shader::Translation& translation = *shader.GetOrCreateTranslation(0);
+  Shader::Translation& translation =
+      *shader.GetOrCreateTranslation(ShaderModification{});
   TranslateAnalyzedShader(translation);
   is_depth_only_pixel_shader_ = false;
   return translation.translated_binary();

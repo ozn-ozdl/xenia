@@ -666,7 +666,7 @@ class DxbcShaderTranslator : public ShaderTranslator {
   }
 
   Modification GetDxbcShaderModification() const {
-    return Modification(current_translation().modification());
+    return Modification(current_translation().modification().value);
   }
 
   bool IsDxbcVertexShader() const {

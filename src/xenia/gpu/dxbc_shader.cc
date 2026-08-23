@@ -21,7 +21,7 @@ DxbcShader::DxbcShader(xenos::ShaderType shader_type, uint64_t ucode_data_hash,
              ucode_source_endian) {}
 
 Shader::Translation* DxbcShader::CreateTranslationInstance(
-    uint64_t modification) {
+    const ShaderModification& modification) {
   return new DxbcTranslation(*this, modification);
 }
 

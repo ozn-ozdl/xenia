@@ -180,7 +180,7 @@ int shader_compiler_main(const std::vector<std::string>& args) {
   }
 
   Shader::Translation* translation =
-      shader->GetOrCreateTranslation(modification);
+      shader->GetOrCreateTranslation(SpirvShaderTranslator::Modification{modification});
   translator->TranslateAnalyzedShader(*translation);
 
   const void* source_data = translation->translated_binary().data();

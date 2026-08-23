@@ -24,7 +24,8 @@ class SpirvShader : public Shader {
  public:
   class SpirvTranslation : public Translation {
    public:
-    explicit SpirvTranslation(SpirvShader& shader, uint64_t modification)
+    explicit SpirvTranslation(SpirvShader& shader,
+                              const ShaderModification& modification)
         : Translation(shader, modification) {}
   };
 
@@ -64,7 +65,8 @@ class SpirvShader : public Shader {
   }
 
  protected:
-  Translation* CreateTranslationInstance(uint64_t modification) override;
+  Translation* CreateTranslationInstance(
+      const ShaderModification& modification) override;
 
  private:
   friend class SpirvShaderTranslator;

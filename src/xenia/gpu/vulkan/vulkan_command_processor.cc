@@ -2389,50 +2389,53 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
   return true;
 }
 
-uint32_t VulkanCommandProcessor::GetStaticTextureSignMode(
-    const SpirvShader& pixel_shader) const {
+bool VulkanCommandProcessor::GetStaticTextureSignWords(
+    const SpirvShader& pixel_shader, uint32_t (&sign_words)[8]) const {
+  std::memset(sign_words, 0, sizeof(sign_words));
   if (!cvars::vulkan_static_texture_signs || !texture_cache_) {
-    return 0;
+    return false;
   }
   const auto& texture_bindings =
       pixel_shader.GetTextureBindingsAfterTranslation();
   if (texture_bindings.empty()) {
-    return 0;
+    return false;
   }
   // The signs must be taken from the current fetch constant values, not from
   // the active bindings - this is called before this draw's RequestTextures,
   // so the active bindings may still hold the signs of an earlier draw (or
-  // the reset default for fetch constants not requested yet), while the baked
-  // word must match both the system constant uploaded and the views bound by
-  // RequestTextures for this exact draw. ComputeSwizzledSigns is
+  // the reset default for fetch constants not requested yet), while the
+  // baked words must match both the system constant uploaded and the views
+  // bound by RequestTextures for this exact draw. ComputeSwizzledSigns is
   // deterministic in the register values, so it returns exactly what
   // RequestTextures will store for these fetch constants.
-  constexpr uint8_t kAllUnsignedByte =
-      uint8_t(xenos::TextureSign::kUnsigned) * 0b01010101;
+  //
+  // A byte (one fetch constant) is statically encodable if all four
+  // components are kSigned (sample the signed view directly), or none is
+  // kSigned (sample the unsigned view; unsigned needs no conversion, biased
+  // is 2x-1, gamma is the piecewise-linear curve - all pure functions of the
+  // sampled value, emitted explicitly). Mixed kSigned / non-kSigned
+  // components would need both views plus per-component selection - keep the
+  // runtime branches for shaders containing such fetch constants.
   constexpr uint8_t kAllSignedByte =
       uint8_t(xenos::TextureSign::kSigned) * 0b01010101;
-  bool any_unsigned = false;
-  bool any_signed = false;
   for (const SpirvShader::TextureBinding& binding : texture_bindings) {
     uint8_t swizzled_signs;
     TextureCache::ComputeSwizzledSigns(
         register_file_->GetTextureFetch(binding.fetch_constant),
         swizzled_signs);
-    if (swizzled_signs == kAllUnsignedByte) {
-      any_unsigned = true;
-    } else if (swizzled_signs == kAllSignedByte) {
-      any_signed = true;
-    } else {
-      // Mixed component signs or unsigned-biased / gamma components - not
-      // representable as either of the two bakeable words, keep the runtime
-      // sign branches.
-      return 0;
+    bool has_signed = false;
+    for (uint32_t i = 0; i < 4; ++i) {
+      has_signed |= ((swizzled_signs >> (2 * i)) & 0x3u) ==
+                    uint32_t(xenos::TextureSign::kSigned);
     }
+    if (has_signed && swizzled_signs != kAllSignedByte) {
+      return false;
+    }
+    sign_words[binding.fetch_constant >> 2] |=
+        uint32_t(swizzled_signs)
+        << (8 * (binding.fetch_constant & 3));
   }
-  if (any_signed && any_unsigned) {
-    return 0;
-  }
-  return any_signed ? 2 : 1;
+  return true;
 }
 
 void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
@@ -3023,20 +3026,24 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
         pipeline_cache_->GetCurrentVertexShaderModification(
             *vertex_shader, primitive_processing_result.host_vertex_shader_type,
             interpolator_mask, ps_param_gen_pos != UINT32_MAX);
+    uint32_t texture_sign_words[8];
+    const bool texture_signs_static =
+        pixel_shader ? GetStaticTextureSignWords(*pixel_shader,
+                                                 texture_sign_words)
+                     : false;
     pixel_shader_modification =
         pixel_shader ? pipeline_cache_->GetCurrentPixelShaderModification(
                            *pixel_shader, interpolator_mask, ps_param_gen_pos,
-                           GetStaticTextureSignMode(*pixel_shader))
-                     : SpirvShaderTranslator::Modification(0);
+                           texture_signs_static, texture_sign_words)
+                     : SpirvShaderTranslator::Modification();
 
     // Translate the shaders now to obtain the sampler bindings.
     vertex_shader_translation = static_cast<VulkanShader::VulkanTranslation*>(
-        vertex_shader->GetOrCreateTranslation(
-            vertex_shader_modification.value));
+        vertex_shader->GetOrCreateTranslation(vertex_shader_modification));
     pixel_shader_translation =
         pixel_shader ? static_cast<VulkanShader::VulkanTranslation*>(
                            pixel_shader->GetOrCreateTranslation(
-                               pixel_shader_modification.value))
+                               pixel_shader_modification))
                      : nullptr;
     if (!pipeline_cache_->EnsureShadersTranslated(vertex_shader_translation,
                                                   pixel_shader_translation)) {

@@ -8,6 +8,7 @@
  */
 
 #include "xenia/gpu/vulkan/vulkan_shader.h"
+#include "xenia/base/hash.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -46,11 +47,17 @@ VkShaderModule VulkanShader::VulkanTranslation::GetOrCreateShaderModule() {
   if (!cvars::dump_shaders.empty() && !translated_binary().empty()) {
     const char* type_extension =
         shader().type() == xenos::ShaderType::kVertex ? "vert" : "frag";
-    std::filesystem::path spv_path =
-        cvars::dump_shaders /
-        fmt::format("shader_{:016X}_{:016X}.{}.spv",
-                    shader().ucode_data_hash(), modification(),
-                    type_extension);
+    std::string spv_file_name =
+        modification().AnyTextureSignWordNonZero()
+            ? fmt::format("shader_{:016X}_{:016X}_w{:016X}.{}.spv",
+                          shader().ucode_data_hash(), modification().value,
+                          XXH3_64bits(modification().texture_sign_words,
+                                      sizeof(modification().texture_sign_words)),
+                          type_extension)
+            : fmt::format("shader_{:016X}_{:016X}.{}.spv",
+                          shader().ucode_data_hash(), modification().value,
+                          type_extension);
+    std::filesystem::path spv_path = cvars::dump_shaders / spv_file_name;
     FILE* spv_file = xe::filesystem::OpenFile(spv_path, "wb");
     if (spv_file) {
       fwrite(translated_binary().data(), 1, translated_binary().size(),
@@ -71,7 +78,7 @@ VkShaderModule VulkanShader::VulkanTranslation::GetOrCreateShaderModule() {
     XELOGE(
         "VulkanShader::VulkanTranslation: Failed to create a Vulkan shader "
         "module for shader {:016X} modification {:016X}",
-        shader().ucode_data_hash(), modification());
+        shader().ucode_data_hash(), modification().value);
     MakeInvalid();
     return VK_NULL_HANDLE;
   }
@@ -91,7 +98,7 @@ VulkanShader::VulkanShader(const ui::vulkan::VulkanDevice* const vulkan_device,
 }
 
 Shader::Translation* VulkanShader::CreateTranslationInstance(
-    uint64_t modification) {
+    const ShaderModification& modification) {
   return new VulkanTranslation(*this, modification);
 }
 

@@ -338,7 +338,8 @@ void PipelineCache::InitializeShaderStorage(
       pipeline_runtime_description.vertex_shader =
           static_cast<D3D12Shader::D3D12Translation*>(
               vertex_shader->GetTranslation(
-                  pipeline_description.vertex_shader_modification));
+                  SpirvShaderTranslator::Modification{
+                      pipeline_description.vertex_shader_modification}));
       if (!pipeline_runtime_description.vertex_shader ||
           !pipeline_runtime_description.vertex_shader->is_translated() ||
           !pipeline_runtime_description.vertex_shader->is_valid()) {
@@ -364,7 +365,8 @@ void PipelineCache::InitializeShaderStorage(
         pipeline_runtime_description.pixel_shader =
             static_cast<D3D12Shader::D3D12Translation*>(
                 pixel_shader->GetTranslation(
-                    pipeline_description.pixel_shader_modification));
+                    SpirvShaderTranslator::Modification{
+                        pipeline_description.pixel_shader_modification}));
         if (!pipeline_runtime_description.pixel_shader ||
             !pipeline_runtime_description.pixel_shader->is_translated() ||
             !pipeline_runtime_description.pixel_shader->is_valid()) {

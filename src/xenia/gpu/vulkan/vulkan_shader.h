@@ -24,7 +24,8 @@ class VulkanShader : public SpirvShader {
  public:
   class VulkanTranslation : public SpirvTranslation {
    public:
-    explicit VulkanTranslation(VulkanShader& shader, uint64_t modification)
+    explicit VulkanTranslation(VulkanShader& shader,
+                               const ShaderModification& modification)
         : SpirvTranslation(shader, modification) {}
     ~VulkanTranslation() override;
 
@@ -64,7 +65,8 @@ class VulkanShader : public SpirvShader {
   }
 
  protected:
-  Translation* CreateTranslationInstance(uint64_t modification) override;
+  Translation* CreateTranslationInstance(
+      const ShaderModification& modification) override;
 
  private:
   const ui::vulkan::VulkanDevice* vulkan_device_;

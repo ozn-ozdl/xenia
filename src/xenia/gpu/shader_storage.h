@@ -179,7 +179,15 @@ XEPACKEDSTRUCT(PipelineStorageFileHeader, {
 
 // Template class for shader and pipeline storage management.
 // TPipelineStoredDescription is the API-specific pipeline description type.
-template <typename TPipelineStoredDescription>
+// TTranslationModification is the type of the shader modification stored in
+// TPipelineStoredDescription::description (uint64_t for APIs without extended
+// modification data) - it's the per-shader translation key used for storage
+// warm-up translation.
+template <
+    typename TPipelineStoredDescription,
+    typename TTranslationModification =
+        decltype(TPipelineStoredDescription::description
+                     .pixel_shader_modification)>
 class ShaderStorageWriter {
  public:
   // Configuration for pipeline storage files.
@@ -199,7 +207,8 @@ class ShaderStorageWriter {
   // (ucode_hash, modification) pairs that need translation.
   // Implementation should handle parallel translation internally.
   using TranslateCallback = std::function<void(
-      const std::set<std::pair<uint64_t, uint64_t>>& translations_needed)>;
+      const std::set<std::pair<uint64_t, TTranslationModification>>&
+          translations_needed)>;
 
   ShaderStorageWriter() = default;
   ~ShaderStorageWriter() { ShutdownShaderStorage(); }
@@ -347,7 +356,8 @@ class ShaderStorageWriter {
     XELOGI("Loaded {} shaders from storage", shaders_loaded);
 
     // Collect shader translations needed from pipeline descriptions.
-    std::set<std::pair<uint64_t, uint64_t>> translations_needed;
+    std::set<std::pair<uint64_t, TTranslationModification>>
+        translations_needed;
     for (const TPipelineStoredDescription& desc : pipeline_descriptions_out) {
       translations_needed.emplace(desc.description.vertex_shader_hash,
                                   desc.description.vertex_shader_modification);

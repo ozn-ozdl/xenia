@@ -70,8 +70,9 @@ Shader::Translation::Dump(const std::filesystem::path& base_path,
 
   std::filesystem::path binary_path =
       target_path / fmt::format("shader_{:016X}_{:016X}.{}.bin.{}",
-                                shader().ucode_data_hash(), modification(),
-                                path_prefix, type_extension);
+                                shader().ucode_data_hash(),
+                                modification().value, path_prefix,
+                                type_extension);
   FILE* binary_file = filesystem::OpenFile(binary_path, "wb");
   if (binary_file) {
     fwrite(translated_binary_.data(), sizeof(*translated_binary_.data()),
@@ -83,8 +84,9 @@ Shader::Translation::Dump(const std::filesystem::path& base_path,
   if (!host_disassembly_.empty()) {
     disasm_path =
         target_path / fmt::format("shader_{:016X}_{:016X}.{}.{}",
-                                  shader().ucode_data_hash(), modification(),
-                                  path_prefix, type_extension);
+                                  shader().ucode_data_hash(),
+                                  modification().value, path_prefix,
+                                  type_extension);
     FILE* disasm_file = filesystem::OpenFile(disasm_path, "w");
     if (disasm_file) {
       fwrite(host_disassembly_.data(), sizeof(*host_disassembly_.data()),
@@ -96,8 +98,8 @@ Shader::Translation::Dump(const std::filesystem::path& base_path,
   return std::make_pair(std::move(binary_path), std::move(disasm_path));
 }
 
-Shader::Translation* Shader::GetOrCreateTranslation(uint64_t modification,
-                                                    bool* is_new) {
+Shader::Translation* Shader::GetOrCreateTranslation(
+    const ShaderModification& modification, bool* is_new) {
   auto it = translations_.find(modification);
   if (it != translations_.end()) {
     if (is_new) {
@@ -113,7 +115,7 @@ Shader::Translation* Shader::GetOrCreateTranslation(uint64_t modification,
   return translation;
 }
 
-void Shader::DestroyTranslation(uint64_t modification) {
+void Shader::DestroyTranslation(const ShaderModification& modification) {
   auto it = translations_.find(modification);
   if (it == translations_.end()) {
     return;
@@ -159,7 +161,8 @@ std::pair<std::filesystem::path, std::filesystem::path> Shader::DumpUcode(
   return std::make_pair(std::move(binary_path), std::move(disasm_path));
 }
 
-Shader::Translation* Shader::CreateTranslationInstance(uint64_t modification) {
+Shader::Translation* Shader::CreateTranslationInstance(
+    const ShaderModification& modification) {
   // Default implementation for simple cases like ucode disassembly.
   return new Translation(*this, modification);
 }

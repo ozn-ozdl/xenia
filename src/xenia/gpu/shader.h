@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "xenia/base/byte_order.h"
+#include "xenia/gpu/shader_modification.h"
 #include "xenia/base/math.h"
 #include "xenia/base/string_buffer.h"
 #include "xenia/gpu/registers.h"
@@ -658,33 +659,11 @@ class Shader {
   // SHADER STORAGES (increase their version constexpr) where those are stored!
   // And check bit count where this is packed. This is : uint32_t for simplicity
   // of packing in bit fields.
-  enum class HostVertexShaderType : uint32_t {
-    kVertex,
-
-    kDomainStart,
-    kLineDomainCPIndexed = kDomainStart,
-    kLineDomainPatchIndexed,
-    kTriangleDomainCPIndexed,
-    kTriangleDomainPatchIndexed,
-    kQuadDomainCPIndexed,
-    kQuadDomainPatchIndexed,
-    kDomainEnd,
-
-    // For implementation without unconditional support for memory writes from
-    // vertex shaders, vertex shader converted to a compute shader doing only
-    // memory export.
-    kMemExportCompute,
-
-    // 4 host vertices for 1 guest vertex, for implementations without
-    // unconditional geometry shader support.
-    kPointListAsTriangleStrip,
-    // 3 guest vertices processed by the host shader invocation to choose the
-    // strip orientation, for implementations without unconditional geometry
-    // shader support.
-    kRectangleListAsTriangleStrip,
-  };
+// Defined in shader_modification.h (shared with ShaderModification).
+  using HostVertexShaderType = xe::gpu::HostVertexShaderType;
   // For packing HostVertexShaderType in bit fields.
-  static constexpr uint32_t kHostVertexShaderTypeBitCount = 4;
+  static constexpr uint32_t kHostVertexShaderTypeBitCount =
+      xe::gpu::kHostVertexShaderTypeBitCount;
 
   static constexpr bool IsHostVertexShaderTypeDomain(
       HostVertexShaderType host_vertex_shader_type) {
@@ -788,7 +767,7 @@ class Shader {
     Shader& shader() const { return shader_; }
 
     // Translator-specific modification bits.
-    uint64_t modification() const { return modification_; }
+    const ShaderModification& modification() const { return modification_; }
 
     // True if the shader was translated and prepared without error.
     bool is_valid() const { return is_valid_; }
@@ -825,7 +804,7 @@ class Shader {
         const std::filesystem::path& base_path, const char* path_prefix) const;
 
    protected:
-    Translation(Shader& shader, uint64_t modification)
+    Translation(Shader& shader, const ShaderModification& modification)
         : shader_(shader), modification_(modification) {}
 
     // If there was some failure during preparation on the implementation side.
@@ -836,7 +815,7 @@ class Shader {
     friend class ShaderTranslator;
 
     Shader& shader_;
-    uint64_t modification_;
+    ShaderModification modification_;
 
     bool is_valid_ = false;
     bool is_translated_ = false;
@@ -988,21 +967,23 @@ class Shader {
 
   // Host translations with the specified modification bits. Not thread-safe
   // with respect to translation creation/destruction.
-  const std::unordered_map<uint64_t, Translation*>& translations() const {
+  const std::unordered_map<ShaderModification, Translation*,
+                           ShaderModification::Hasher>&
+  translations() const {
     return translations_;
   }
-  Translation* GetTranslation(uint64_t modification) const {
+  Translation* GetTranslation(const ShaderModification& modification) const {
     auto it = translations_.find(modification);
     if (it != translations_.cend()) {
       return it->second;
     }
     return nullptr;
   }
-  Translation* GetOrCreateTranslation(uint64_t modification,
+  Translation* GetOrCreateTranslation(const ShaderModification& modification,
                                       bool* is_new = nullptr);
   // For shader storage loading, to remove a modification in case of translation
   // failure. Not thread-safe.
-  void DestroyTranslation(uint64_t modification);
+  void DestroyTranslation(const ShaderModification& modification);
 
   // An externally managed identifier of the shader storage the microcode of the
   // shader was last written to, or was loaded from, to only write the shader
@@ -1033,7 +1014,8 @@ class Shader {
  protected:
   friend class ShaderTranslator;
 
-  virtual Translation* CreateTranslationInstance(uint64_t modification);
+  virtual Translation* CreateTranslationInstance(
+      const ShaderModification& modification);
 
   xenos::ShaderType shader_type_;
   std::vector<uint32_t> ucode_data_;
@@ -1083,7 +1065,9 @@ class Shader {
   std::set<uint32_t> memexport_stream_constants_;
 
   // Modification bits -> translation.
-  std::unordered_map<uint64_t, Translation*> translations_;
+  std::unordered_map<ShaderModification, Translation*,
+                     ShaderModification::Hasher>
+      translations_;
 
   std::atomic<uint32_t> ucode_storage_index_{UINT32_MAX};
 

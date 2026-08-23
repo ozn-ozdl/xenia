@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "xenia/gpu/shader_modification.h"
 #include "xenia/gpu/shader_translator.h"
 #include "xenia/gpu/spirv_builder.h"
 #include "xenia/gpu/xenos.h"
@@ -27,81 +28,11 @@ namespace gpu {
 
 class SpirvShaderTranslator : public ShaderTranslator {
  public:
-  union Modification {
-    // If anything in this is structure is changed in a way not compatible with
-    // the previous layout, invalidate the pipeline storages by increasing this
-    // version number (0xYYYYMMDD)!
-    // TODO(Triang3l): Change to 0xYYYYMMDD once it's out of the rapid
-    // prototyping stage (easier to do small granular updates with an
-    // incremental counter).
-    static constexpr uint32_t kVersion = 11;
-
-    enum class DepthStencilMode : uint32_t {
-      kNoModifiers,
-      // Early fragment tests - enable if alpha test and alpha to coverage are
-      // disabled; ignored if anything in the shader blocks early Z writing.
-      kEarlyHint,
-      // TODO(Triang3l): Unorm24 (rounding) and float24 (truncating and
-      // rounding) output modes.
-    };
-
-    struct {
-      // uint32_t 0.
-      // Interpolators written by the vertex shader and needed by the pixel
-      // shader.
-      uint32_t interpolator_mask : xenos::kMaxInterpolators;
-      // For HostVertexShaderType kPointListAsTriangleStrip, whether to output
-      // the point coordinates.
-      // For other HostVertexShaderTypes (though truly reachable only for
-      // kVertex), whether to output the point size.
-      uint32_t output_point_parameters : 1;
-      // Dynamically indexable register count from SQ_PROGRAM_CNTL.
-      uint32_t dynamic_addressable_register_count : 8;
-      // Pipeline stage and input configuration.
-      Shader::HostVertexShaderType host_vertex_shader_type
-          : Shader::kHostVertexShaderTypeBitCount;
-      // User clip plane count, number of clip planes enabled (0-6).
-      uint32_t user_clip_plane_count : 3;
-      // If user_clip_plane_count is non-zero, whether they should be cull
-      // distances instead of clip distances.
-      uint32_t user_clip_plane_cull : 1;
-    } vertex;
-    struct PixelShaderModification {
-      // uint32_t 0.
-      // Interpolators written by the vertex shader and needed by the pixel
-      // shader.
-      uint32_t interpolator_mask : xenos::kMaxInterpolators;
-      uint32_t interpolators_centroid : xenos::kMaxInterpolators;
-      // uint32_t 1.
-      // Dynamically indexable register count from SQ_PROGRAM_CNTL.
-      uint32_t dynamic_addressable_register_count : 8;
-      uint32_t param_gen_enable : 1;
-      uint32_t param_gen_interpolator : 4;
-      // If param_gen_enable is set, this must be set for point primitives, and
-      // must not be set for other primitive types - enables the point sprite
-      // coordinates input, and also effects the flag bits in PsParamGen.
-      uint32_t param_gen_point : 1;
-      // For host render targets - depth / stencil output mode.
-      DepthStencilMode depth_stencil_mode : 3;
-      // For host render targets with MIN/MAX blend op - the source blend factor
-      // to pre-multiply the shader output by (since Vulkan/D3D12 MIN/MAX
-      // ignores blend factors, but Xbox 360 applies them). kOne means no
-      // pre-multiply. Only RT0 is supported for now.
-      xenos::BlendFactor rt0_blend_rgb_factor_for_premult : 5;
-      xenos::BlendFactor rt0_blend_a_factor_for_premult : 5;
-      // Static texture sign resolution (--vulkan_static_texture_signs):
-      // 0 = runtime branches on the swizzled signs system constant (default),
-      // 1 = all used textures bound as unsigned (always sample the unsigned
-      // view), 2 = all used textures bound as signed.
-      uint32_t texture_sign_static_mode : 2;
-    } pixel;
-    uint64_t value = 0;
-
-    explicit Modification(uint64_t modification_value = 0)
-        : value(modification_value) {
-      static_assert_size(*this, sizeof(value));
-    }
-  };
+  // Shader modification bitfields, including the static texture signs words
+  // (--vulkan_static_texture_signs). Defined in a separate header so the
+  // shader translation cache (in shader.h) can key on it without a circular
+  // dependency.
+  using Modification = ShaderModification;
 
   enum : uint32_t {
     kSysFlag_VertexIndexLoad_Shift,
@@ -520,7 +451,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
   spv::Id SpirvSmearScalarResultOrConstant(spv::Id scalar, spv::Id vector_type);
 
   Modification GetSpirvShaderModification() const {
-    return Modification(current_translation().modification());
+    return current_translation().modification();
   }
 
   bool IsSpirvVertexShader() const {

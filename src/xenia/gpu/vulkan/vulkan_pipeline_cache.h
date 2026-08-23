@@ -129,8 +129,8 @@ class VulkanPipelineCache {
       uint32_t interpolator_mask, bool ps_param_gen_used) const;
   SpirvShaderTranslator::Modification GetCurrentPixelShaderModification(
       const Shader& shader, uint32_t interpolator_mask,
-      uint32_t param_gen_pos,
-      uint32_t texture_sign_static_mode = 0) const;
+      uint32_t param_gen_pos, bool texture_signs_static = false,
+      const uint32_t* texture_sign_words = nullptr) const;
 
   bool EnsureShadersTranslated(VulkanShader::VulkanTranslation* vertex_shader,
                                VulkanShader::VulkanTranslation* pixel_shader);
@@ -215,10 +215,10 @@ class VulkanPipelineCache {
 
   XEPACKEDSTRUCT(PipelineDescription, {
     uint64_t vertex_shader_hash;
-    uint64_t vertex_shader_modification;
-    // 0 if no pixel shader.
+    SpirvShaderTranslator::Modification vertex_shader_modification;
+    // .value == 0 if no pixel shader.
     uint64_t pixel_shader_hash;
-    uint64_t pixel_shader_modification;
+    SpirvShaderTranslator::Modification pixel_shader_modification;
     VulkanRenderTargetCache::RenderPassKey render_pass_key;
 
     // Shader stages.
@@ -271,7 +271,9 @@ class VulkanPipelineCache {
       }
     };
 
-    static constexpr uint32_t kVersion = 0x20250118;
+// 0x20250823: shader modifications widened with the static texture sign
+    // words (--vulkan_static_texture_signs).
+    static constexpr uint32_t kVersion = 0x20250823;
   });
 
   // Pipeline storage constants.
@@ -341,7 +343,8 @@ class VulkanPipelineCache {
 
   // Translates shaders in parallel for storage loading.
   void TranslateShadersForStorage(
-      const std::set<std::pair<uint64_t, uint64_t>>& translations_needed,
+      const std::set<std::pair<uint64_t, SpirvShaderTranslator::Modification>>&
+          translations_needed,
       bool edram_fsi_used);
 
   void WritePipelineRenderTargetDescription(

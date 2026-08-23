@@ -296,13 +296,20 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // scope. Submission must be open.
   void EndRenderPass();
 
-  // Computes the static texture sign mode for the pixel shader modification
-  // (--vulkan_static_texture_signs): 1 if every texture binding of the shader
-  // is uniformly unsigned for this draw, 2 if uniformly signed, 0 if mixed or
-  // the feature is disabled (runtime sign branches). The signs are computed
-  // from the current fetch constant values, not the active texture bindings,
-  // because this is called before this draw's RequestTextures updates them.
-  uint32_t GetStaticTextureSignMode(const SpirvShader& pixel_shader) const;
+  // Computes the static texture sign words for the pixel shader modification
+  // (--vulkan_static_texture_signs): fills sign_words (indexed like
+  // texture_swizzled_signs system constants - one swizzled signs byte per
+  // texture fetch constant) from the current fetch constant values and returns
+  // true if every texture binding of the shader is statically encodable - all
+  // four components kSigned, or no kSigned component at all (unsigned, biased
+  // and gamma components are all emitted as explicit constant-driven code).
+  // Returns false if any binding mixes kSigned and non-kSigned components
+  // (runtime sign branches kept for the whole shader), or the feature is
+  // disabled. The signs are computed from the current fetch constant values,
+  // not the active texture bindings, because this is called before this
+  // draw's RequestTextures updates them.
+  bool GetStaticTextureSignWords(const SpirvShader& pixel_shader,
+                                 uint32_t (&sign_words)[8]) const;
 
   VkDescriptorSetLayout GetSingleTransientDescriptorLayout(
       SingleTransientDescriptorLayout transient_descriptor_layout) const {
