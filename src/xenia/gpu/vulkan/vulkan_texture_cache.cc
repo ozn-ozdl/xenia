@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdio>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -28,9 +29,11 @@
 #include "xenia/gpu/texture_info.h"
 #include "xenia/gpu/texture_util.h"
 #include "xenia/gpu/vulkan/deferred_command_buffer.h"
+#include "xenia/gpu/vulkan/native_metal_compute_stream.h"
 #include "xenia/gpu/vulkan/vulkan_command_processor.h"
 #include "xenia/ui/vulkan/ui_samplers.h"
 #include "xenia/ui/vulkan/vulkan_mem_alloc.h"
+#include "xenia/ui/vulkan/vulkan_metal_interop.h"
 #include "xenia/ui/vulkan/vulkan_util.h"
 
 DECLARE_bool(tiled_shared_memory);
@@ -92,6 +95,22 @@ DEFINE_bool(
     "per-texture "
     "source offsets to push constants.",
     "GPU");
+#if XE_PLATFORM_MAC
+DEFINE_bool(
+    vulkan_native_metal_loads, false,
+    "Experimental macOS path: dispatch eligible direct-image 32bpp texture "
+    "loads (k_8_8_8_8, single-level or base level, unscaled 2D) as native "
+    "Metal compute on the exported MTLCommandQueue instead of Vulkan compute "
+    "via MoltenVK. Runs only at quiescent points after prior-submission "
+    "completion waits (sync contract v1).",
+    "GPU");
+DEFINE_int32(vulkan_native_metal_loads_probe_index, -1,
+             "Debug: dump the destination image of the Nth direct-image "
+             "texture load (1-based, counted identically for both paths) to "
+             "/tmp/xenia_native_load_probe_{vulkan|metal}.bin for byte-exact "
+             "comparison.",
+             "GPU");
+#endif  // XE_PLATFORM_MAC
 
 namespace xe {
 namespace gpu {
@@ -723,6 +742,7 @@ void VulkanTextureCache::BeginFrame() {
         "upload_copy_regions={} upload_bytes={} upload_batch_flushes={} "
         "redundant_same_submission={} "
         "direct_image_load_dispatches={} direct_image_load_groups={} "
+        "native_metal_load_dispatches={} native_metal_load_bytes={} "
         "direct_materializations={} direct_materialized_bytes={} "
         "direct_materialize_formats_rgba8={} rgb10a2={} other={} "
         "direct_materialize_rejects_invalid={} unsupported_format={} "
@@ -738,6 +758,8 @@ void VulkanTextureCache::BeginFrame() {
         texture_upload_redundant_same_submission_this_frame(),
         texture_load_direct_image_dispatches_this_frame_,
         texture_load_direct_image_dispatch_groups_this_frame_,
+        command_processor_.native_metal_load_dispatches_this_frame(),
+        command_processor_.native_metal_load_bytes_this_frame(),
         direct_resolve_materializations_this_frame_,
         direct_resolve_materialized_bytes_this_frame_,
         direct_resolve_rgba8_attempts_this_frame_,
@@ -808,6 +830,11 @@ void VulkanTextureCache::BeginFrame() {
                    direct_resolve_storage_view_failures_this_frame_);
   XE_TRACE_COUNTER("tex_direct_descriptor_failures",
                    direct_resolve_descriptor_failures_this_frame_);
+  XE_TRACE_COUNTER("tex_native_metal_loads",
+                   command_processor_.native_metal_load_dispatches_this_frame());
+  XE_TRACE_COUNTER(
+      "tex_native_metal_load_bytes",
+      static_cast<int64_t>(command_processor_.native_metal_load_bytes_this_frame()));
   texture_load_dispatches_this_frame_ = 0;
   texture_load_dispatch_groups_this_frame_ = 0;
   texture_load_dispatches_by_shader_this_frame_.fill(0);
@@ -2664,6 +2691,29 @@ bool VulkanTextureCache::LoadTextureDataDirectImage(
   uint32_t level_height = std::max(height, UINT32_C(1));
   constexpr uint32_t level_depth = 1;
 
+#if XE_PLATFORM_MAC
+  // Probe counting must be identical for both paths - incremented once per
+  // direct-image load attempt regardless of which path serves it.
+  const bool probe_dump_requested =
+      cvars::vulkan_native_metal_loads_probe_index >= 0 &&
+      ++direct_image_probe_counter_ ==
+          uint32_t(cvars::vulkan_native_metal_loads_probe_index);
+  // Native Metal compute path (--vulkan_native_metal_loads). Tier 1 covers
+  // the R8G8B8A8 kernel only; raw_r32ui keeps the Vulkan dispatch.
+  if (!raw_r32ui && cvars::vulkan_native_metal_loads) {
+    if (LoadTextureDataDirectImageNative(vulkan_texture, texture_key,
+                                         guest_layout, width, height,
+                                         bytes_per_block)) {
+      if (probe_dump_requested) {
+        DumpDirectImageProbe(vulkan_texture, texture_key, level_width,
+                             level_height, true);
+      }
+      return true;
+    }
+    // Native path unavailable for this load - fall through to Vulkan.
+  }
+#endif
+
   const ui::vulkan::VulkanDevice* const vulkan_device =
       command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -2813,8 +2863,266 @@ bool VulkanTextureCache::LoadTextureDataDirectImage(
       dispatch_groups;
   ++texture_load_direct_image_dispatches_this_frame_;
   texture_load_direct_image_dispatch_groups_this_frame_ += dispatch_groups;
+#if XE_PLATFORM_MAC
+  if (probe_dump_requested) {
+    DumpDirectImageProbe(vulkan_texture, texture_key, level_width,
+                         level_height, false);
+  }
+#endif
   return true;
 }
+
+#if XE_PLATFORM_MAC
+bool VulkanTextureCache::LoadTextureDataDirectImageNative(
+    VulkanTexture& vulkan_texture, const TextureKey& texture_key,
+    const texture_util::TextureGuestLayout& guest_layout, uint32_t width,
+    uint32_t height, uint32_t bytes_per_block) {
+  ui::vulkan::VulkanMetalInterop* metal_interop =
+      command_processor_.metal_interop();
+  if (metal_interop == nullptr || !metal_interop->is_initialized()) {
+    return false;
+  }
+  if (!native_metal_stream_) {
+    auto stream = std::make_unique<NativeMetalComputeStream>();
+    if (!stream->Initialize(metal_interop->metal_device(),
+                            metal_interop->metal_command_queue())) {
+      XELOGE("Native Metal texture loads: stream initialization failed, "
+             "falling back to the Vulkan path");
+      return false;
+    }
+    native_metal_stream_ = std::move(stream);
+  }
+  NativeMetalComputeStream* stream = native_metal_stream_.get();
+  if (!stream->shared_memory_mtl_buffer()) {
+    static bool export_buffer_failure_logged = false;
+    void* mtl_buffer = ui::vulkan::VulkanMetalInterop::ExportBuffer(
+        *command_processor_.GetVulkanDevice(),
+        static_cast<VulkanSharedMemory&>(shared_memory()).buffer_memory());
+    if (mtl_buffer == nullptr || !stream->SetSharedMemoryMetalBuffer(mtl_buffer)) {
+      if (!export_buffer_failure_logged) {
+        XELOGE("Native Metal texture loads: shared memory MTLBuffer export "
+               "failed, falling back to the Vulkan path");
+        export_buffer_failure_logged = true;
+      }
+      return false;
+    }
+  }
+
+  const texture_util::TextureGuestLayout::Level& base_guest_layout =
+      guest_layout.base;
+  uint32_t level_width = std::max(width, UINT32_C(1));
+  uint32_t level_height = std::max(height, UINT32_C(1));
+
+  // Destination MTLTexture - exported once per image through the same raw
+  // RGBA view as the Vulkan storage image write (images are persistent).
+  VkImageView storage_view =
+      vulkan_texture.GetView(false, xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA, false);
+  if (storage_view == VK_NULL_HANDLE) {
+    static bool storage_view_failure_logged = false;
+    if (!storage_view_failure_logged) {
+      storage_view_failure_logged = true;
+      XELOGE("Native Metal loads: storage view null, falling back");
+    }
+    return false;
+  }
+  void* dest_mtl_texture = vulkan_texture.native_load_mtl_texture();
+  if (dest_mtl_texture == nullptr) {
+    dest_mtl_texture = ui::vulkan::VulkanMetalInterop::ExportTexture(
+        *command_processor_.GetVulkanDevice(), vulkan_texture.image(),
+        storage_view);
+    if (dest_mtl_texture == nullptr) {
+      static bool export_failure_logged = false;
+      if (!export_failure_logged) {
+        export_failure_logged = true;
+        XELOGE("Native Metal loads: MTLTexture export failed, falling back");
+      }
+      return false;
+    }
+    vulkan_texture.set_native_load_mtl_texture(dest_mtl_texture);
+  }
+
+  // Transition the texture image to a storage-write (GENERAL) layout; the
+  // transition to shader-read is done at the first sampling use - identical
+  // to the Vulkan path.
+  vulkan_texture.MarkAsUsed();
+  VulkanTexture::Usage old_usage =
+      vulkan_texture.SetUsage(VulkanTexture::Usage::kComputeWrite);
+  if (old_usage != VulkanTexture::Usage::kComputeWrite) {
+    VkPipelineStageFlags src_stage_mask, dst_stage_mask;
+    VkAccessFlags src_access_mask, dst_access_mask;
+    VkImageLayout old_layout, new_layout;
+    GetTextureUsageMasks(old_usage, src_stage_mask, src_access_mask,
+                         old_layout);
+    GetTextureUsageMasks(VulkanTexture::Usage::kComputeWrite, dst_stage_mask,
+                         dst_access_mask, new_layout);
+    command_processor_.PushImageMemoryBarrier(
+        VulkanCommandProcessor::BarrierProducer::kTextureCache,
+        vulkan_texture.image(),
+        ui::vulkan::util::InitializeSubresourceRange(), src_stage_mask,
+        dst_stage_mask, src_access_mask, dst_access_mask, old_layout,
+        new_layout);
+  }
+  VulkanSharedMemory& vulkan_shared_memory =
+      static_cast<VulkanSharedMemory&>(shared_memory());
+  vulkan_shared_memory.Use(VulkanSharedMemory::Usage::kRead);
+  command_processor_.SubmitBarriers(
+      true, VulkanCommandProcessor::BarrierSubmitSource::kTextureCache);
+
+  // Sync contract v1: run the native stream only at a quiescent point -
+  // submit all recorded commands (including the barriers above and any
+  // in-flight MoltenVK work mutating this memory) and CPU-wait for their
+  // completion before reading guest memory natively. Deferring GPU work past
+  // source mutation previously caused lighting corruption.
+  if (!command_processor_.AwaitQuiescenceForNativeMetal()) {
+    static bool quiescence_failure_logged = false;
+    if (!quiescence_failure_logged) {
+      quiescence_failure_logged = true;
+      XELOGE("Native Metal loads: quiescent wait failed, falling back");
+    }
+    return false;
+  }
+
+  // Dispatch geometry: identical to the buffer path's level 0 (32bpb: 8
+  // blocks per thread along X, 32 rows per group along Y).
+  const LoadShaderInfo& load_shader_info =
+      GetLoadShaderInfo(kLoadShaderIndex32bpb);
+  uint32_t guest_x_blocks_per_group_log2 =
+      load_shader_info.GetGuestXBlocksPerGroupLog2();
+  uint32_t group_count_x =
+      (level_width + ((UINT32_C(1) << guest_x_blocks_per_group_log2) - 1)) >>
+      guest_x_blocks_per_group_log2;
+  uint32_t group_count_y =
+      (level_height + ((UINT32_C(1) << kLoadGuestYBlocksPerGroupLog2) - 1)) >>
+      kLoadGuestYBlocksPerGroupLog2;
+
+  LoadConstants load_constants;
+  load_constants.is_tiled_3d_endian_scale =
+      uint32_t(texture_key.tiled) | (uint32_t(0) << 1) |
+      (uint32_t(texture_key.endianness) << 2) | (uint32_t(1) << 4) |
+      (uint32_t(1) << 7);
+  // The native path has no source descriptor offset, so the base page byte
+  // offset goes into guest_offset (added to the translated block address by
+  // the kernel, like the Vulkan path's push constant addition).
+  load_constants.guest_offset = texture_key.base_page << 12;
+  load_constants.guest_pitch_aligned =
+      base_guest_layout.row_pitch_bytes / bytes_per_block;
+  load_constants.guest_z_stride_block_rows_aligned =
+      base_guest_layout.z_slice_stride_block_rows;
+  load_constants.size_blocks[0] = level_width;
+  load_constants.size_blocks[1] = level_height;
+  load_constants.size_blocks[2] = 1;
+  load_constants.host_offset = 0;   // Unused by the image store kernel.
+  load_constants.host_pitch = 0;    // Unused by the image store kernel.
+  load_constants.height_texels = level_height;
+
+  NativeMetalLoadPushConstants native_load_constants;
+  static_assert(sizeof(native_load_constants) == sizeof(load_constants));
+  static_assert(
+      offsetof(NativeMetalLoadPushConstants, is_tiled_3d_endian_scale) ==
+      offsetof(LoadConstants, is_tiled_3d_endian_scale));
+  static_assert(offsetof(NativeMetalLoadPushConstants, size_blocks) ==
+                offsetof(LoadConstants, size_blocks));
+  static_assert(offsetof(NativeMetalLoadPushConstants, host_offset) ==
+                offsetof(LoadConstants, host_offset));
+  static_assert(offsetof(NativeMetalLoadPushConstants, height_texels) ==
+                offsetof(LoadConstants, height_texels));
+  std::memcpy(&native_load_constants, &load_constants,
+              sizeof(native_load_constants));
+
+  if (!stream->DispatchTextureLoad32bpbDirectImage(
+          dest_mtl_texture, native_load_constants, group_count_x,
+          group_count_y)) {
+    static bool dispatch_failure_logged = false;
+    if (!dispatch_failure_logged) {
+      dispatch_failure_logged = true;
+      XELOGE("Native Metal loads: dispatch failed, falling back");
+    }
+    return false;
+  }
+  static bool first_native_dispatch_logged = false;
+  if (!first_native_dispatch_logged) {
+    first_native_dispatch_logged = true;
+    XELOGI(
+        "Native Metal loads: first dispatch groups={}x{} size_blocks={}x{} "
+        "tiled={} endian={} guest_offset={:X} pitch_blocks={}",
+        group_count_x, group_count_y, level_width, level_height,
+        uint32_t(texture_key.tiled), uint32_t(texture_key.endianness),
+        load_constants.guest_offset, load_constants.guest_pitch_aligned);
+  }
+
+  uint64_t dispatch_groups =
+      uint64_t(group_count_x) * group_count_y;
+  ++texture_load_dispatches_this_frame_;
+  ++texture_load_dispatches_by_shader_this_frame_[kLoadShaderIndex32bpb];
+  texture_load_dispatch_groups_this_frame_ += dispatch_groups;
+  texture_load_dispatch_groups_by_shader_this_frame_[kLoadShaderIndex32bpb] +=
+      dispatch_groups;
+  ++texture_load_direct_image_dispatches_this_frame_;
+  texture_load_direct_image_dispatch_groups_this_frame_ += dispatch_groups;
+  command_processor_.OnNativeMetalTextureLoad(uint64_t(level_width) *
+                                              level_height *
+                                              bytes_per_block);
+  return true;
+}
+
+void VulkanTextureCache::DumpDirectImageProbe(const VulkanTexture& vulkan_texture,
+                                              const TextureKey& texture_key,
+                                              uint32_t width, uint32_t height,
+                                              bool native) {
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const uint32_t size = width * 4 * height;
+  VkBufferCreateInfo buffer_create_info = {};
+  buffer_create_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  buffer_create_info.size = size;
+  buffer_create_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  VmaAllocationCreateInfo allocation_create_info = {};
+  allocation_create_info.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
+  allocation_create_info.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+  VkBuffer buffer;
+  VmaAllocation allocation;
+  VmaAllocationInfo allocation_info = {};
+  if (vmaCreateBuffer(vma_allocator_, &buffer_create_info,
+                      &allocation_create_info, &buffer, &allocation,
+                      &allocation_info) != VK_SUCCESS ||
+      allocation_info.pMappedData == nullptr) {
+    XELOGE("Native Metal loads probe: failed to allocate the readback buffer");
+    vmaDestroyBuffer(vma_allocator_, buffer, allocation);
+    return;
+  }
+
+  DeferredCommandBuffer& command_buffer =
+      command_processor_.deferred_command_buffer();
+  VkBufferImageCopy region = {};
+  region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  region.imageSubresource.layerCount = 1;
+  region.imageExtent = {width, height, 1};
+  command_buffer.CmdVkCopyImageToBuffer(vulkan_texture.image(),
+                                        VK_IMAGE_LAYOUT_GENERAL, buffer, 1,
+                                        &region);
+  // Submit the copy and CPU-wait for its completion (also resumes recording
+  // for whatever follows).
+  command_processor_.AwaitQuiescenceForNativeMetal();
+  const char* path =
+      native ? "/tmp/xenia_native_load_probe_metal.bin"
+             : "/tmp/xenia_native_load_probe_vulkan.bin";
+  FILE* file = fopen(path, "wb");
+  bool written = false;
+  if (file != nullptr) {
+    written = fwrite(allocation_info.pMappedData, 1, size, file) == size &&
+              fflush(file) == 0;
+    fclose(file);
+  }
+  XELOGI(
+      "Native Metal loads probe: {} {}x{} dumped to {} ({}) base_page={:05X} "
+      "tiled={} endian={}",
+      native ? "METAL" : "VULKAN", width, height, path,
+      written ? "ok" : "WRITE FAILED", texture_key.base_page,
+      uint32_t(texture_key.tiled), uint32_t(texture_key.endianness));
+  vmaDestroyBuffer(vma_allocator_, buffer, allocation);
+}
+#endif  // XE_PLATFORM_MAC
 
 void VulkanTextureCache::UpdateTextureBindingsImpl(
     uint32_t fetch_constant_mask) {

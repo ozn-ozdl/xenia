@@ -51,6 +51,7 @@ DECLARE_uint32(readback_resolve_fast_max_bytes_per_frame);
 DECLARE_uint32(readback_resolve_fast_max_copies_per_frame);
 DECLARE_uint32(readback_resolve_fast_max_size);
 DECLARE_bool(readback_resolve_fast_submit_on_swap);
+DECLARE_bool(vulkan_native_metal_loads);
 DECLARE_bool(vulkan_native_metal_uploads);
 DECLARE_bool(vulkan_native_metal_resolves);
 DECLARE_bool(vulkan_native_metal_presentation);
@@ -223,6 +224,7 @@ bool VulkanCommandProcessor::SetupContext() {
 
   if (cvars::vulkan_native_metal_uploads ||
       cvars::vulkan_native_metal_resolves ||
+      cvars::vulkan_native_metal_loads ||
       cvars::vulkan_native_metal_presentation) {
     metal_interop_ =
         std::make_unique<ui::vulkan::VulkanMetalInterop>(vulkan_device);
@@ -4609,12 +4611,17 @@ void VulkanCommandProcessor::CheckSubmissionCompletionAndDeviceLoss(
   ReclaimTransientResources();
 }
 
+bool VulkanCommandProcessor::AwaitQuiescenceForNativeMetal() {
+  // Submit the open submission (if any) and CPU-wait for its completion.
+  CheckSubmissionCompletionAndDeviceLoss(GetCurrentSubmission());
+  return BeginSubmission(true);
+}
+
 bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
   XE_TRACE_SCOPED("gpu", "BeginSubmission");
-
   if (device_lost_) {
     return false;
   }
@@ -4827,6 +4834,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
           "pipeline_barrier_calls={} pipeline_barriers={} "
           "pipeline_barrier_entries={} "
           "buffer_memory_barriers={} image_memory_barriers={} "
+          "native_metal_load_dispatches={} native_metal_load_bytes={} "
           "copy_buffer_gamma_ramp={} "
           "copy_buffer_memexport={} copy_buffer_readback_resolve={} "
           "copy_buffer_fast_readback={}",
@@ -4859,6 +4867,8 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
           pipeline_barrier_calls_this_frame_, pipeline_barriers_this_frame_,
           pipeline_barrier_entries_this_frame_,
           buffer_memory_barriers_this_frame_, image_memory_barriers_this_frame_,
+          native_metal_load_dispatches_this_frame_,
+          native_metal_load_bytes_this_frame_,
           copy_buffer_gamma_ramp_this_frame_, copy_buffer_memexport_this_frame_,
           copy_buffer_readback_resolve_this_frame_,
           copy_buffer_fast_readback_this_frame_);
@@ -5005,6 +5015,8 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     pipeline_barrier_calls_this_frame_ = 0;
     pipeline_barriers_this_frame_ = 0;
     pipeline_barrier_entries_this_frame_ = 0;
+    native_metal_load_dispatches_this_frame_ = 0;
+    native_metal_load_bytes_this_frame_ = 0;
     last_barrier_ended_render_pass_ = VK_NULL_HANDLE;
     last_barrier_ended_framebuffer_ = nullptr;
     render_pass_barrier_ends_by_source_this_frame_.fill(0);

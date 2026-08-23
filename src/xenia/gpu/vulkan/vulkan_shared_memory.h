@@ -56,6 +56,12 @@ class VulkanSharedMemory : public SharedMemory {
 
   VkBuffer buffer() const { return buffer_; }
 
+  // Backing device memory of the buffer (the first allocation for non-sparse).
+  // Needed for VK_EXT_metal_objects Metal buffer export.
+  VkDeviceMemory buffer_memory() const {
+    return buffer_memory_.empty() ? VK_NULL_HANDLE : buffer_memory_.front();
+  }
+
   // Returns true if any downloads were submitted to the command processor.
   bool InitializeTraceSubmitDownloads();
   void InitializeTraceCompleteDownloads();

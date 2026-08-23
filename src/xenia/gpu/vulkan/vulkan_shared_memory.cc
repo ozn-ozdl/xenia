@@ -23,6 +23,7 @@
 #include "xenia/ui/vulkan/vulkan_util.h"
 
 DECLARE_bool(gpu_allow_invalid_upload_range);
+DECLARE_bool(vulkan_native_metal_loads);
 DECLARE_bool(vulkan_native_metal_uploads);
 
 DEFINE_bool(vulkan_sparse_shared_memory, true,
@@ -63,7 +64,8 @@ bool VulkanSharedMemory::Initialize() {
   const VkDevice device = vulkan_device->device();
 #if XE_PLATFORM_MAC
   const bool native_metal_uploads =
-      cvars::vulkan_native_metal_uploads &&
+      (cvars::vulkan_native_metal_uploads ||
+       cvars::vulkan_native_metal_loads) &&
       vulkan_device->extensions().ext_EXT_metal_objects;
 #endif
 
@@ -429,7 +431,8 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(
   memory_allocate_info.memoryTypeIndex = buffer_memory_type_;
 #if XE_PLATFORM_MAC
   VkExportMetalObjectCreateInfoEXT memory_metal_export_create_info;
-  if (cvars::vulkan_native_metal_uploads &&
+  if ((cvars::vulkan_native_metal_uploads ||
+       cvars::vulkan_native_metal_loads) &&
       vulkan_device->extensions().ext_EXT_metal_objects) {
     memory_allocate_info.pNext = &memory_metal_export_create_info;
     memory_metal_export_create_info.sType =

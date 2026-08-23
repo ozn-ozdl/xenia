@@ -18,6 +18,7 @@
 
 #include "xenia/base/hash.h"
 #include "xenia/gpu/texture_cache.h"
+#include "xenia/gpu/vulkan/native_metal_compute_stream.h"
 #include "xenia/gpu/vulkan/vulkan_shader.h"
 #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
 #include "xenia/ui/vulkan/vulkan_mem_alloc.h"
@@ -317,6 +318,17 @@ class VulkanTextureCache final : public TextureCache {
                         bool is_array = true);
     VkImageView GetDirectResolveRawStorageView();
 
+    // Cached id<MTLTexture> (void*) exported via VK_EXT_metal_objects for the
+    // native Metal texture-load path. The handle is owned by the VkImage's
+    // MoltenVK bookkeeping and stays valid while image() is alive; images are
+    // persistent, so it's exported once and never invalidated.
+    void* native_load_mtl_texture() const {
+      return native_load_mtl_texture_;
+    }
+    void set_native_load_mtl_texture(void* mtl_texture) {
+      native_load_mtl_texture_ = mtl_texture;
+    }
+
     // For 3D textures sampled as 2D - creates a 2D copy of slice 0.
     VkImageView GetOrCreate3DAs2DImageView(bool is_signed,
                                            uint32_t host_swizzle);
@@ -382,6 +394,7 @@ class VulkanTextureCache final : public TextureCache {
 
     std::unordered_map<ViewKey, VkImageView, ViewKey::Hasher> views_;
     VkImageView direct_resolve_raw_storage_view_ = VK_NULL_HANDLE;
+    void* native_load_mtl_texture_ = nullptr;
 
     // For 3D textures sampled as 2D - cached 2D texture loaded from slice 0.
     // Uses a modified key (depth=1) with 3D tiling to read from guest memory.
@@ -400,6 +413,24 @@ class VulkanTextureCache final : public TextureCache {
       VulkanTexture& vulkan_texture, const TextureKey& texture_key,
       const texture_util::TextureGuestLayout& guest_layout, uint32_t width,
       uint32_t height, uint32_t bytes_per_block, bool raw_r32ui = false);
+
+  // Native Metal compute variant of LoadTextureDataDirectImage (macOS,
+  // --vulkan_native_metal_loads): performs the same layout transition, waits
+  // for prior submissions to complete (sync contract v1 - quiescent point),
+  // dispatches xe_texture_load_32bpb_direct_image on the exported
+  // MTLCommandQueue, and blocks until completion. Returns false if the native
+  // path is unavailable for this load (caller falls back to the Vulkan
+  // dispatch). raw_r32ui loads are not supported natively in Tier 1.
+  bool LoadTextureDataDirectImageNative(
+      VulkanTexture& vulkan_texture, const TextureKey& texture_key,
+      const texture_util::TextureGuestLayout& guest_layout, uint32_t width,
+      uint32_t height, uint32_t bytes_per_block);
+  // --vulkan_native_metal_loads_probe_index support: copies the destination
+  // image to a host-visible buffer and dumps it to /tmp for byte-exact A/B
+  // comparison between the Vulkan and native Metal paths.
+  void DumpDirectImageProbe(const VulkanTexture& vulkan_texture,
+                            const TextureKey& texture_key, uint32_t width,
+                            uint32_t height, bool native);
 
   struct VulkanTextureBinding {
     VkImageView image_view_unsigned;
@@ -552,7 +583,14 @@ class VulkanTextureCache final : public TextureCache {
   std::array<uint64_t, kLoadShaderCount>
       texture_load_dispatch_groups_by_shader_this_frame_{};
   uint32_t texture_load_direct_image_dispatches_this_frame_ = 0;
-  uint64_t texture_load_direct_image_dispatch_groups_this_frame_ = 0;  uint32_t texture_upload_copy_commands_this_frame_ = 0;
+  uint64_t texture_load_direct_image_dispatch_groups_this_frame_ = 0;
+  // Native Metal compute stream (--vulkan_native_metal_loads), created lazily
+  // on the first eligible load; null when unavailable.
+  std::unique_ptr<NativeMetalComputeStream> native_metal_stream_;
+  // Lifetime count of direct-image load attempts (both paths), for
+  // --vulkan_native_metal_loads_probe_index.
+  uint32_t direct_image_probe_counter_ = 0;
+  uint32_t texture_upload_copy_commands_this_frame_ = 0;
   uint32_t texture_upload_copy_regions_this_frame_ = 0;
   uint64_t texture_upload_bytes_this_frame_ = 0;
   uint32_t texture_upload_batch_flushes_this_frame_ = 0;

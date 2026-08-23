@@ -171,6 +171,30 @@ class VulkanCommandProcessor final : public CommandProcessor {
   uint64_t GetCurrentSubmission() const {
     return completion_timeline_.GetUpcomingSubmission();
   }
+
+  // Metal interop (VK_EXT_metal_objects exports), initialized when any
+  // vulkan_native_metal_* cvar is enabled; null otherwise.
+  ui::vulkan::VulkanMetalInterop* metal_interop() const {
+    return metal_interop_.get();
+  }
+  // Native Metal texture-load accounting for VulkanFrameCounters.
+  void OnNativeMetalTextureLoad(uint64_t bytes) {
+    ++native_metal_load_dispatches_this_frame_;
+    native_metal_load_bytes_this_frame_ += bytes;
+  }
+  uint32_t native_metal_load_dispatches_this_frame() const {
+    return native_metal_load_dispatches_this_frame_;
+  }
+  uint64_t native_metal_load_bytes_this_frame() const {
+    return native_metal_load_bytes_this_frame_;
+  }
+  // Quiescent point for native Metal compute streams
+  // (--vulkan_native_metal_loads, sync contract v1): submits everything
+  // recorded in the currently open submission (if any) and CPU-waits until it
+  // completes, so no in-flight MoltenVK work can mutate memory concurrently
+  // with natively dispatched work; then resumes recording. Returns false if a
+  // new submission couldn't be opened.
+  bool AwaitQuiescenceForNativeMetal();
   uint64_t GetCompletedSubmission() const {
     return completion_timeline_.GetCompletedSubmissionFromLastUpdate();
   }
@@ -880,6 +904,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
   // pipeline_barrier_calls to see whether flushes actually carry multiple
   // entries (coalescing headroom).
   uint32_t pipeline_barrier_entries_this_frame_ = 0;
+  // Native Metal compute texture loads (--vulkan_native_metal_loads A/B):
+  // dispatches that bypassed MoltenVK recording, and guest bytes detiled.
+  uint32_t native_metal_load_dispatches_this_frame_ = 0;
+  uint64_t native_metal_load_bytes_this_frame_ = 0;
   bool current_render_pass_in_direct_resolve_subpass_ = false;
   // vulkan_gpu_shader_labels: hashes of the most recently configured draw's
   // shaders (for render pass label attribution), and whether an open debug
