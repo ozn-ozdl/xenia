@@ -28,6 +28,7 @@
 #include "xenia/emulator.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
+#include "xenia/base/string_util.h"
 #include "xenia/gpu/packet_disassembler.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/shader.h"
@@ -2055,6 +2056,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 
         deferred_command_buffer_.CmdVkEndRenderPass();
         current_render_pass_ = VK_NULL_HANDLE;
+        render_pass_shader_label_open_ = false;
 
         // Insert the release barrier.
         PushImageMemoryBarrier(
@@ -2388,7 +2390,7 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
 void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
     VkRenderPass render_pass,
     const VulkanRenderTargetCache::Framebuffer* framebuffer,
-    bool has_direct_resolve_subpass) {
+    bool has_direct_resolve_subpass, bool from_draw) {
   XE_TRACE_SCOPED("gpu", "EnterRenderPass");
   if (render_target_cache_) {
     render_target_cache_->FlushDirectResolveBatch();
@@ -2403,6 +2405,10 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
     if (current_render_pass_has_direct_resolve_subpass_ &&
         !current_render_pass_in_direct_resolve_subpass_) {
       deferred_command_buffer_.CmdVkNextSubpass(VK_SUBPASS_CONTENTS_INLINE);
+    }
+    if (render_pass_shader_label_open_) {
+      deferred_command_buffer_.CmdVkEndDebugUtilsLabelEXT();
+      render_pass_shader_label_open_ = false;
     }
     deferred_command_buffer_.CmdVkEndRenderPass();
     ++render_pass_ends_this_frame_;
@@ -2435,6 +2441,28 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
   render_pass_begin_info.renderArea.extent = framebuffer->host_extent;
   render_pass_begin_info.clearValueCount = 0;
   render_pass_begin_info.pClearValues = nullptr;
+  // Attribute this render pass (and thus its Metal render encoder segment) to
+  // the shaders of the draw that triggered it (vulkan_gpu_shader_labels).
+  // Only actual draw passes get a label - clears/transfers keep no label so
+  // they can't be misattributed to the previous draw's shaders.
+  if (cvars::vulkan_gpu_shader_labels && from_draw && draw_label_vertex_hash_) {
+    deferred_command_buffer_.CmdVkBeginDebugUtilsLabelEXT(
+        fmt::format("vs_{:016X} ps_{:016X} RenderPass", draw_label_vertex_hash_,
+                    draw_label_pixel_hash_)
+            .c_str());
+    render_pass_shader_label_open_ = true;
+  }
+  // Ordinal shader attribution (vulkan_gpu_shader_labels): record the ordered
+  // pass-begin sequence so the trace analysis can map the kth render encoder
+  // of a frame to the kth entry. Draw passes carry their shader hashes; other
+  // passes (clears, transfers) are sentinels.
+  if (cvars::vulkan_gpu_shader_labels) {
+    ShaderPassOrderEntry& order_entry =
+        shader_pass_order_this_frame_.emplace_back();
+    order_entry.from_draw = from_draw;
+    order_entry.vertex_hash = from_draw ? draw_label_vertex_hash_ : 0;
+    order_entry.pixel_hash = from_draw ? draw_label_pixel_hash_ : 0;
+  }
   deferred_command_buffer_.CmdVkBeginRenderPass(&render_pass_begin_info,
                                                 VK_SUBPASS_CONTENTS_INLINE);
   ++render_pass_begins_this_frame_;
@@ -2459,6 +2487,10 @@ void VulkanCommandProcessor::EndRenderPass() {
   if (current_render_pass_has_direct_resolve_subpass_ &&
       !current_render_pass_in_direct_resolve_subpass_) {
     deferred_command_buffer_.CmdVkNextSubpass(VK_SUBPASS_CONTENTS_INLINE);
+  }
+  if (render_pass_shader_label_open_) {
+    deferred_command_buffer_.CmdVkEndDebugUtilsLabelEXT();
+    render_pass_shader_label_open_ = false;
   }
   deferred_command_buffer_.CmdVkEndRenderPass();
   ++render_pass_ends_this_frame_;
@@ -3057,6 +3089,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
           render_target_cache_->last_update_render_pass_key(), &pipeline)) {
     return false;
   }
+  // Remember the shaders of this draw for render pass label attribution
+  // (vulkan_gpu_shader_labels) - the pass is entered later in this function.
+  if (cvars::vulkan_gpu_shader_labels) {
+    draw_label_vertex_hash_ = vertex_shader_translation->shader().ucode_data_hash();
+    draw_label_pixel_hash_ =
+        pixel_shader_translation
+            ? pixel_shader_translation->shader().ucode_data_hash()
+            : 0;
+  }
 
   VkPipeline current_pipeline =
       pipeline->pipeline.load(std::memory_order_acquire);
@@ -3348,7 +3389,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
       render_target_cache_->last_update_render_pass(),
       render_target_cache_->last_update_framebuffer(),
       render_target_cache_->last_update_render_pass_key()
-          .direct_resolve_subpass);
+          .direct_resolve_subpass,
+      true);
 
   // Draw.
   if (primitive_processing_result.index_buffer_type ==
@@ -4435,6 +4477,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     dynamic_stencil_reference_back_update_needed_ = true;
     current_render_pass_ = VK_NULL_HANDLE;
     current_framebuffer_ = nullptr;
+    render_pass_shader_label_open_ = false;
     current_guest_graphics_pipeline_ = VK_NULL_HANDLE;
     current_external_graphics_pipeline_ = VK_NULL_HANDLE;
     current_external_compute_pipeline_ = VK_NULL_HANDLE;
@@ -4717,6 +4760,31 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     XE_TRACE_COUNTER("vk_image_memory_barriers",
                      image_memory_barriers_this_frame_);
     render_pass_begins_this_frame_ = 0;
+    // Ordinal shader attribution (vulkan_gpu_shader_labels): dump the ordered
+    // pass-begin sequence every frame so a trace capture can be correlated
+    // with it (the kth entry is the kth render encoder of the frame).
+    if (cvars::vulkan_gpu_shader_labels) {
+      if (!shader_pass_order_this_frame_.empty()) {
+        std::string order_string;
+        order_string.reserve(shader_pass_order_this_frame_.size() * 36);
+        for (const ShaderPassOrderEntry& order_entry :
+             shader_pass_order_this_frame_) {
+          if (!order_string.empty()) {
+            order_string += ',';
+          }
+          if (order_entry.from_draw) {
+            order_string += fmt::format("{:016X}:{:016X}",
+                                        order_entry.vertex_hash,
+                                        order_entry.pixel_hash);
+          } else {
+            order_string += 'c';
+          }
+        }
+        XELOGI("VulkanShaderPassOrder count={} entries={}",
+               shader_pass_order_this_frame_.size(), order_string);
+      }
+      shader_pass_order_this_frame_.clear();
+    }
     render_pass_reuses_this_frame_ = 0;
     render_pass_ends_this_frame_ = 0;
     render_pass_switch_ends_this_frame_ = 0;

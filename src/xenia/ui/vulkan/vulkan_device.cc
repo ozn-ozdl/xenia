@@ -776,6 +776,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (device->extensions_.ext_KHR_swapchain) {
 #include "xenia/ui/vulkan/functions/device_khr_swapchain.inc"
   }
+  if (device->vulkan_instance()->extensions().ext_EXT_debug_utils) {
+#include "xenia/ui/vulkan/functions/device_ext_debug_utils.inc"
+  }
 #if XE_PLATFORM_MAC
   if (device->extensions_.ext_EXT_metal_objects) {
 #include "xenia/ui/vulkan/functions/device_ext_metal_objects.inc"

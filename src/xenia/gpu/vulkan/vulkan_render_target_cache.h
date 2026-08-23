@@ -45,6 +45,22 @@ struct DirectResolveFast32bppConstants {
   uint32_t height;
 };
 
+// Push constants for the rectangular compute clear of a host render target
+// color image through a raw storage image view (R32_UINT for 32-bit-per-texel
+// host formats, RG32_UINT for 64-bit-per-texel ones - the second word is zero
+// and ignored by the 32-bit variant).
+struct RtClearRectConstants {
+  // Bits 0..15: rectangle X offset in host pixels.
+  // Bits 16..31: rectangle Y offset in host pixels.
+  uint32_t rect_offset;
+  // Bits 0..15: rectangle width in host pixels.
+  // Bits 16..31: rectangle height in host pixels.
+  uint32_t rect_size;
+  // The guest-format-packed clear words.
+  uint32_t clear_value_0;
+  uint32_t clear_value_1;
+};
+
 class VulkanCommandProcessor;
 
 class VulkanRenderTargetCache final : public RenderTargetCache {
@@ -339,6 +355,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   VkPipeline resolve_direct_depth_fast_32bpp_1xmsaa_pipeline_ = VK_NULL_HANDLE;
   VkPipeline resolve_direct_depth_fast_32bpp_msaa_pipeline_ = VK_NULL_HANDLE;
   VkPipeline resolve_direct_depth_fast_32bpp_4xmsaa_pipeline_ = VK_NULL_HANDLE;
+  // Rectangular compute clear of a color render target through a raw storage
+  // view (vulkan_direct_fbo_clear_compute_rect).
+  VkPipelineLayout rt_clear_rect_pipeline_layout_ = VK_NULL_HANDLE;
+  VkPipeline rt_clear_rect_r32ui_pipeline_ = VK_NULL_HANDLE;
+  VkPipeline rt_clear_rect_rg32ui_pipeline_ = VK_NULL_HANDLE;
+  bool rt_clear_rect_storage_supported_ = false;
   enum class DirectResolveRenderPipeline : uint32_t {
     kInput1x,
     kCount,
@@ -421,7 +443,21 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                  ? view_color_transfer_separate_
                  : view_depth_color_;
     }
-    VkDescriptorSet GetDescriptorSetTransferSource() const {
+    // R32_UINT (32-bit-per-texel) and RG32_UINT (64-bit-per-texel) storage
+    // image views for the rectangular compute clear, created lazily; requires
+    // the image to have been created with
+    // VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT and VK_IMAGE_USAGE_STORAGE_BIT (done
+    // when vulkan_direct_fbo_clear_compute_rect is enabled). Returns
+    // VK_NULL_HANDLE if the view could not be created.
+    VkImageView GetStorageR32uiView();
+    VkImageView GetStorageRG32uiView();
+
+   private:
+    // Shared lazy creation backing both storage view getters.
+    VkImageView GetStorageFormatView(VkFormat format,
+                                     VkImageView& view_member);
+
+   public:    VkDescriptorSet GetDescriptorSetTransferSource() const {
       ui::vulkan::SingleLayoutDescriptorSetPool& descriptor_set_pool =
           key().is_depth
               ? *render_target_cache_.descriptor_set_pool_sampled_image_x2_
@@ -483,6 +519,10 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     VkImageView view_depth_stencil_;
     VkImageView view_stencil_;
     VkImageView view_color_transfer_separate_;
+    // Lazy R32_UINT / RG32_UINT storage views for the rectangular compute
+    // clear.
+    VkImageView view_storage_r32ui_ = VK_NULL_HANDLE;
+    VkImageView view_storage_rg32ui_ = VK_NULL_HANDLE;
 
     // 2 sampled images for depth / stencil, 1 sampled image for color.
     size_t descriptor_set_index_transfer_source_;
@@ -495,6 +535,25 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     // Temporary storage for indices in operations like transfers and dumps.
     uint32_t temporary_sort_index_ = 0;
   };
+
+  // Clears exactly the guest clear rectangle of a color render target with a
+  // compute dispatch writing the packed guest-format clear word through the
+  // render target's R32_UINT storage view
+  // (--vulkan_direct_fbo_clear_compute_rect). The render target must have just
+  // been sampled by a successful direct color resolve (so it is in the compute
+  // shader-read state), and there must be no depth clear or ownership-transfer
+  // draws associated with this resolve. Returns false (leaving the state
+  // unchanged, falling back to the render pass clear) if unsupported.
+  bool TryClearRenderTargetComputeRect(
+      VulkanRenderTarget& render_target,
+      const Transfer::Rectangle& clear_rectangle, uint64_t clear_value);
+
+  // Returns the host texel byte size (4 or 8) if the color format's clear
+  // words can be written through a raw R32_UINT / RG32_UINT storage view,
+  // or 0 if unsupported (--vulkan_direct_fbo_clear_compute_rect support
+  // classification shared by the clear path and the resolve layout choice).
+  uint32_t GetComputeRectClearColorTexelBytes(
+      xenos::ColorRenderTargetFormat format) const;
 
   struct FramebufferKey {
     RenderPassKey render_pass_key;
@@ -1077,6 +1136,16 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   uint32_t direct_resolve_clear_outside_render_pass_rejected_mismatch_this_frame_ = 0;
   uint32_t direct_resolve_clear_outside_render_pass_rejected_transfers_this_frame_ = 0;
   uint32_t direct_resolve_clear_outside_render_pass_rejected_partial_this_frame_ = 0;
+  // Rectangular compute clear of the render target after a direct color
+  // resolve (vulkan_direct_fbo_clear_compute_rect).
+  uint32_t direct_resolve_clear_compute_this_frame_ = 0;
+  uint32_t direct_resolve_clear_compute_candidates_this_frame_ = 0;
+  // Why eligible candidates were rejected (MSAA count, unsupported host
+  // format texel size, storage view or descriptor allocation failure).
+  uint32_t direct_resolve_clear_compute_rejected_msaa_this_frame_ = 0;
+  uint32_t direct_resolve_clear_compute_rejected_format_this_frame_ = 0;
+  uint32_t direct_resolve_clear_compute_rejected_view_this_frame_ = 0;
+  uint32_t direct_resolve_clear_compute_rejected_descriptor_this_frame_ = 0;
   uint32_t direct_resolve_source_current_attachment_dispatches_this_frame_ = 0;
   uint32_t direct_resolve_source_active_attachment_dispatches_this_frame_ = 0;
   uint32_t direct_resolve_in_render_pass_dispatches_this_frame_ = 0;

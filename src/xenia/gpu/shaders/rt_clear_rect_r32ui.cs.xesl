@@ -1,0 +1,66 @@
+/**
+ ******************************************************************************
+ * Xenia : Xbox 360 Emulator Research Project                                 *
+ ******************************************************************************
+ * Copyright 2026. Released under the BSD license - see LICENSE in the root.  *
+ ******************************************************************************
+ */
+
+// Rectangular compute clear for host render target color images.
+//
+// vkCmdClearColorImage can only clear whole images, but render target images
+// are allocated at the full EDRAM column extent while guest resolve clears
+// cover only a sub-rectangle of visible pixels, so whole-image clears would
+// touch pixels outside the guest clear rectangle. This kernel clears exactly
+// the requested rectangle by writing through an R32_UINT storage view of the
+// render target image (the same raw-word mechanism as the RGB10A2 direct FBO
+// resolve materialization): the low 32 bits of the guest RB_COLOR_CLEAR /
+// RB_COLOR_CLEAR_LO pair are already packed in the guest render target format,
+// whose bit layout matches the host format for the supported 32-bit-per-texel
+// formats (8_8_8_8 -> R8G8B8A8_UNORM, 2_10_10_10 -> A8B8G8R8_UNORM_PACK32,
+// 32_FLOAT -> R32_SFLOAT), so no repacking or endian conversion is needed.
+//
+// Eligibility (1x MSAA single-sample image, 4-byte host texel format, storage
+// view availability) is enforced on the CPU side; every other case keeps the
+// render pass + vkCmdClearAttachments fallback.
+
+#include "pixel_formats.xesli"
+
+push_const_begin_xe(b0, space0)
+  // Bits 0..15: rectangle X offset in host pixels.
+  // Bits 16..31: rectangle Y offset in host pixels.
+  uint xe_rt_clear_rect_offset;
+  // Bits 0..15: rectangle width in host pixels.
+  // Bits 16..31: rectangle height in host pixels.
+  uint xe_rt_clear_rect_size;
+  // The guest-format-packed 32-bit clear value.
+  uint xe_rt_clear_value;
+push_const_end_xe
+
+#define LOCAL_SIZE_X_XE 8
+#define LOCAL_SIZE_Y_XE 8
+#define LOCAL_SIZE_Z_XE 1
+entry_bindings_begin_compute_xe
+  push_const_binding_xe(buffer(0))
+  entry_binding_next_xe
+  image_wo_xe(image_2d_uint_xe, image_format_r32ui_xe, xe_rt_clear_dest_image,
+              set=0, binding=0, u0, space0, texture(1))
+entry_bindings_end_inputs_begin_compute_xe
+  entry_in_global_thread_id_xe
+entry_inputs_end_code_begin_compute_xe
+{
+  uint rect_offset = push_const_xe(xe_rt_clear_rect_offset);
+  uint rect_size = push_const_xe(xe_rt_clear_rect_size);
+  uint2_xe local_pixel = in_global_thread_id_xe.xy;
+  dont_flatten_xe
+  if (any(greater_than_equal_xe(
+          local_pixel,
+          uint2_xe(rect_size & 0xFFFFu, rect_size >> 16u)))) {
+    return;
+  }
+  uint2_xe dest_pixel =
+      uint2_xe(rect_offset & 0xFFFFu, rect_offset >> 16u) + local_pixel;
+  image_store_2d_r32ui_xe(xe_rt_clear_dest_image, dest_pixel,
+                          push_const_xe(xe_rt_clear_value));
+}
+entry_code_end_compute_xe

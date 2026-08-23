@@ -283,7 +283,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
   void SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       VkRenderPass render_pass,
       const VulkanRenderTargetCache::Framebuffer* framebuffer,
-      bool has_direct_resolve_subpass = false);
+      bool has_direct_resolve_subpass = false, bool from_draw = false);
   bool IsRenderTargetCacheRenderPassOpen(
       VkRenderPass render_pass,
       const VulkanRenderTargetCache::Framebuffer* framebuffer) const {
@@ -855,6 +855,22 @@ class VulkanCommandProcessor final : public CommandProcessor {
   VkRenderPass current_render_pass_;
   bool current_render_pass_has_direct_resolve_subpass_ = false;
   bool current_render_pass_in_direct_resolve_subpass_ = false;
+  // vulkan_gpu_shader_labels: hashes of the most recently configured draw's
+  // shaders (for render pass label attribution), and whether an open debug
+  // label region must be closed when the current render pass ends.
+  uint64_t draw_label_vertex_hash_ = 0;
+  uint64_t draw_label_pixel_hash_ = 0;
+  bool render_pass_shader_label_open_ = false;
+  // vulkan_gpu_shader_labels: the ordered per-frame sequence of render pass
+  // begins for ordinal shader attribution in trace analysis. Draw passes
+  // carry their shader hashes; other passes (clears, transfers) are sentinels
+  // with zero hashes.
+  struct ShaderPassOrderEntry {
+    bool from_draw;
+    uint64_t vertex_hash;
+    uint64_t pixel_hash;
+  };
+  std::vector<ShaderPassOrderEntry> shader_pass_order_this_frame_;
   const VulkanRenderTargetCache::Framebuffer* current_framebuffer_;
   uint32_t render_pass_begins_this_frame_ = 0;
   uint32_t render_pass_reuses_this_frame_ = 0;

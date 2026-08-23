@@ -10,9 +10,13 @@
 #include "xenia/gpu/vulkan/vulkan_shader.h"
 
 #include <cstdint>
+#include <cstdio>
 
 #include "xenia/base/assert.h"
+#include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/string_util.h"
+#include "xenia/gpu/gpu_flags.h"
 #include "xenia/ui/vulkan/vulkan_provider.h"
 
 namespace xe {
@@ -37,6 +41,23 @@ VkShaderModule VulkanShader::VulkanTranslation::GetOrCreateShaderModule() {
   }
   const ui::vulkan::VulkanDevice* const vulkan_device =
       static_cast<const VulkanShader&>(shader()).vulkan_device_;
+  // Dump the translated SPIR-V for offline inspection when requested
+  // (--dump_shaders), alongside the guest ucode dumps.
+  if (!cvars::dump_shaders.empty() && !translated_binary().empty()) {
+    const char* type_extension =
+        shader().type() == xenos::ShaderType::kVertex ? "vert" : "frag";
+    std::filesystem::path spv_path =
+        cvars::dump_shaders /
+        fmt::format("shader_{:016X}_{:016X}.{}.spv",
+                    shader().ucode_data_hash(), modification(),
+                    type_extension);
+    FILE* spv_file = xe::filesystem::OpenFile(spv_path, "wb");
+    if (spv_file) {
+      fwrite(translated_binary().data(), 1, translated_binary().size(),
+             spv_file);
+      fclose(spv_file);
+    }
+  }
   VkShaderModuleCreateInfo shader_module_create_info;
   shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
   shader_module_create_info.pNext = nullptr;

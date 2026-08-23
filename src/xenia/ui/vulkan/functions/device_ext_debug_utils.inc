@@ -1,0 +1,3 @@
+// VK_EXT_debug_utils functions used in Xenia.
+XE_UI_VULKAN_FUNCTION(vkCmdBeginDebugUtilsLabelEXT)
+XE_UI_VULKAN_FUNCTION(vkCmdEndDebugUtilsLabelEXT)

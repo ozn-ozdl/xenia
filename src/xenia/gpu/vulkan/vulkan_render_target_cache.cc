@@ -183,6 +183,8 @@ namespace shaders {
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_clear_32bpp_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_clear_64bpp_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_clear_64bpp_scaled_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/rt_clear_rect_r32ui_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/rt_clear_rect_rg32ui_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_depth_fast_32bpp_1xmsaa_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_depth_fast_32bpp_4xmsaa_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/resolve_direct_depth_fast_32bpp_msaa_cs.h"
@@ -889,6 +891,80 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
                                resolve_direct_depth_fast_32bpp_msaa_pipeline_,
                                "Direct FBO resolve depth fast 32bpp MSAA");
 
+  // Rectangular compute clear of color render targets through their R32_UINT
+  // storage views (--vulkan_direct_fbo_clear_compute_rect).
+  if (cvars::vulkan_direct_fbo_clear_compute_rect) {
+    VkFormatProperties rt_clear_rect_format_properties;
+    vulkan_device->vulkan_instance()->functions()
+        .vkGetPhysicalDeviceFormatProperties(
+            vulkan_device->physical_device(), VK_FORMAT_R32_UINT,
+            &rt_clear_rect_format_properties);
+    rt_clear_rect_storage_supported_ =
+        (rt_clear_rect_format_properties.optimalTilingFeatures &
+         VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+    VkDescriptorSetLayout rt_clear_rect_descriptor_set_layouts[1] = {
+        command_processor_.GetSingleTransientDescriptorLayout(
+            VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+                kStorageImageCompute),
+    };
+    assert_true(rt_clear_rect_descriptor_set_layouts[0] != VK_NULL_HANDLE);
+    VkPushConstantRange rt_clear_rect_push_constant_range;
+    rt_clear_rect_push_constant_range.stageFlags =
+        VK_SHADER_STAGE_COMPUTE_BIT;
+    rt_clear_rect_push_constant_range.offset = 0;
+    rt_clear_rect_push_constant_range.size = sizeof(RtClearRectConstants);
+    VkPipelineLayoutCreateInfo rt_clear_rect_pipeline_layout_create_info;
+    rt_clear_rect_pipeline_layout_create_info.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    rt_clear_rect_pipeline_layout_create_info.pNext = nullptr;
+    rt_clear_rect_pipeline_layout_create_info.flags = 0;
+    rt_clear_rect_pipeline_layout_create_info.setLayoutCount =
+        uint32_t(xe::countof(rt_clear_rect_descriptor_set_layouts));
+    rt_clear_rect_pipeline_layout_create_info.pSetLayouts =
+        rt_clear_rect_descriptor_set_layouts;
+    rt_clear_rect_pipeline_layout_create_info.pushConstantRangeCount = 1;
+    rt_clear_rect_pipeline_layout_create_info.pPushConstantRanges =
+        &rt_clear_rect_push_constant_range;
+    if (dfn.vkCreatePipelineLayout(
+            device, &rt_clear_rect_pipeline_layout_create_info, nullptr,
+            &rt_clear_rect_pipeline_layout_) != VK_SUCCESS) {
+      XELOGE(
+          "VulkanRenderTargetCache: Failed to create the rectangular compute "
+          "clear pipeline layout");
+      Shutdown();
+      return false;
+    }
+    rt_clear_rect_r32ui_pipeline_ = ui::vulkan::util::CreateComputePipeline(
+        vulkan_device, rt_clear_rect_pipeline_layout_,
+        shaders::rt_clear_rect_r32ui_cs,
+        sizeof(shaders::rt_clear_rect_r32ui_cs));
+    if (rt_clear_rect_r32ui_pipeline_ == VK_NULL_HANDLE) {
+      XELOGE(
+          "VulkanRenderTargetCache: Failed to create the rectangular compute "
+          "clear (R32_UINT) pipeline");
+      Shutdown();
+      return false;
+    }
+    vulkan_device->SetObjectName(VK_OBJECT_TYPE_PIPELINE,
+                                 rt_clear_rect_r32ui_pipeline_,
+                                 "Render target rectangular compute clear "
+                                 "(R32_UINT)");
+    rt_clear_rect_rg32ui_pipeline_ = ui::vulkan::util::CreateComputePipeline(
+        vulkan_device, rt_clear_rect_pipeline_layout_,
+        shaders::rt_clear_rect_rg32ui_cs,
+        sizeof(shaders::rt_clear_rect_rg32ui_cs));
+    if (rt_clear_rect_rg32ui_pipeline_ == VK_NULL_HANDLE) {
+      XELOGE(
+          "VulkanRenderTargetCache: Failed to create the rectangular compute "
+          "clear (RG32_UINT) pipeline");
+      Shutdown();
+      return false;
+    }
+    vulkan_device->SetObjectName(
+        VK_OBJECT_TYPE_PIPELINE, rt_clear_rect_rg32ui_pipeline_,
+        "Render target rectangular compute clear (RG32_UINT)");
+  }
+
   resolve_direct_render_vertex_shader_ = ui::vulkan::util::CreateShaderModule(
       vulkan_device, shaders::fullscreen_cw_vs,
       sizeof(shaders::fullscreen_cw_vs));
@@ -1399,6 +1475,12 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   ui::vulkan::util::DestroyAndNullHandle(
       dfn.vkDestroyPipeline, device,
       resolve_direct_depth_fast_32bpp_msaa_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
+                                         rt_clear_rect_r32ui_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
+                                         rt_clear_rect_rg32ui_pipeline_);
+  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
+                                         rt_clear_rect_pipeline_layout_);
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
                                          resolve_direct_depth_pipeline_layout_);
   ui::vulkan::util::DestroyAndNullHandle(
@@ -1526,6 +1608,24 @@ void VulkanRenderTargetCache::BeginFrame() {
   COUNT_profile_set(
       "gpu/vulkan/rt/direct_resolve_clear_outside_candidates_last_frame",
       direct_resolve_clear_outside_render_pass_candidates_this_frame_);
+  COUNT_profile_set("gpu/vulkan/rt/direct_resolve_clear_compute_last_frame",
+                    direct_resolve_clear_compute_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_clear_compute_candidates_last_frame",
+      direct_resolve_clear_compute_candidates_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_clear_compute_rejected_msaa_last_frame",
+      direct_resolve_clear_compute_rejected_msaa_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_clear_compute_rejected_format_last_frame",
+      direct_resolve_clear_compute_rejected_format_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_clear_compute_rejected_view_last_frame",
+      direct_resolve_clear_compute_rejected_view_this_frame_);
+  COUNT_profile_set(
+      "gpu/vulkan/rt/direct_resolve_clear_compute_rejected_descriptor_last_"
+      "frame",
+      direct_resolve_clear_compute_rejected_descriptor_this_frame_);
   COUNT_profile_set(
       "gpu/vulkan/rt/direct_resolve_source_current_attachment_dispatches_last_"
       "frame",
@@ -1573,6 +1673,12 @@ void VulkanRenderTargetCache::BeginFrame() {
         "direct_clear_outside_rejected_mismatch={} "
         "direct_clear_outside_rejected_transfers={} "
         "direct_clear_outside_rejected_partial={} "
+        "direct_clear_compute_dispatches={} "
+        "direct_clear_compute_candidates={} "
+        "direct_clear_compute_rejected_msaa={} "
+        "direct_clear_compute_rejected_format={} "
+        "direct_clear_compute_rejected_view={} "
+        "direct_clear_compute_rejected_descriptor={} "
         "direct_source_current_attachment_dispatches={} "
         "direct_source_active_attachment_dispatches={} "
         "direct_in_render_pass_dispatches={} "
@@ -1604,6 +1710,12 @@ void VulkanRenderTargetCache::BeginFrame() {
         direct_resolve_clear_outside_render_pass_rejected_mismatch_this_frame_,
         direct_resolve_clear_outside_render_pass_rejected_transfers_this_frame_,
         direct_resolve_clear_outside_render_pass_rejected_partial_this_frame_,
+        direct_resolve_clear_compute_this_frame_,
+        direct_resolve_clear_compute_candidates_this_frame_,
+        direct_resolve_clear_compute_rejected_msaa_this_frame_,
+        direct_resolve_clear_compute_rejected_format_this_frame_,
+        direct_resolve_clear_compute_rejected_view_this_frame_,
+        direct_resolve_clear_compute_rejected_descriptor_this_frame_,
         direct_resolve_source_current_attachment_dispatches_this_frame_,
         direct_resolve_source_active_attachment_dispatches_this_frame_,
         direct_resolve_in_render_pass_dispatches_this_frame_,
@@ -1727,6 +1839,12 @@ void VulkanRenderTargetCache::BeginFrame() {
   direct_resolve_clear_outside_render_pass_rejected_mismatch_this_frame_ = 0;
   direct_resolve_clear_outside_render_pass_rejected_transfers_this_frame_ = 0;
   direct_resolve_clear_outside_render_pass_rejected_partial_this_frame_ = 0;
+  direct_resolve_clear_compute_this_frame_ = 0;
+  direct_resolve_clear_compute_candidates_this_frame_ = 0;
+  direct_resolve_clear_compute_rejected_msaa_this_frame_ = 0;
+  direct_resolve_clear_compute_rejected_format_this_frame_ = 0;
+  direct_resolve_clear_compute_rejected_view_this_frame_ = 0;
+  direct_resolve_clear_compute_rejected_descriptor_this_frame_ = 0;
   direct_resolve_source_current_attachment_dispatches_this_frame_ = 0;
   direct_resolve_source_active_attachment_dispatches_this_frame_ = 0;
   direct_resolve_in_render_pass_dispatches_this_frame_ = 0;
@@ -2130,9 +2248,28 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
               clear_rectangle.x_pixels == 0 && clear_rectangle.y_pixels == 0 &&
               clear_rectangle.width_pixels == color_clear_rt_width &&
               clear_rectangle.height_pixels != 0;
-          bool color_cleared_outside_render_pass =
-              cvars::vulkan_direct_fbo_clear_outside_render_pass && clear_color &&
+          // Rectangular compute clear: unlike vkCmdClearColorImage, this
+          // covers sub-rectangle clears too, and it runs in the compute
+          // encoder of the direct resolve instead of re-entering a render pass
+          // for vkCmdClearAttachments (the ~25 us Apple GPU tile store/load
+          // cycle per resolved render target). The render target must have
+          // just been sampled by the successful direct color resolve of this
+          // Resolve call.
+          bool color_cleared_compute_rect = false;
+          if (cvars::vulkan_direct_fbo_clear_compute_rect && clear_color &&
               !clear_depth && color_clear_rt != nullptr &&
+              color_clear_rt == direct_resolve_source_color_rt &&
+              clear_transfers_[1].empty() &&
+              rt_clear_rect_r32ui_pipeline_ != VK_NULL_HANDLE) {
+            ++direct_resolve_clear_compute_candidates_this_frame_;
+            // Rejections are counted inside by reason.
+            color_cleared_compute_rect = TryClearRenderTargetComputeRect(
+                *color_clear_rt, clear_rectangle, clear_values[1]);
+          }
+          bool color_cleared_outside_render_pass =
+              !color_cleared_compute_rect &&
+              cvars::vulkan_direct_fbo_clear_outside_render_pass &&
+              clear_color && !clear_depth && color_clear_rt != nullptr &&
               color_clear_rt == direct_resolve_source_color_rt &&
               clear_transfers_[1].empty() && clear_covers_full_visible_area;
           if (cvars::vulkan_direct_fbo_clear_outside_render_pass && clear_color &&
@@ -2156,7 +2293,11 @@ bool VulkanRenderTargetCache::Resolve(const Memory& memory,
               ++direct_resolve_clear_outside_render_pass_rejected_partial_this_frame_;
             }
           }
-          if (color_cleared_outside_render_pass) {
+          if (color_cleared_compute_rect) {
+            // The clear dispatch has been recorded by
+            // TryClearRenderTargetComputeRect in the compute encoder of the
+            // direct resolve - no render pass needed.
+          } else if (color_cleared_outside_render_pass) {
             ++direct_resolve_clear_outside_render_pass_this_frame_;
             VkClearColorValue clear_color_value;
             std::memset(&clear_color_value, 0, sizeof(clear_color_value));
@@ -2705,6 +2846,46 @@ VkFormat VulkanRenderTargetCache::GetColorOwnershipTransferVulkanFormat(
   }
 }
 
+VkImageView VulkanRenderTargetCache::VulkanRenderTarget::GetStorageR32uiView() {
+  return GetStorageFormatView(VK_FORMAT_R32_UINT, view_storage_r32ui_);
+}
+
+VkImageView VulkanRenderTargetCache::VulkanRenderTarget::GetStorageRG32uiView() {
+  return GetStorageFormatView(VK_FORMAT_R32G32_UINT, view_storage_rg32ui_);
+}
+
+VkImageView VulkanRenderTargetCache::VulkanRenderTarget::GetStorageFormatView(
+    VkFormat format, VkImageView& view_member) {
+  if (view_member != VK_NULL_HANDLE) {
+    return view_member;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      render_target_cache_.command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  VkImageViewCreateInfo view_create_info;
+  view_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  view_create_info.pNext = nullptr;
+  view_create_info.flags = 0;
+  view_create_info.image = image_;
+  view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  view_create_info.format = format;
+  view_create_info.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+  view_create_info.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+  view_create_info.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+  view_create_info.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+  view_create_info.subresourceRange =
+      ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT);
+  if (dfn.vkCreateImageView(vulkan_device->device(), &view_create_info,
+                            nullptr, &view_member) != VK_SUCCESS) {
+    XELOGE(
+        "VulkanRenderTarget: Failed to create a {} storage image view for a "
+        "render target",
+        format == VK_FORMAT_R32_UINT ? "R32_UINT" : "R32G32_UINT");
+    view_member = VK_NULL_HANDLE;
+  }
+  return view_member;
+}
+
 VulkanRenderTargetCache::VulkanRenderTarget::~VulkanRenderTarget() {
   const ui::vulkan::VulkanDevice* const vulkan_device =
       render_target_cache_.command_processor_.GetVulkanDevice();
@@ -2721,6 +2902,12 @@ VulkanRenderTargetCache::VulkanRenderTarget::~VulkanRenderTarget() {
   }
   if (view_color_transfer_separate_ != VK_NULL_HANDLE) {
     dfn.vkDestroyImageView(device, view_color_transfer_separate_, nullptr);
+  }
+  if (view_storage_r32ui_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyImageView(device, view_storage_r32ui_, nullptr);
+  }
+  if (view_storage_rg32ui_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyImageView(device, view_storage_rg32ui_, nullptr);
   }
   if (view_stencil_ != VK_NULL_HANDLE) {
     dfn.vkDestroyImageView(device, view_stencil_, nullptr);
@@ -2799,6 +2986,13 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(
       image_create_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }
     image_create_info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    // For the rectangular compute clear, the image needs to be writable as an
+    // R32_UINT storage image (the mutable format bit permits the R32_UINT
+    // view; the usage bit permits the storage descriptor).
+    if (cvars::vulkan_direct_fbo_clear_compute_rect) {
+      image_create_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      image_create_info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
   }
   if (image_create_info.format == VK_FORMAT_UNDEFINED) {
     XELOGE("VulkanRenderTargetCache: Unknown {} render target format {}",
@@ -7489,6 +7683,23 @@ bool VulkanRenderTargetCache::TryDirectFboResolve(
     shared_memory.Use(VulkanSharedMemory::Usage::kComputeWrite,
                       {resolve_info.copy_dest_extent_start,
                        resolve_info.copy_dest_extent_length});
+    // When the compute rectangle clear will follow this resolve
+    // (--vulkan_direct_fbo_clear_compute_rect), go straight to GENERAL: it is
+    // a valid layout for the resolve's sampling, and reusing it for the
+    // clear's storage writes removes the mid-cycle layout transition (which
+    // would otherwise break the Metal compute encoder per clear). GENERAL is
+    // also harmless when the clear ends up not using the compute path - every
+    // consumer transitions from the current state generically.
+    const bool clear_will_use_compute_rect =
+        !is_depth && cvars::vulkan_direct_fbo_clear_compute_rect &&
+        resolve_info.IsClearingColor() && !resolve_info.IsClearingDepth() &&
+        rt_clear_rect_r32ui_pipeline_ != VK_NULL_HANDLE &&
+        rt_clear_rect_storage_supported_ &&
+        source_edram_info.msaa_samples == xenos::MsaaSamples::k1X &&
+        GetComputeRectClearColorTexelBytes(rt_key.GetColorFormat()) != 0;
+    const VkImageLayout resolve_source_layout =
+        clear_will_use_compute_rect ? VK_IMAGE_LAYOUT_GENERAL
+                                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     command_processor_.PushImageMemoryBarrier(
         VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
         vulkan_rt.image(),
@@ -7497,10 +7708,9 @@ bool VulkanRenderTargetCache::TryDirectFboResolve(
                      : VK_IMAGE_ASPECT_COLOR_BIT),
         vulkan_rt.current_stage_mask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         vulkan_rt.current_access_mask(), VK_ACCESS_SHADER_READ_BIT,
-        vulkan_rt.current_layout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vulkan_rt.current_layout(), resolve_source_layout);
     vulkan_rt.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_ACCESS_SHADER_READ_BIT,
-                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                       VK_ACCESS_SHADER_READ_BIT, resolve_source_layout);
   }
   // With --vulkan_batch_direct_resolves, consecutive standalone (not
   // in-render-pass) direct resolves defer their dispatches: the barriers stay
@@ -7643,6 +7853,189 @@ void VulkanRenderTargetCache::FlushDirectResolveBatch() {
     command_buffer.CmdVkDispatch(entry.group_count_x, entry.group_count_y, 1);
   }
   direct_resolve_batch_entries_.clear();
+}
+
+uint32_t VulkanRenderTargetCache::GetComputeRectClearColorTexelBytes(
+    xenos::ColorRenderTargetFormat format) const {
+  // The guest clear words can be written raw through an R32_UINT
+  // (32-bit-per-texel hosts) or RG32_UINT (64-bit-per-texel hosts) view when
+  // the host texel bit layout is identical to the guest packing, or is
+  // convertible on the CPU (see TryClearRenderTargetComputeRect):
+  // - 4-byte texels: k_8_8_8_8 / k_8_8_8_8_GAMMA -> R8G8B8A8_UNORM,
+  //   k_2_10_10_10(/AS) -> A8B8G8R8_UNORM_PACK32, k_32_FLOAT -> R32_SFLOAT,
+  //   k_16_16(_FLOAT) -> R16G16_SNORM/SFLOAT.
+  // - 8-byte texels: k_16_16_16_16(_FLOAT) -> RGBA16*, k_32_32_FLOAT ->
+  //   R32G32_SFLOAT, k_2_10_10_10_FLOAT(/AS) -> RGBA16F (CPU-converted).
+  switch (GetColorVulkanFormat(format)) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R16G16_SFLOAT:
+      return 4;
+    case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R32G32_SFLOAT:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+bool VulkanRenderTargetCache::TryClearRenderTargetComputeRect(
+    VulkanRenderTarget& render_target,
+    const Transfer::Rectangle& clear_rectangle, uint64_t clear_value) {
+  // Only single-sample images are supported by the clear kernels (multisampled
+  // images would need image2DMS storage views and per-sample writes, which
+  // Metal compute cannot perform).
+  if (render_target.key().msaa_samples != xenos::MsaaSamples::k1X) {
+    ++direct_resolve_clear_compute_rejected_msaa_this_frame_;
+    return false;
+  }
+  if (!rt_clear_rect_storage_supported_) {
+    return false;
+  }
+  // Classify the host format by texel byte size (see
+  // GetComputeRectClearColorTexelBytes for the coverage rationale).
+  const xenos::ColorRenderTargetFormat color_format =
+      render_target.key().GetColorFormat();
+  const uint32_t texel_bytes =
+      GetComputeRectClearColorTexelBytes(color_format);
+  if (texel_bytes == 0) {
+    ++direct_resolve_clear_compute_rejected_format_this_frame_;
+    return false;
+  }
+  const bool is_64bpp_texel = texel_bytes == 8;
+  const bool convert_rgb10a2_float = is_64bpp_texel &&
+      (color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT ||
+       color_format ==
+           xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16);
+  const bool expand_gamma_unorm16 =
+      color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
+      gamma_render_target_as_unorm16_;
+  VkImageView storage_view =
+      is_64bpp_texel ? render_target.GetStorageRG32uiView()
+                     : render_target.GetStorageR32uiView();
+  if (storage_view == VK_NULL_HANDLE) {
+    ++direct_resolve_clear_compute_rejected_view_this_frame_;
+    return false;
+  }
+  VkDescriptorSet descriptor_set_dest =
+      command_processor_.AllocateSingleTransientDescriptor(
+          VulkanCommandProcessor::SingleTransientDescriptorLayout ::
+              kStorageImageCompute);
+  if (descriptor_set_dest == VK_NULL_HANDLE) {
+    ++direct_resolve_clear_compute_rejected_descriptor_this_frame_;
+    return false;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device =
+      command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  VkDescriptorImageInfo descriptor_image_info = {};
+  descriptor_image_info.imageView = storage_view;
+  descriptor_image_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+  VkWriteDescriptorSet descriptor_write = {};
+  descriptor_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  descriptor_write.dstSet = descriptor_set_dest;
+  descriptor_write.dstBinding = 0;
+  descriptor_write.descriptorCount = 1;
+  descriptor_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  descriptor_write.pImageInfo = &descriptor_image_info;
+  dfn.vkUpdateDescriptorSets(vulkan_device->device(), 1, &descriptor_write, 0,
+                             nullptr);
+
+  uint32_t rect_offset_x =
+      clear_rectangle.x_pixels * draw_resolution_scale_x();
+  uint32_t rect_offset_y =
+      clear_rectangle.y_pixels * draw_resolution_scale_y();
+  uint32_t rect_width = clear_rectangle.width_pixels * draw_resolution_scale_x();
+  uint32_t rect_height =
+      clear_rectangle.height_pixels * draw_resolution_scale_y();
+  if (!rect_width || !rect_height) {
+    return false;
+  }
+
+  DeferredCommandBuffer& command_buffer =
+      command_processor_.deferred_command_buffer();
+
+  // Dependency from the resolve's shader reads to the clear's shader writes.
+  // When the resolve transitioned the render target directly to GENERAL (the
+  // fused layout choice in TryDirectFboResolve), no layout change is involved
+  // here - this degenerates to a same-layout compute memory barrier, which
+  // MoltenVK handles without breaking the Metal compute encoder. Otherwise it
+  // also performs the shader-read -> storage-write layout transition.
+  command_processor_.PushImageMemoryBarrier(
+      VulkanCommandProcessor::BarrierProducer::kRenderTargetCache,
+      render_target.image(),
+      ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT),
+      render_target.current_stage_mask(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      render_target.current_access_mask(), VK_ACCESS_SHADER_WRITE_BIT,
+      render_target.current_layout(), VK_IMAGE_LAYOUT_GENERAL);
+  render_target.SetUsage(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
+  command_processor_.SubmitBarriers(
+      true,
+      VulkanCommandProcessor::BarrierSubmitSource::kRenderTargetCache);
+
+  RtClearRectConstants constants;
+  constants.rect_offset = (rect_offset_y << 16) | (rect_offset_x & 0xFFFF);
+  constants.rect_size = (rect_height << 16) | (rect_width & 0xFFFF);
+  if (is_64bpp_texel) {
+    if (convert_rgb10a2_float) {
+      // Guest components are three 7e3 floats in 10-bit fields plus a 2-bit
+      // alpha in the low dword of the clear register. Convert them to what a
+      // float32 -> float16 color attachment write would produce (the Xenos
+      // half encoding is identical to IEEE half for finite in-range values).
+      auto float7e3_to_half = [](uint32_t f10) -> uint32_t {
+        return xe::float_to_xenos_half(xenos::Float7e3To32(f10), false, true);
+      };
+      uint32_t alpha2 = uint32_t(clear_value >> 30) & 0x3u;
+      // Match the attachment write of a * (1.f / 3.f) converted to half.
+      uint32_t alpha16 =
+          xe::float_to_xenos_half(float(alpha2) * (1.0f / 3.0f), false, true);
+      constants.clear_value_0 =
+          float7e3_to_half(uint32_t(clear_value) & 0x3FFu) |
+          (float7e3_to_half((uint32_t(clear_value) >> 10) & 0x3FFu) << 16);
+      constants.clear_value_1 =
+          float7e3_to_half((uint32_t(clear_value) >> 20) & 0x3FFu) |
+          (alpha16 << 16);
+    } else if (expand_gamma_unorm16) {
+      // 8-bit components at byte positions doubled to 16-bit UNORM
+      // (b * 0x0101).
+      auto byte_to_16 = [](uint32_t b) { return b | (b << 8); };
+      uint32_t b0 = uint32_t(clear_value) & 0xFFu;
+      uint32_t b1 = (uint32_t(clear_value) >> 8) & 0xFFu;
+      uint32_t b2 = (uint32_t(clear_value) >> 16) & 0xFFu;
+      uint32_t b3 = (uint32_t(clear_value) >> 24) & 0xFFu;
+      constants.clear_value_0 = byte_to_16(b0) | (byte_to_16(b1) << 16);
+      constants.clear_value_1 = byte_to_16(b2) | (byte_to_16(b3) << 16);
+    } else {
+      // Identity: the two guest dwords are the little-endian host texel words.
+      constants.clear_value_0 = uint32_t(clear_value);
+      constants.clear_value_1 = uint32_t(clear_value >> 32);
+    }
+  } else {
+    constants.clear_value_0 = uint32_t(clear_value);
+    constants.clear_value_1 = 0;
+  }
+
+  command_processor_.BindExternalComputePipeline(
+      is_64bpp_texel ? rt_clear_rect_rg32ui_pipeline_
+                     : rt_clear_rect_r32ui_pipeline_);
+  command_buffer.CmdVkBindDescriptorSets(
+      VK_PIPELINE_BIND_POINT_COMPUTE, rt_clear_rect_pipeline_layout_, 0, 1,
+      &descriptor_set_dest, 0, nullptr);
+  command_buffer.CmdVkPushConstants(rt_clear_rect_pipeline_layout_,
+                                    VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                    sizeof(constants), &constants);
+  command_buffer.CmdVkDispatch((rect_width + 7) >> 3, (rect_height + 7) >> 3,
+                               1);
+  ++direct_resolve_clear_compute_this_frame_;
+  COUNT_profile_add("gpu/vulkan/resolve/fbo_clear_compute_rect", 1);
+  COUNT_profile_add("gpu/vulkan/resolve/fbo_clear_compute_rect_groups",
+                    ((rect_width + 7) >> 3) * ((rect_height + 7) >> 3));
+  return true;
 }
 
 void VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base,

@@ -196,6 +196,23 @@ DEFINE_bool(
     "render-pass re-entry and the Apple GPU tile load/store cycle per resolved "
     "render target. Requires vulkan_direct_fbo_resolves.",
     "GPU");
+DEFINE_bool(
+    vulkan_direct_fbo_clear_compute_rect, false,
+    "When a direct Vulkan FBO color resolve is immediately followed by "
+    "clearing that render target (no depth clear, no associated transfers), "
+    "clear exactly the guest clear rectangle with a compute dispatch writing "
+    "the packed clear word through an R32_UINT storage view of the render "
+    "target image. Unlike vulkan_direct_fbo_clear_outside_render_pass, this "
+    "also covers sub-rectangle clears, and it stays in the compute encoder of "
+    "the resolve instead of re-entering a render pass for "
+    "vkCmdClearAttachments. Requires vulkan_direct_fbo_resolves.",
+    "GPU");
+DEFINE_bool(vulkan_gpu_shader_labels, false,
+            "Name guest graphics pipelines (vertex / pixel shader hashes) and "
+            "wrap guest draw render passes in VK_EXT_debug_utils label "
+            "regions carrying the shader hashes, so GPU profilers (Metal "
+            "System Trace encoder labels, flame graph tooling) can attribute "
+            "render encoder time to specific guest shaders.", "GPU");
 
 DEFINE_bool(vulkan_direct_texture_load_storage_image_2_10_10_10, false,
             "Extend direct storage-image texture loads to guest 2_10_10_10 "

@@ -20,6 +20,7 @@
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
+#include "xenia/base/string_util.h"
 #include "xenia/base/profiling.h"
 #include "xenia/base/xxhash.h"
 #include "xenia/gpu/draw_util.h"
@@ -3043,6 +3044,23 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
           is_tessellated, static_cast<int>(result));
     }
     return false;
+  }
+
+  // Name the guest pipeline after its shader hashes for GPU profiler
+  // attribution (vulkan_gpu_shader_labels).
+  if (cvars::vulkan_gpu_shader_labels) {
+    std::string pipeline_name =
+        creation_arguments.pixel_shader
+            ? fmt::format("vs_{:016X} ps_{:016X}",
+                          creation_arguments.vertex_shader->shader()
+                              .ucode_data_hash(),
+                          creation_arguments.pixel_shader->shader()
+                              .ucode_data_hash())
+            : fmt::format("vs_{:016X}",
+                          creation_arguments.vertex_shader->shader()
+                              .ucode_data_hash());
+    command_processor_.GetVulkanDevice()->SetObjectName(
+        VK_OBJECT_TYPE_PIPELINE, pipeline, pipeline_name.c_str());
   }
 
   // Store the new pipeline, handling placeholder hot-swap.

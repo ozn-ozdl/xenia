@@ -33,10 +33,28 @@ class DeferredCommandBuffer {
   void Reset();
   void Execute(VkCommandBuffer command_buffer);
 
+  void CmdVkBeginDebugUtilsLabelEXT(const char* name) {
+    size_t name_bytes = std::strlen(name) + 1;
+    uint8_t* args_ptr = reinterpret_cast<uint8_t*>(WriteCommand(
+        Command::kVkBeginDebugUtilsLabel,
+        sizeof(ArgsVkBeginDebugUtilsLabel) + name_bytes));
+    auto& args = *reinterpret_cast<ArgsVkBeginDebugUtilsLabel*>(args_ptr);
+    args.color[0] = 0.43f;
+    args.color[1] = 0.62f;
+    args.color[2] = 0.85f;
+    args.color[3] = 1.0f;
+    std::memcpy(args_ptr + sizeof(ArgsVkBeginDebugUtilsLabel), name,
+                name_bytes);
+  }
+
+  void CmdVkEndDebugUtilsLabelEXT() {
+    WriteCommand(Command::kVkEndDebugUtilsLabel,
+                 sizeof(ArgsVkEndDebugUtilsLabel));
+  }
+
   // render_pass_begin->pNext of all barriers must be null.
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
-                            VkSubpassContents contents) {
-    assert_null(render_pass_begin->pNext);
+                            VkSubpassContents contents) {    assert_null(render_pass_begin->pNext);
     size_t arguments_size = sizeof(ArgsVkBeginRenderPass);
     uint32_t clear_value_count = render_pass_begin->clearValueCount;
     size_t clear_values_offset = 0;
@@ -417,6 +435,8 @@ class DeferredCommandBuffer {
     kVkSetStencilReference,
     kVkSetStencilWriteMask,
     kVkSetViewport,
+    kVkBeginDebugUtilsLabel,
+    kVkEndDebugUtilsLabel,
   };
 
   struct CommandHeader {
@@ -438,6 +458,12 @@ class DeferredCommandBuffer {
     // Followed by aligned optional VkClearValue[].
     static_assert(alignof(VkClearValue) <= alignof(uintmax_t));
   };
+
+  struct ArgsVkBeginDebugUtilsLabel {
+    float color[4];
+    // Followed by the null-terminated label name.
+  };
+  struct ArgsVkEndDebugUtilsLabel {};
 
   struct ArgsVkBindDescriptorSets {
     VkPipelineBindPoint pipeline_bind_point;

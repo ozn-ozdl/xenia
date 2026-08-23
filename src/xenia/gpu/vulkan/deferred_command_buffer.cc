@@ -301,6 +301,24 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
                 xe::align(sizeof(ArgsVkSetViewport), alignof(VkViewport))));
       } break;
 
+      case Command::kVkBeginDebugUtilsLabel: {
+        auto& args = *reinterpret_cast<const ArgsVkBeginDebugUtilsLabel*>(
+            stream);
+        VkDebugUtilsLabelEXT label_info;
+        label_info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+        label_info.pNext = nullptr;
+        label_info.pLabelName =
+            reinterpret_cast<const char*>(stream) +
+            sizeof(ArgsVkBeginDebugUtilsLabel);
+        for (uint32_t i = 0; i < 4; ++i) {
+          label_info.color[i] = args.color[i];
+        }
+        dfn.vkCmdBeginDebugUtilsLabelEXT(command_buffer, &label_info);
+      } break;
+      case Command::kVkEndDebugUtilsLabel: {
+        dfn.vkCmdEndDebugUtilsLabelEXT(command_buffer);
+      } break;
+
       default:
         assert_unhandled_case(header.command);
         break;

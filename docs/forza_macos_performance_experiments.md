@@ -6554,3 +6554,282 @@ with its shader-hash debug name, re-run the flame trace
 time, then inspect the top 2-3 shaders' SPIR-V for translator waste.
 Already at optimum for Forza: resolution (1x 720p), MSAA (2x attachments
 natively supported on M1), pass structure (measured), present path (native).
+
+## Sub-Rectangle Compute Clear After Direct Resolves, 2026-08-16
+
+Status: **implemented, built, pending visual/perf validation** (opt-in cvar
+`--vulkan_direct_fbo_clear_compute_rect`, default off; every unsupported case
+keeps the render pass + `vkCmdClearAttachments` fallback).
+
+### Idea
+
+The largest remaining structural GPU cost is the ~80/frame resolve+clear
+cycle: after a direct FBO resolve compute dispatch, the guest color clear
+re-enters a render pass as a transfer pass for `vkCmdClearAttachments`,
+costing a pass begin/end (~20-31 us Apple GPU tile store/load) plus forcing
+the next draw to re-enter its render pass. The abandoned
+`vulkan_direct_fbo_clear_outside_render_pass` experiment failed because
+`vkCmdClearColorImage` clears whole images and render target images are
+allocated at the full EDRAM column extent, while most Forza clears are small
+sub-rectangles (32x32 to 320x192 UI/bloom rects; only ~2/frame cover the full
+visible area). A rectangle-respecting compute clear removes both limitations.
+
+### Implementation
+
+- New shader `rt_clear_rect_r32ui.cs.xesl`: an 8x8 workgroup kernel that
+  writes one raw 32-bit word per pixel into an R32_UINT storage image view of
+  the render target, guarded to exactly the clear rectangle (host pixels).
+- The clear word is the low 32 bits of the guest RB_COLOR_CLEAR /
+  RB_COLOR_CLEAR_LO pair - already packed in the guest render target format.
+  For the supported formats the host texel bit layout is identical to the
+  guest packing, so no repacking or endian conversion is needed:
+  - `k_8_8_8_8` / `k_8_8_8_8_GAMMA` -> `R8G8B8A8_UNORM` (GAMMA maps to
+    R8G8B8A8 on the FBO path where `gamma_render_target_as_unorm16_` is
+    forced false).
+  - `k_2_10_10_10` / `k_2_10_10_10_AS_10_10_10_10` ->
+    `A8B8G8R8_UNORM_PACK32`.
+  - `k_32_FLOAT` -> `R32_SFLOAT`.
+  Everything else (64bpp guests, RGBA16 mappings) falls back.
+- Eligibility: the cvar, a successful direct color resolve of this exact
+  render target in this `Resolve()` call (`color_clear_rt ==
+  direct_resolve_source_color_rt`), no depth clear, no ownership-transfer
+  draws (`clear_transfers_[1]` empty), pipeline available, 1x MSAA source
+  image, and R32_UINT storage-image support. Rejections are counted.
+- When eligible, `TryClearRenderTargetComputeRect` transitions the render
+  target from compute shader-read (the resolve sampling) to
+  GENERAL + SHADER_WRITE with a compute-stage barrier recorded *after* the
+  already-recorded resolve dispatches, then binds a transient storage-image
+  descriptor and dispatches the clear in the same compute context as the
+  resolve. Compute barriers do not end Metal compute encoders - unlike the
+  render pass the fallback needs. The next draw pass transitions back from
+  GENERAL through the existing generic usage tracking (same as the
+  TRANSFER_DST state left by the outside-render-pass path).
+- Render target color images now get `VK_IMAGE_USAGE_STORAGE_BIT` +
+  unconditional `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` when the cvar is on;
+  the lazy `R32_UINT` view is created on first use and freed with the render
+  target. No image creation change when the cvar is off.
+- Counters: `direct_resolve_clear_compute_dispatches`,
+  `direct_clear_compute_candidates`, `direct_clear_compute_rejected_unsupported`
+  in `VulkanFrameCounters` plus profiler counters.
+
+### Build status
+
+```sh
+python3 tools/build/compile_shader_spirv.py \
+  src/xenia/gpu/shaders/rt_clear_rect_r32ui.cs.xesl \
+  src/xenia/gpu/shaders/bytecode/vulkan_spirv/rt_clear_rect_r32ui_cs.h
+cmake --build build --config Release --target xenia_canary
+```
+
+Both passed; only the known Homebrew search-path and section-alignment linker
+warnings.
+
+### Validation command
+
+```sh
+MTL_HUD_ENABLED=1 ./build/bin/macOS/Release/xenia_canary ../forzaHorizon.iso \
+  --render_target_path_vulkan=fbo \
+  --vulkan_direct_fbo_resolves=true \
+  --vulkan_direct_fbo_depth_resolves=true \
+  --vulkan_direct_fbo_fast_4x_color_via_full=true \
+  --vulkan_direct_fbo_texture_materialization=true \
+  --vulkan_direct_fbo_texture_materialization_rgb10a2_max_bytes=4194304 \
+  --vulkan_direct_fbo_clear_compute_rect=true \
+  --vulkan_log_frame_counters=true --vulkan_log_frame_counters_interval=60 \
+  --log_file=/tmp/forza_compute_clear.log
+```
+
+What to watch:
+
+- Visuals must be correct (any corruption in cleared regions means the raw
+  clear-word mapping is wrong for some format; rollback is removing the flag).
+- `direct_clear_compute_dispatches` should be roughly the number of color-only
+  clears following successful direct resolves (~80/frame in-game).
+- `direct_clear_compute_rejected_unsupported` should be near zero; nonzero
+  values identify remaining unsupported shapes.
+- Render encoder count should fall (fewer clear transfer passes); command
+  buffer GPU time should drop toward the ~1.5-2.5 ms estimate.
+
+Rollback: run without `--vulkan_direct_fbo_clear_compute_rect=true`; the
+default path is unchanged.
+
+### First result and 64-bit-per-texel extension, 2026-08-23
+
+First validation (`libMTLHud_xenia_canary_2026_08_23_01_04_43_30s.html`,
+`/tmp/forza_compute_clear.log`): the path fired but only partially - about
+70 candidates per frame, only 4-7 dispatched, 63-66 rejected as unsupported.
+The initial gate accepted only 4-byte-texel host formats (RGBA8, RGB10A2,
+32_FLOAT), so most Forza clear targets (64-bit-per-texel RGBA16-class hosts)
+fell back.
+
+Extension implemented in the same opt-in path:
+
+- New kernel `rt_clear_rect_rg32ui.cs.xesl`: writes two raw words per texel
+  through an RG32_UINT view (GLSL imageStore requires a 4-component vector;
+  the extra components are ignored by SPIR-V for a two-word format).
+- Host formats are classified by texel byte size:
+  - 32-byte-view class (R32_UINT): R8G8B8A8_UNORM, A8B8G8R8_UNORM_PACK32,
+    R32_SFLOAT, and R16G16_SNORM/SFLOAT (k_16_16/_FLOAT hosts are 4-byte) -
+    identity low guest dword.
+  - 64-byte-view class (RG32_UINT): R16G16B16A16_UNORM/SNORM/SFLOAT and
+    R32G32_SFLOAT - identity low+high guest dwords for k_16_16_16_16(_FLOAT)
+    and k_32_32_FLOAT; converted for k_2_10_10_10_FLOAT(/AS) (the three guest
+    7e3 components become half floats via `Float7e3To32` +
+    `float_to_xenos_half`, which is bit-identical to IEEE half conversion for
+    finite values, matching what a float32 -> float16 attachment write
+    produces; the 2-bit alpha is written as `a * (1/3)` converted to half) and
+    defensively for gamma-as-UNORM16 (each 8-bit component doubled to
+    `b * 0x0101`; unreachable on the FBO path where gamma maps to UNORM8).
+- The rejection counter was split into per-reason counters:
+  `direct_clear_compute_rejected_msaa / _format / _view / _descriptor`.
+  MSAA > 1x sources remain rejected (Metal compute cannot write individual
+  samples of a multisampled texture).
+
+Expected after the extension: `rejected_format` should approach zero and
+dispatches should rise from ~5 toward ~60-70/frame unless MSAA is the dominant
+remaining reason.
+
+#### Same-scene v1-vs-v2 paired result and fused-layout revision (v3), 2026-08-23
+
+Both 30-second captures were taken from the same parked night scene, making
+them a valid pair: v1 (4-7 clears converted) versus v2 (all ~72 converted).
+Result: full conversion did NOT help - interval median 25.06 -> 25.96 ms,
+mean 26.38 -> 27.21 ms, CB GPU 26.13 -> 26.82 ms, p95 38.99 -> 47.24 ms,
+frames 1137 -> 1104. Render encoders fell 271 -> 202 (the clear passes) but
+compute encoders rose 142 -> 205 (each clear got its own Metal compute
+encoder, broken by its SHADER_READ_ONLY -> GENERAL layout transition).
+Conclusion: clear-only render passes were already near-free on MoltenVK;
+the per-clear layout transitions and encoder breaks cost more than the
+passes they replaced.
+
+Revision (v3): the direct resolve itself now transitions the source render
+target straight to GENERAL when the compute clear will follow (GENERAL is a
+valid sampling layout; eligibility is computed in TryDirectFboResolve via the
+shared GetComputeRectClearColorTexelBytes classifier). The clear then issues
+only a same-layout compute memory barrier - no layout change - which
+MoltenVK handles without breaking the compute encoder, so each resolve+clear
+pair should execute as [resolve dispatch][clear dispatch] in one encoder.
+Downstream consumers transition from GENERAL generically as before.
+
+Expected v3 signs vs v2: compute encoder count falls from ~205 toward ~142
+with render staying ~200; the ~0.9 ms same-scene regression should shrink or
+reverse. If compute encoders stay ~205, MoltenVK breaks encoders on any
+compute barrier regardless of layout, and v3 is still strictly cheaper than
+v2 by one layout transition per clear.
+
+#### v3 result and final verdict, 2026-08-23
+
+Third same-scene capture with the fused-layout revision: compute encoders
+stayed at ~207 (200-219) - MoltenVK breaks the Metal compute encoder on any
+pipeline barrier between compute dispatches, even a same-layout memory
+barrier, so resolve+clear pairs never shared an encoder. v3 improved over v2
+only marginally (median 25.96 -> 25.81 ms, p95 47.24 -> 46.44 ms, frames
+1104 -> 1107) and remained behind the partial-conversion v1 run on every
+metric (median 25.06 ms, frames 1137, p95 38.99 ms).
+
+Final verdict: REJECTED for Forza on MoltenVK. Clear-only render passes are
+near-free on Apple GPUs (tile store, no draws), while any replacement compute
+work after a resolve pays an unavoidable Metal encoder break per operation.
+The ~20-31 us pass-reentry estimate from the draw-pass probe does not apply
+to clear-only passes. This closes the sub-rectangle compute clear branch;
+the feature remains available behind
+`--vulkan_direct_fbo_clear_compute_rect` (default off) for future stacks,
+matching the disposition of the other rejected pass-machinery experiments.
+No changes from this branch are enabled by default.
+
+## Guest Shader Label Instrumentation, 2026-08-23
+
+Status: **implemented, built, pending trace validation** (opt-in cvar
+`--vulkan_gpu_shader_labels`, default off).
+
+Purpose: attribute render-encoder GPU time to specific guest shaders - the
+declared next step after the pass-machinery branch was exhausted. The frame
+is dominated by ~270 render passes at ~50 us each; without names, the trace
+cannot say WHICH guest shader each encoder runs.
+
+Implementation:
+
+- `VulkanDevice::Functions` gained `vkCmdBeginDebugUtilsLabelEXT` /
+  `vkCmdEndDebugUtilsLabelEXT` (new `functions/device_ext_debug_utils.inc`,
+  loaded when VK_EXT_debug_utils is present).
+- `DeferredCommandBuffer` supports debug label begin/end commands (name
+  stored inline in the command stream).
+- Guest graphics pipelines are named `vs_<hash> ps_<hash>` via SetObjectName
+  right after creation in VulkanPipelineCache.
+- Each guest draw render pass is wrapped in a debug label region
+  `vs_<hash> ps_<hash> RenderPass` (the substring keeps the flame tool's
+  encoder-type classification working). Hashes come from the most recent
+  ConfigurePipeline call in IssueDraw; the label region is emitted exactly
+  where a render pass actually begins (including barrier-forced re-entries,
+  which are triggered by a specific draw), and closed wherever the pass ends.
+
+Validation plan:
+
+```sh
+# run xenia with --vulkan_gpu_shader_labels=true plus usual flags, get in-game, then:
+tools/xenia_gpu_trace.sh --attach 8 /tmp/xenia_labels.trace
+xcrun xctrace export --input /tmp/xenia_labels.trace \
+  --xpath '/trace-toc/run[@number="1"]/data/table[@schema="metal-application-encoders-list"]' \
+  --output /tmp/xenia_labels_encoders.xml
+rg -c "vs_[0-9A-F]{16}" /tmp/xenia_labels_encoders.xml   # >0 means labels surfaced
+```
+
+If labels surface: `tools/xenia_gpu_flame.py /tmp/xenia_labels.trace` ranks
+fragment shaders by GPU time; take the top 2-3 hashes to SPIR-V inspection
+(known waste candidates: double signed/unsigned sampling in SampleTexture,
+spirv_shader_translator_fetch.cc ~2466; inline PreClampedDepthTo20e4 per
+depth writer, spirv_shader_translator_rb.cc ~235). If labels do NOT surface
+(MoltenVK ignores active labels for encoder naming), fall back to per-draw
+label regions inside passes or os_signpost-based attribution.
+
+#### Debug-label surfacing result and ordinal attribution fallback, 2026-08-23
+
+The first validation trace confirmed MoltenVK does NOT surface Vulkan debug
+labels (or pipeline object names) as Metal encoder labels: the exported
+encoders-list contained only stock labels
+(vkCmdBeginRenderPass RenderEncoder etc.), zero vs_/ps_ hash strings.
+The SetObjectName and label-region plumbing remain in place (harmless,
+default off) but cannot drive xctrace attribution on this stack.
+
+Fallback implemented instead - ORDINAL ATTRIBUTION:
+
+- With --vulkan_gpu_shader_labels=true, Xenia now logs, every frame, the
+  ordered sequence of render-pass begins:
+  `VulkanShaderPassOrder count=N entries=<vshex>:<pshex>,...,c,...`
+  Draw passes carry their VS/PS hashes; clear/transfer passes are sentinels
+  ('c'). The presenter's gamma pass is not logged (one extra encoder/frame).
+- New tool tools/xenia_gpu_shader_attribution.py TRACE.trace XENIA.log:
+  exports the encoders-list, filters vkCmdBeginRenderPass RenderEncoder
+  rows, aligns each traced frame's ordered render-encoder durations against
+  the logged sequences (count match with +0..2 present/HUD extras, bounded
+  resync window), and ranks shader pairs by summed render-encoder GPU time.
+  Encoder parsing validated against an existing capture: 307 frames,
+  196-226 render encoders/frame, exactly matching HUD counts.
+
+Workflow: run with --vulkan_gpu_shader_labels=true and --log_file=<log>,
+attach-capture ~8 s (tools/xenia_gpu_trace.sh --attach 8 out.trace), then
+run the attribution script with that trace + log. The top shader pairs are
+then the SPIR-V inspection targets.
+
+### Shader attribution results (two sessions) and SPIR-V dump capability
+
+The ordinal method reproduced across two independent 8 s gameplay traces
+(241-297 frames aligned of ~250-300, signature-anchored into the session log):
+
+| Shader pair | Share of draw-pass render GPU | Passes/frame | Avg/pass |
+| --- | ---: | ---: | ---: |
+| clear/transfer (sentinel) | ~38% | ~62 | ~14 us |
+| `vs_2C53E1A563484076 ps_21937679208E59A5` | ~22% | ~48 | ~11 us |
+| `vs_D34A83D9E6B3A399 ps_E9CD565D9C61D037` | ~16-22% | ~3 | **~130-155 us** |
+| `vs_EACB04C418830B1E ps_36ADB4C3E44F265F` | ~13% | ~27 | ~11 us |
+| `vs_45037E5FB9446315 ps_9584B309533EF6C9` | ~6% | ~6 | ~23 us |
+
+Primary inspection target: `ps_E9CD565D9C61D037` - a ~300-instruction guest
+pixel shader with 8 texture fetches including two cube-map fetches and full
+per-pixel lighting (log/exp specular), running 10x the per-pass cost of
+everything else.
+
+Also added: translated-SPIR-V dumping. When --dump_shaders is set,
+VulkanShader::VulkanTranslation::GetOrCreateShaderModule now writes
+`shader_<hash>_<modification>.<vert|frag>.spv` next to the ucode dumps, for
+spirv-dis offline analysis.
