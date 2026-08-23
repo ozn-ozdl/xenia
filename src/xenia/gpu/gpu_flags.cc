@@ -213,6 +213,14 @@ DEFINE_bool(vulkan_gpu_shader_labels, false,
             "regions carrying the shader hashes, so GPU profilers (Metal "
             "System Trace encoder labels, flame graph tooling) can attribute "
             "render encoder time to specific guest shaders.", "GPU");
+DEFINE_bool(vulkan_static_texture_signs, false,
+            "Resolve texture signedness at pipeline creation instead of "
+            "runtime shader branches: when all textures used by a pixel "
+            "shader have uniformly signed or uniformly unsigned swizzled "
+            "signs for this draw, the pipeline bakes that choice and each "
+            "texture fetch compiles to one direct sample instead of dual "
+            "signed/unsigned branches. Falls back to the runtime path for "
+            "mixed signs.", "GPU");
 
 DEFINE_bool(vulkan_direct_texture_load_storage_image_2_10_10_10, false,
             "Extend direct storage-image texture loads to guest 2_10_10_10 "

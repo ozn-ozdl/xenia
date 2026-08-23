@@ -32,7 +32,9 @@
 #include "xenia/gpu/packet_disassembler.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/shader.h"
+#include "xenia/gpu/spirv_shader.h"
 #include "xenia/gpu/spirv_shader_translator.h"
+#include "xenia/gpu/texture_util.h"
 #include "xenia/gpu/vulkan/vulkan_native_present.h"
 #include "xenia/gpu/vulkan/vulkan_pipeline_cache.h"
 #include "xenia/gpu/vulkan/vulkan_render_target_cache.h"
@@ -2387,6 +2389,39 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass,
   return true;
 }
 
+uint32_t VulkanCommandProcessor::GetStaticTextureSignMode(
+    const SpirvShader& pixel_shader) const {
+  if (!cvars::vulkan_static_texture_signs || !texture_cache_) {
+    return 0;
+  }
+  const auto& texture_bindings =
+      pixel_shader.GetTextureBindingsAfterTranslation();
+  if (texture_bindings.empty()) {
+    return 0;
+  }
+  constexpr uint8_t kAllSignedByte =
+      uint8_t(xenos::TextureSign::kSigned) * 0b01010101;
+  bool any_unsigned = false;
+  bool any_signed = false;
+  for (const SpirvShader::TextureBinding& binding : texture_bindings) {
+    uint8_t swizzled_signs =
+        texture_cache_->GetActiveTextureSwizzledSigns(binding.fetch_constant);
+    if (swizzled_signs == kAllSignedByte) {
+      any_signed = true;
+    } else if (!texture_util::IsAnySignSigned(swizzled_signs)) {
+      any_unsigned = true;
+    } else {
+      // Mixed component signs or biased/gamma components - keep the runtime
+      // sign branches for this shader.
+      return 0;
+    }
+  }
+  if (any_signed && any_unsigned) {
+    return 0;
+  }
+  return any_signed ? 2 : 1;
+}
+
 void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
     VkRenderPass render_pass,
     const VulkanRenderTargetCache::Framebuffer* framebuffer,
@@ -2977,7 +3012,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
             interpolator_mask, ps_param_gen_pos != UINT32_MAX);
     pixel_shader_modification =
         pixel_shader ? pipeline_cache_->GetCurrentPixelShaderModification(
-                           *pixel_shader, interpolator_mask, ps_param_gen_pos)
+                           *pixel_shader, interpolator_mask, ps_param_gen_pos,
+                           GetStaticTextureSignMode(*pixel_shader))
                      : SpirvShaderTranslator::Modification(0);
 
     // Translate the shaders now to obtain the sampler bindings.

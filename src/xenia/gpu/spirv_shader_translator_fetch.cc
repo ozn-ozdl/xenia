@@ -1442,11 +1442,25 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
       // All 32 bits containing the values for 4 fetch constants (use
       // OpBitFieldUExtract to get the signednesses for the specific components
       // of this texture).
-      spv::Id swizzled_signs_word =
-          builder_->createLoad(builder_->createAccessChain(
-                                   spv::StorageClassUniform,
-                                   uniform_system_constants_, id_vector_temp_),
-                               spv::NoPrecision);
+      // With --vulkan_static_texture_signs and a uniformly signed or unsigned
+      // shader, the whole word is a pipeline constant - all the sign branches
+      // below then fold to a single direct sample of one view.
+      const uint32_t texture_sign_static_mode =
+          GetSpirvShaderModification().pixel.texture_sign_static_mode;
+      spv::Id swizzled_signs_word;
+      if (texture_sign_static_mode == 1 || texture_sign_static_mode == 2) {
+        swizzled_signs_word = builder_->makeUintConstant(
+            (texture_sign_static_mode == 2
+                 ? uint32_t(xenos::TextureSign::kSigned)
+                 : uint32_t(xenos::TextureSign::kUnsigned)) *
+            0x01010101u);
+      } else {
+        swizzled_signs_word =
+            builder_->createLoad(builder_->createAccessChain(
+                                     spv::StorageClassUniform,
+                                     uniform_system_constants_, id_vector_temp_),
+                                 spv::NoPrecision);
+      }
       uint32_t swizzled_signs_word_offset = 8 * (fetch_constant_index & 3);
 
       spv::Builder::TextureParameters texture_parameters = {};

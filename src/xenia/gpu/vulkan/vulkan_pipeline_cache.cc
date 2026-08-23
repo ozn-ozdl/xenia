@@ -397,8 +397,8 @@ VulkanPipelineCache::GetCurrentVertexShaderModification(
 
 SpirvShaderTranslator::Modification
 VulkanPipelineCache::GetCurrentPixelShaderModification(
-    const Shader& shader, uint32_t interpolator_mask,
-    uint32_t param_gen_pos) const {
+    const Shader& shader, uint32_t interpolator_mask, uint32_t param_gen_pos,
+    uint32_t texture_sign_static_mode) const {
   assert_true(shader.type() == xenos::ShaderType::kPixel);
   assert_true(shader.is_ucode_analyzed());
   const auto& regs = register_file_;
@@ -409,6 +409,10 @@ VulkanPipelineCache::GetCurrentPixelShaderModification(
               regs.Get<reg::SQ_PROGRAM_CNTL>().ps_num_reg)));
 
   modification.pixel.interpolator_mask = interpolator_mask;
+  // Static texture sign resolution (--vulkan_static_texture_signs), computed
+  // by the command processor from the current texture bindings.
+  modification.pixel.texture_sign_static_mode =
+      texture_sign_static_mode & 0x3u;
   xenos::MsaaSamples msaa_samples =
       regs.Get<reg::RB_SURFACE_INFO>().msaa_samples;
   if (cvars::vulkan_debug_force_1x_msaa ||

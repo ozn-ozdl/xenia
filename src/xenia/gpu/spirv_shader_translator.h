@@ -89,6 +89,11 @@ class SpirvShaderTranslator : public ShaderTranslator {
       // pre-multiply. Only RT0 is supported for now.
       xenos::BlendFactor rt0_blend_rgb_factor_for_premult : 5;
       xenos::BlendFactor rt0_blend_a_factor_for_premult : 5;
+      // Static texture sign resolution (--vulkan_static_texture_signs):
+      // 0 = runtime branches on the swizzled signs system constant (default),
+      // 1 = all used textures bound as unsigned (always sample the unsigned
+      // view), 2 = all used textures bound as signed.
+      uint32_t texture_sign_static_mode : 2;
     } pixel;
     uint64_t value = 0;
 

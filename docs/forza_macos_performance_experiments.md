@@ -6833,3 +6833,107 @@ Also added: translated-SPIR-V dumping. When --dump_shaders is set,
 VulkanShader::VulkanTranslation::GetOrCreateShaderModule now writes
 `shader_<hash>_<modification>.<vert|frag>.spv` next to the ucode dumps, for
 spirv-dis offline analysis.
+
+## Static Texture Sign Specialization: Scope, 2026-08-23
+
+### Problem (SPIR-V evidence)
+
+Every guest texture fetch compiles to TWO nested runtime branches + phi chain:
+outer branch picks the signed (_s) vs unsigned (_u) sampled image; inner
+picks bound-vs-constant-zero. Conditions load
+`xe_uniform_system_constants[kSystemConstantTextureSwizzledSigns]` bits -
+draw-uniform data - so the shader carries 2x sampled-image loads and samples,
+plus heavy branching/register pressure. In ps_E9CD565D9C61D037 (the top
+fragment shader, ~130-155 us/pass): 8 guest fetches -> 16 OpImageSampleExplicitLod,
+388 select/branch constructs, 195 blocks. The two top-frequency shaders show
+the same 2x doubling.
+
+### Root structure
+
+- CPU source of truth: TextureCache::GetActiveTextureSwizzledSigns(index)
+  (texture_cache.h:140) - one byte per fetch constant, four 2-bit
+  xenos::TextureSign values (per swizzled component), consumed at
+  vulkan_command_processor.cc:5696 when updating system constants.
+- Translator: spirv_shader_translator_fetch.cc ~1435-2050 loads the word,
+  extracts per-component signs, derives is_all_signed/is_any_signed, and
+  SampleTexture branches between image_2d_array_or_cube_unsigned/_signed.
+- Mixed per-component signs are legal (rare in practice); all-signed and
+  all-unsigned dominate.
+
+### Chosen design: bake the sign bytes into the pipeline modification
+
+The signs are draw state like everything already baked into Modification
+(interpolator mask, depth/stencil mode). Baking them makes each fetch a
+single direct sample against ONE view:
+
+1. Widen SpirvShaderTranslator::Modification from uint64 to two words
+   (kVersion bump -> pipeline/translation caches invalidate cleanly).
+   Pixel word1 has only 5 free bits - insufficient for up to 32 fetch
+   constants x 8-bit sign bytes, hence widening rather than packing.
+2. New pixel modification fields: static_texture_signs flag +
+   up to 8 used-binding sign bytes (bindings enumerated by
+   SpirvShader::texture_bindings_, <= kMaxTextureFetchConsts but practically
+   small); bindings beyond storage keep the runtime path.
+3. SpirvShaderTranslator: when the flag is set, emit the per-binding sign
+   bytes as OpConstant instead of uniform loads; SampleTexture then takes the
+   single-view direct-sample path (all-unsigned -> _u; all-signed -> _s;
+   mixed -> keep today's dual-sample + per-component selects, unchanged).
+4. Pipeline keying: PipelineDescription gains the second modification word
+   for VS/PS (vertex too for parity); hashing/comparison updated. Translation
+   caching keys on the full modification automatically once widened.
+5. Descriptor sets stay unchanged (both views remain bound; the shader just
+   stops referencing one, which compilers dead-strip).
+
+### Ripple points (verified)
+
+- spirv_shader_translator.h:30-99 (union + kVersion=11 -> bump)
+- spirv_shader_translator.cc GetDefaultVertex/PixelShaderModification
+  (:404/:408) return types
+- vulkan_pipeline_cache.h:215-274 PipelineDescription vertex/pixel_shader_modification (+hash), :1145-1150 population
+- vulkan_pipeline_cache.cc GetCurrentVertex/PixelShaderModification (:360/:399)
+  - new: fill sign bytes from texture_cache_->GetActiveTextureSwizzledSigns
+    for the shader's texture_bindings_
+- shader storage (InitializeShaderStorage) persistence format: keyed by
+  modification - version bump handles invalidation; verify any serialized
+  modification width
+- dxbc_shader_translator has its own parallel path - untouched
+
+### Phases
+
+P0 (this commit): scope documentation.
+P1: widen Modification + version bump; build green with runtime path only.
+P2: fill static signs in pipeline cache; translator constant-sign emission
+    with single-view sampling for pure cases.
+P3: A/B: HUD in the parked night scene; expect ps_E9CD565D avg-pass cost to
+    drop materially; watch pipeline count growth (log pipelines created).
+Risk: moderate (translator + keying), fully gated by the modification flag
+bit (absent = exact current codegen).
+
+### Implementation note: 2-bit mode fits without modification widening
+
+While implementing, a much narrower encoding emerged: the pixel modification
+word 1 had exactly enough free bits (27 used of 32) for a 2-bit
+`texture_sign_static_mode` (0 runtime / 1 all-unsigned / 2 all-signed). The
+translator then bakes the entire swizzled-signs system-constant word as an
+OpConstant (0x00000000 or 0x01010101 replicated); every BitFieldUExtract,
+comparison and branch built from it becomes constant - MoltenVK/Metal
+compile-time folds them to one direct sample of one view. Mixed-sign shaders
+keep mode 0 and today's codegen bit-for-bit.
+
+Implemented:
+- Modification.pixel.texture_sign_static_mode : 2
+  (spirv_shader_translator.h).
+- --vulkan_static_texture_signs (default off).
+- VulkanCommandProcessor::GetStaticTextureSignMode: pure mode from
+  TextureCache::GetActiveTextureSwizzledSigns over the shader's texture
+  bindings (all bytes == 0x55 -> mode 2; all components kUnsigned -> mode 1;
+  anything mixed/biased/gamma -> mode 0). Computed per draw, so a guest
+  changing fetch constants re-keys the pipeline automatically.
+- VulkanPipelineCache::GetCurrentPixelShaderModification takes the mode.
+- spirv_shader_translator_fetch.cc: swizzled signs word baked as constant
+  under modes 1/2 (covers both kTextureFetch and kGetTextureComputedLod).
+
+No base-class (Shader::Translation) changes were needed; the previously
+scoped 256-bit widening is unnecessary. Consistency between the baked mode
+and the bound _u/_s descriptors is guaranteed because both derive from the
+same GetActiveTextureSwizzledSigns state within the same draw.
