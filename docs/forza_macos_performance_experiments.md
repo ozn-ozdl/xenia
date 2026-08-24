@@ -7172,3 +7172,40 @@ Tier 2) with batched dispatch into ONE encoder per frame at a single
 quiescent point. Note: the pre-existing main-menu stall (reproduces on plain
 Vulkan) interfered with two measurement runs; runs above are from clean
 sessions.
+
+## 2026-08-24 (afternoon): MoltenVK in-place compute barriers - correct, neutral; boundary attribution corrected
+
+Follow-up to the Tier 1 negative result: patched MoltenVK 1.4.1 (local fork,
+~/Code/Projects/xeniaMacOs/MoltenVK @ eff9520) to keep the open serial
+compute encoder across vkCmdPipelineBarrier when every barrier source is
+compute-produced, instead of ending the encoder per barrier. Ordering via
+the encoder's serial dispatch type + fence-slot publication (updateFence
+before setBarrier, so later encoders wait on this encoder's completion
+fence). Three earlier variants were wrong and are documented in the fork
+history: in-encoder fence waits self-deadlock (updateFence signals at
+encoder completion -> GPU reset -> tile corruption); dispatchBarrier and
+setBarrier no longer exist on macOS 26 (unrecognized selector).
+
+Result: visually clean, stable (9400+ frames), but encoder A/B is NEUTRAL -
+median ~475 encoders/frame (466-511) vs 468 baseline, spans 7.5-8.0 ms vs
+7.5 ms. In-place hits ~10/frame vs ~215 barrier commands/frame.
+
+### Corrected attribution (closes the 08-23 barrier theory)
+
+A barrier only breaks an encoder when one is OPEN. Most of the ~215 barrier
+commands/frame fire between render passes with no open encoder - they never
+created boundaries. The ~475-500 boundaries/frame are render pass begins
+(~209/frame) and encoder-type switches (render<->compute<->blit), which are
+inherent to the command stream. Even eliminating the barrier-induced breaks
+entirely cannot move the total materially. The "~430 single-entry barrier
+flushes" measured on 08-23 were real, but their causal link to the encoder
+count was wrong.
+
+### Conclusion
+
+Both attack angles on the encoder-boundary count (native Metal streams,
+MoltenVK barrier handling) are now measured dead ends for this workload.
+Remaining theoretical lever: reducing render pass count itself (the parked
+lazy-resolve project, est. ceiling ~0.5-0.8 ms/frame GPU + CPU encoder
+churn share). Patch kept in the fork (default behavior unchanged for
+non-matching barriers) as infrastructure; not upstreamed.
