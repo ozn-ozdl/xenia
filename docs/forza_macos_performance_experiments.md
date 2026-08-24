@@ -7246,3 +7246,23 @@ submissions order against it GPU-side. Correctness still requires the
 range/reuse tracking from the design doc before deferring work past source
 mutation. Next step if pursued: re-run Tier 1 texture loads with handoff
 instead of AwaitQuiescenceForNativeMetal, A/B the frame spans.
+
+### Mixed-sign extension result, 2026-08-25
+
+After removing the mixed-sign rejection, an 8 s gameplay trace attributed
+ps_E9CD565D9C61D037 (the top fragment shader) at **59.16 us per pass versus
+~130-173 us in the pre-specialization traces** - roughly a 2.5-3x per-pass
+reduction on the shader that was 16-25% of draw-pass render GPU time
+(~3 passes/frame). Visuals confirmed correct by the user, including the
+previously-affected lighting. 178 of 306 traced frames aligned cleanly
+(the window spans a scene transition; per-pass averages are the signal,
+not the window totals). The runtime (branched) variant of the shader is now
+only created once per session as a first-draw artifact (texture bindings are
+empty before the first translation, so draw #1 uses mode 0; static pipelines
+take over from draw 2).
+
+Remaining ranked targets after this: clear/transfer passes at their measured
+MoltenVK floor (~136/frame in night scenes, replacement proven a regression);
+ps_21937679208E59A5 frequency (48 small passes/frame, guest-driven); 12 depth
+clears/frame (compute depth writes infeasible on Metal). The shader-level GPU
+campaign has harvested its primary target.
