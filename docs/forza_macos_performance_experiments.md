@@ -7209,3 +7209,40 @@ Remaining theoretical lever: reducing render pass count itself (the parked
 lazy-resolve project, est. ceiling ~0.5-0.8 ms/frame GPU + CPU encoder
 churn share). Patch kept in the fork (default behavior unchanged for
 non-matching barriers) as infrastructure; not upstreamed.
+
+## 2026-08-24 (evening): MTLSharedEvent handoff experiment - PASS, unblocks native Metal streams
+
+The Tier 1 negative was caused by sync contract v1 (per-dispatch CPU pipeline
+drains), not by the native dispatch itself. This experiment validates the
+removal path: MTLSharedEvent handoff between native Metal command buffers and
+MoltenVK submissions.
+
+Mechanism (all stock MoltenVK 1.4.1, no patching): MVK timeline semaphores
+are ALREADY backed by MTLSharedEvent (MVKTimelineSemaphoreMTLEvent); chaining
+VkExportMetalObjectCreateInfoEXT(METAL_SHARED_EVENT) at vkCreateSemaphore and
+exporting via vkExportMetalObjectsEXT yields the raw id<MTLSharedEvent>.
+Native command buffers use encodeSignalEvent/encodeWaitForEvent; Vulkan
+submissions use the timeline semaphore normally - MVK encodes GPU-side waits
+(isUsingCommandEncoding=true), so vkQueueSubmit never blocks.
+
+Tool: tools/shared_event_handoff_test.mm (standalone, links -lvulkan +
+Metal; VK_DRIVER_FILES selects the driver).
+
+Results (macOS 26.5, M1 Pro, patched and stock MVK):
+- Test A (native signal -> Vulkan timeline wait): 1000/1000 PASS. Submit
+  issued BEFORE the signal exists returns <5 ms every time; Vulkan work
+  correctly ordered after the native dispatch (buffer contents verified).
+- Test B (Vulkan signal -> native encodeWaitForEvent): 1000/1000 PASS.
+- Both orderings hold with zero CPU waits on Vulkan APIs; host only polls
+  MTLSharedEvent.signaledValue.
+
+### Conclusion
+
+The sync contract v1 blocker is removable with stock MVK capabilities. This
+re-opens native Metal replacement work with a viable performance model:
+batch native dispatches (Tier 2 resolve/clear/materialization kernels, or
+re-attempted texture loads), signal the shared event, and let Vulkan
+submissions order against it GPU-side. Correctness still requires the
+range/reuse tracking from the design doc before deferring work past source
+mutation. Next step if pursued: re-run Tier 1 texture loads with handoff
+instead of AwaitQuiescenceForNativeMetal, A/B the frame spans.
