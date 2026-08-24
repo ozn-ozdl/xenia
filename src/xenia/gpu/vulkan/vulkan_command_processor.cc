@@ -2521,28 +2521,19 @@ bool VulkanCommandProcessor::GetStaticTextureSignWords(
   // deterministic in the register values, so it returns exactly what
   // RequestTextures will store for these fetch constants.
   //
-  // A byte (one fetch constant) is statically encodable if all four
-  // components are kSigned (sample the signed view directly), or none is
-  // kSigned (sample the unsigned view; unsigned needs no conversion, biased
-  // is 2x-1, gamma is the piecewise-linear curve - all pure functions of the
-  // sampled value, emitted explicitly). Mixed kSigned / non-kSigned
-  // components would need both views plus per-component selection - keep the
-  // runtime branches for shaders containing such fetch constants.
-  constexpr uint8_t kAllSignedByte =
-      uint8_t(xenos::TextureSign::kSigned) * 0b01010101;
+  // Every sign combination is statically encodable: the baked words make all
+  // sign branches constant, so the existing per-component selection code
+  // folds to direct samples of the needed views. Pure all-signed bytes
+  // sample the signed view directly; all-unsigned (and biased/gamma, which
+  // are pure functions of the unsigned sample) sample the unsigned view;
+  // mixed bytes sample both views with per-component selection - in every
+  // case RequestTextures binds exactly the views the baked words select,
+  // since both are derived from the same fetch constants.
   for (const SpirvShader::TextureBinding& binding : texture_bindings) {
     uint8_t swizzled_signs;
     TextureCache::ComputeSwizzledSigns(
         register_file_->GetTextureFetch(binding.fetch_constant),
         swizzled_signs);
-    bool has_signed = false;
-    for (uint32_t i = 0; i < 4; ++i) {
-      has_signed |= ((swizzled_signs >> (2 * i)) & 0x3u) ==
-                    uint32_t(xenos::TextureSign::kSigned);
-    }
-    if (has_signed && swizzled_signs != kAllSignedByte) {
-      return false;
-    }
     sign_words[binding.fetch_constant >> 2] |=
         uint32_t(swizzled_signs)
         << (8 * (binding.fetch_constant & 3));
