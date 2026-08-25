@@ -7266,3 +7266,32 @@ MoltenVK floor (~136/frame in night scenes, replacement proven a regression);
 ps_21937679208E59A5 frequency (48 small passes/frame, guest-driven); 12 depth
 clears/frame (compute depth writes infeasible on Metal). The shader-level GPU
 campaign has harvested its primary target.
+
+## GPU Counter / Shader Profiler Feasibility Probe, 2026-08-25
+
+Goal: true GPU-side per-shader execution times (the last unmeasured layer;
+encoders-list durations proved to be CPU-side recording times).
+
+Results across three capture routes on macOS 26.5 / M1 Pro:
+
+- TEMPLATE="Game Performance" (headless attach + launch): the capture
+  contains metal-shader-profiler-shader-list (compiled Metal functions with
+  PC ranges, 0.5-0.8 MB) but metal-shader-profiler-intervals (Shader
+  Timeline), gpu-counter-value and metal-gpu-counter-intervals are all
+  schema-only/empty. metal-gpu-execution-points has 24k GPU work-unit
+  begin/end pairs but covers a small subset of GPU busy time (~0.5 s of ~5 s).
+- UI recording + save: identical outcome (shader-list yes, intervals and
+  counters empty).
+- No explicit --instrument name for a shader profiler / GPU counters exists
+  (probed: shaderprofiler, gpu-counters, gpucounters, metal-gpu-counters,
+  shader-profile - all rejected).
+
+Verdict: per-shader GPU execution attribution is not reachable headlessly on
+this stack, and the UI capture did not populate the Shader Timeline either
+(possibly requires adding a specific instrument in the UI that this macOS
+version does not offer for this template). Measurement floor reached:
+CPU-side ordinal attribution (shipped), HUD channel aggregates, and the
+documented structural floors are the available signal. Remaining ranked
+targets unchanged: A64 codegen trio (host-carry XER[CA], packed/lazy CR, CTR
+pinning) for the guest-bound driving scenes; cross-title hardening of the
+shipped flag package.
