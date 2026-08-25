@@ -5,6 +5,20 @@ cmake_minimum_required(VERSION 3.20)
 # - VS generator: CMAKE_GENERATOR_PLATFORM (from -A flag) takes priority.
 # - Ninja/Makefiles: CMAKE_SYSTEM_PROCESSOR (set via -DCMAKE_SYSTEM_NAME
 #   + -DCMAKE_SYSTEM_PROCESSOR for cross-compile, or auto-detected natively).
+if(NOT CMAKE_SYSTEM_PROCESSOR)
+  # Before project(), CMake has not yet populated the host processor type on
+  # all generator/version combinations. Fall back to uname so fresh configure
+  # trees do not misdetect arm64 hosts as x86_64.
+  execute_process(
+    COMMAND uname -m
+    OUTPUT_VARIABLE _XE_UNAME_MACHINE
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+    RESULT_VARIABLE _XE_UNAME_RESULT)
+  if(_XE_UNAME_RESULT EQUAL 0 AND _XE_UNAME_MACHINE)
+    set(CMAKE_SYSTEM_PROCESSOR "${_XE_UNAME_MACHINE}")
+  endif()
+endif()
 if(CMAKE_GENERATOR_PLATFORM)
   if(CMAKE_GENERATOR_PLATFORM STREQUAL "ARM64")
     set(XE_TARGET_AARCH64 TRUE)

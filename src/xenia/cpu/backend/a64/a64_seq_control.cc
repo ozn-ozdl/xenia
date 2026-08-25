@@ -32,11 +32,186 @@ struct BRANCH : Sequence<BRANCH, I<OPCODE_BRANCH, VoidOp, LabelOp>> {
 EMITTER_OPCODE_TABLE(OPCODE_BRANCH, BRANCH);
 
 // ============================================================================
+// OPCODE_BRANCH_TRUE / OPCODE_BRANCH_FALSE - lazy guest-CR fast path
+// ============================================================================
+// The PPC frontend's UpdateCR emits interleaved COMPARE + STORE_CONTEXT pairs
+// for the lt/gt/eq bytes of one CR field, and guest conditional branches read
+// one of those bytes back (LoadCRField) and test it. When a BRANCH_TRUE/
+// BRANCH_FALSE directly consumes such a LOAD_CONTEXT and nothing but flag-
+// preserving STORE_CONTEXTs separates the producing integer COMPARE from the
+// branch, host NZCV still holds the guest comparison result - so the entire
+// chain collapses to a single b.<cond> and the cset/ldrb/cbnz round-trip
+// disappears. The context stores are kept; they remain correct for any other
+// reader.
+namespace {
+
+Xbyak_aarch64::Cond InvertArmCond(Xbyak_aarch64::Cond c) {
+  switch (c) {
+    case Xbyak_aarch64::EQ:
+      return Xbyak_aarch64::NE;
+    case Xbyak_aarch64::NE:
+      return Xbyak_aarch64::EQ;
+    case Xbyak_aarch64::LT:
+      return Xbyak_aarch64::GE;
+    case Xbyak_aarch64::GE:
+      return Xbyak_aarch64::LT;
+    case Xbyak_aarch64::LE:
+      return Xbyak_aarch64::GT;
+    case Xbyak_aarch64::GT:
+      return Xbyak_aarch64::LE;
+    case Xbyak_aarch64::CC:
+      return Xbyak_aarch64::CS;
+    case Xbyak_aarch64::CS:
+      return Xbyak_aarch64::CC;
+    case Xbyak_aarch64::LS:
+      return Xbyak_aarch64::HI;
+    case Xbyak_aarch64::HI:
+      return Xbyak_aarch64::LS;
+    default:
+      return c;
+  }
+}
+
+bool TryEmitGuestCondBranch(A64Emitter& e, const hir::Instr* br,
+                            const Xbyak_aarch64::Label& label,
+                            bool branch_if_set) {
+  auto is_icompare = [](hir::Opcode op) {
+    switch (op) {
+      case hir::OPCODE_COMPARE_EQ:
+      case hir::OPCODE_COMPARE_NE:
+      case hir::OPCODE_COMPARE_SLT:
+      case hir::OPCODE_COMPARE_SLE:
+      case hir::OPCODE_COMPARE_SGT:
+      case hir::OPCODE_COMPARE_SGE:
+      case hir::OPCODE_COMPARE_ULT:
+      case hir::OPCODE_COMPARE_ULE:
+      case hir::OPCODE_COMPARE_UGT:
+      case hir::OPCODE_COMPARE_UGE:
+        return true;
+      default:
+        return false;
+    }
+  };
+
+  const hir::Instr* cmp = nullptr;
+  const hir::Instr* br_prev = br->prev;
+  if (br_prev && br_prev->GetOpcodeNum() == hir::OPCODE_LOAD_CONTEXT &&
+      br_prev->dest == br->src1.value) {
+    // Unpromoted shape: BRANCH consumes a CR-byte LOAD_CONTEXT fed by a
+    // STORE_CONTEXT from a compare. Walk the flag-preserving stores back to
+    // that compare.
+    const uint64_t cr_offset = br_prev->src1.offset;
+    const hir::Instr* feeding_store = nullptr;
+    const hir::Instr* prev = br_prev->prev;
+    while (prev && prev->GetOpcodeNum() == hir::OPCODE_STORE_CONTEXT) {
+      if (!feeding_store && prev->src1.offset == cr_offset) {
+        feeding_store = prev;
+      }
+      prev = prev->prev;
+    }
+    if (!feeding_store || !prev || !is_icompare(prev->GetOpcodeNum()) ||
+        prev->dest != feeding_store->src2.value) {
+      return false;
+    }
+    cmp = prev;
+  } else {
+    // Promoted shape: BRANCH consumes the compare result value directly.
+    // UpdateCR emits interleaved compare/store pairs for the lt/gt/eq bits
+    // of the same source pair, so walk back through flag-preserving
+    // STORE_CONTEXTs and same-source COMPAREs until the compare that produced
+    // this branch's condition value. Every compare seen shares the same
+    // operand pair, hence the same NZCV relation, so projecting any of them
+    // (the producer's own condition) is exact.
+    const hir::Value* cond_value = br->src1.value;
+    const hir::Value* src1 = nullptr;
+    const hir::Value* src2 = nullptr;
+    const hir::Instr* prev = br->prev;
+    while (prev) {
+      const hir::Opcode op = prev->GetOpcodeNum();
+      if (op == hir::OPCODE_STORE_CONTEXT) {
+        prev = prev->prev;
+        continue;
+      }
+      if (!is_icompare(op)) {
+        return false;
+      }
+      if (!src1) {
+        src1 = prev->src1.value;
+        src2 = prev->src2.value;
+      } else if (prev->src1.value != src1 || prev->src2.value != src2) {
+        return false;
+      }
+      if (op == hir::OPCODE_ASSIGN && prev->dest == cond_value) {
+        // Optimization passes may re-expose the condition through a copy;
+        // follow it and keep scanning for the producing compare.
+        cond_value = prev->src1.value;
+        prev = prev->prev;
+        continue;
+      }
+      if (prev->dest == cond_value) {
+        cmp = prev;
+        break;
+      }
+      prev = prev->prev;
+    }
+    if (!cmp) {
+      return false;
+    }
+  }
+  Xbyak_aarch64::Cond cond;
+  switch (cmp->GetOpcodeNum()) {
+    case hir::OPCODE_COMPARE_EQ:
+      cond = Xbyak_aarch64::EQ;
+      break;
+    case hir::OPCODE_COMPARE_NE:
+      cond = Xbyak_aarch64::NE;
+      break;
+    case hir::OPCODE_COMPARE_SLT:
+      cond = Xbyak_aarch64::LT;
+      break;
+    case hir::OPCODE_COMPARE_SLE:
+      cond = Xbyak_aarch64::LE;
+      break;
+    case hir::OPCODE_COMPARE_SGT:
+      cond = Xbyak_aarch64::GT;
+      break;
+    case hir::OPCODE_COMPARE_SGE:
+      cond = Xbyak_aarch64::GE;
+      break;
+    case hir::OPCODE_COMPARE_ULT:
+      cond = Xbyak_aarch64::CC;
+      break;
+    case hir::OPCODE_COMPARE_ULE:
+      cond = Xbyak_aarch64::LS;
+      break;
+    case hir::OPCODE_COMPARE_UGT:
+      cond = Xbyak_aarch64::HI;
+      break;
+    case hir::OPCODE_COMPARE_UGE:
+      cond = Xbyak_aarch64::CS;
+      break;
+    default:
+      return false;
+  }
+  if (!branch_if_set) {
+    cond = InvertArmCond(cond);
+  }
+  e.b(cond, label);
+  return true;
+}
+
+}  // namespace
+
+// ============================================================================
 // OPCODE_BRANCH_TRUE
 // ============================================================================
 struct BRANCH_TRUE_I8
     : Sequence<BRANCH_TRUE_I8, I<OPCODE_BRANCH_TRUE, VoidOp, I8Op, LabelOp>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    if (TryEmitGuestCondBranch(e, i.instr, e.GetLabel(i.src2.value->id),
+                               true)) {
+      return;
+    }
     e.cbnz(i.src1, e.GetLabel(i.src2.value->id));
   }
 };
@@ -82,6 +257,10 @@ EMITTER_OPCODE_TABLE(OPCODE_BRANCH_TRUE, BRANCH_TRUE_I8, BRANCH_TRUE_I16,
 struct BRANCH_FALSE_I8
     : Sequence<BRANCH_FALSE_I8, I<OPCODE_BRANCH_FALSE, VoidOp, I8Op, LabelOp>> {
   static void Emit(A64Emitter& e, const EmitArgType& i) {
+    if (TryEmitGuestCondBranch(e, i.instr, e.GetLabel(i.src2.value->id),
+                               false)) {
+      return;
+    }
     e.cbz(i.src1, e.GetLabel(i.src2.value->id));
   }
 };

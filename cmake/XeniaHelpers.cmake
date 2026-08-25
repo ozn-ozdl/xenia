@@ -303,6 +303,11 @@ function(xe_test_suite name base_path)
   if(ARG_LINKS)
     target_link_libraries(${name} PRIVATE ${ARG_LINKS})
   endif()
+  if(APPLE)
+    # Static FFmpeg archives reference iconv; the main app links it explicitly
+    # and test suites that pull those archives in transitively need it too.
+    target_link_libraries(${name} PRIVATE iconv)
+  endif()
   xe_target_defaults(${name})
   set_target_properties(${name} PROPERTIES FOLDER "tests")
 
