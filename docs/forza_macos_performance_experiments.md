@@ -7295,3 +7295,73 @@ documented structural floors are the available signal. Remaining ranked
 targets unchanged: A64 codegen trio (host-carry XER[CA], packed/lazy CR, CTR
 pinning) for the guest-bound driving scenes; cross-title hardening of the
 shipped flag package.
+
+## Host CPU Threading: XMA Worker Polling and MaybeYield, 2026-08-25
+
+Goal: quantify and reduce host CPU overhead found in a `Game Performance`
+Instruments capture (`XeniaTrace.trace`) of steady Forza driving, without
+regressing the FH1 engine-audio fix that restored continuous XMA polling.
+
+### Trace findings (baseline run, 0.85 s window)
+
+| Metric | Value |
+| --- | ---: |
+| Total CPU across threads | `3.84 s` (~4.5 cores busy) |
+| `swtch_pri` self time | `481 ms` (`12.5%` of all CPU), via `xe::threading::MaybeYield` |
+| XMA Decoder thread self time | `297 ms` (~35% of a core): context scan + yield per pass |
+| GPU busy (union of channel intervals) | ~`54%` (not GPU-bound overall) |
+| Top GPU limiter | ALU `19%` mean, `100%` peaks; MMU TLB miss spikes to `99%` |
+| Frame submission cadence | median `7.9 ms`, p90 `14.9 ms` |
+
+The `swtch_pri` cost came from two callers: guest `NtYieldExecution` spin
+loops and the XMA worker loop's per-pass `MaybeYield`.
+
+### Changes attempted
+
+- Baseline committed as `6ca474c63`.
+- `186c22634`: (A) cap the XMA active-phase poll with a `Wait(work_event_, 1ms)`
+  timed wait; (B) make `MaybeYield` a pure scheduling hint - `thread_switch(
+  THREAD_NULL, SWITCH_OPTION_DEPRESS, 1)` on macOS, `sched_yield()` without
+  `__sync_synchronize` on POSIX, matching the Windows implementation which
+  never had a fence. Safe because the db16cyc path already had an explicit
+  opt-in no-fence variant.
+- Re-trace after A+B: `swtch_pri` `481 -> 24 ms`, XMA thread `297 -> 15 ms`,
+  total CPU `3.84 -> 2.07 s`, frame pacing unchanged. User reported slightly
+  more audio choppiness.
+- `9c8a5ac42`: replaced the fixed 1 ms wait with an adaptive `Sleep(300us)`
+  whenever the previous pass decoded. Audio became clearly worse.
+- `837b74eec`: reverted all XMA worker wait changes; `WorkerThreadMain` is
+  byte-identical to the baseline restore again. B was kept.
+
+### Conclusion
+
+- FH1's memory-driven XMA contexts genuinely depend on near-continuous
+  scanning. Any inter-pass sleep (1 ms or 300 us) audibly degraded engine
+  audio. Do not revisit wait/sleep caps on the XMA worker loop.
+- The fence-free cheap `MaybeYield` is retained; it keeps most of the win
+  (the remaining `NtYieldExecution` guest spins are far cheaper per call).
+
+### Possible next change (not implemented)
+
+Reclaim the XMA thread's idle CPU by making the scan cheaper or the wakeup
+event-driven per context, never by delaying passes:
+
+1. Cheaper scan, same cadence: skip the per-context `xe_mutex` acquire in
+   `XmaContextNew::Work()` when the atomically-read enabled/allocated state
+   has not changed since the last empty pass (re-check under lock only on
+   state change). Preserves exact decode timing; reduces lock traffic and
+   cache-line contention with guest threads writing context memory.
+2. Watched-memory wakeups: intercept writes to the XMA context array range
+   (physical-heap write hooks / invalidation callbacks) and signal
+   `work_event_` only when a mapped context actually changes; worker then
+   waits with a short periodic safety rescan (e.g., 2 ms) as a fallback.
+   Closest to hardware semantics (decode within microseconds of a context
+   write) with zero spinning. Higher risk: touches guest memory hot paths;
+   must prove no missed wakeups. Gate behind a flag such as
+   `--xma_watch_context_writes` with the spin loop as default.
+3. Per-context completion events instead of the single shared event, so
+   `SignalWorkDone` does not wake unrelated waiters.
+
+Expected ceiling if fully successful: roughly one core of host CPU returned
+under recorder load (less without Instruments), no FPS change expected -
+this is efficiency/priority headroom, not a frame-time lever.
