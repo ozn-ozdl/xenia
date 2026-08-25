@@ -36,6 +36,7 @@ cd "$(dirname "$0")/.."
 GAME_PATH="${GAME_PATH:-../forzaHorizon.iso}"
 DURATION="${1:-60}"
 OUT="${2:-/tmp/xenia_gpu_$(date +%Y%m%d_%H%M%S).trace}"
+TEMPLATE="${TEMPLATE:-Metal System Trace}"
 
 if [ "$1" = "--attach" ]; then
   ATTACH=1
@@ -91,7 +92,7 @@ if [ -z "$FREE_KB" ] || [ "$FREE_KB" -lt $((NEED_MB * 1024)) ]; then
   exit 1
 fi
 
-XCTRACE_ARGS=(--template "Metal System Trace" --time-limit "${DURATION}s"
+XCTRACE_ARGS=(--template "$TEMPLATE" --time-limit "${DURATION}s"
               --output "$OUT")
 
 if [ "$ATTACH" -eq 1 ]; then
