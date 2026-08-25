@@ -252,13 +252,18 @@ void XmaDecoder::WorkerThreadMain() {
       continue;
     }
 
-    // Active (or recently active): don't hot-spin between passes. A very
-    // short timed wait caps the poll rate while still waking instantly on
-    // any kick, so kick-driven contexts see no added latency and
-    // memory-driven contexts (Forza Horizon 1 engine audio) are still
-    // rescanned far faster than decoded audio is consumed.
-    xe::threading::Wait(work_event_.get(), false,
-                        std::chrono::milliseconds(1));
+    // Active (or recently active): don't hot-spin between passes, but keep
+    // the rescan latency low. While contexts are actively producing samples,
+    // a ~300 us micro-sleep keeps memory-driven contexts (Forza Horizon 1
+    // engine audio) near-continuous like the old spin loop at negligible CPU;
+    // otherwise cap the poll rate with a 1 ms timed wait on work_event_, which
+    // still wakes instantly on any kick so kick-driven streamers never lag.
+    if (did_work) {
+      xe::threading::Sleep(std::chrono::microseconds(300));
+    } else {
+      xe::threading::Wait(work_event_.get(), false,
+                          std::chrono::milliseconds(1));
+    }
   }
 }
 
