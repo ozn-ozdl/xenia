@@ -210,9 +210,11 @@ X_STATUS XmaDecoder::Setup(kernel::KernelState* kernel_state) {
 }
 
 void XmaDecoder::WorkerThreadMain() {
+  uint32_t idle_loop_count = 0;
   while (worker_running_) {
     // Okay, let's loop through XMA contexts to find ones we need to decode!
     bool did_work = false;
+    bool any_context_allocated = false;
     for (uint32_t n = 0; n < kContextCount; n++) {
       bool was_enabled = contexts_[n]->is_enabled() &&
                          contexts_[n]->is_allocated();
@@ -221,6 +223,8 @@ void XmaDecoder::WorkerThreadMain() {
         contexts_[n]->SignalWorkDone();
       }
       did_work = did_work || worked;
+      any_context_allocated =
+          any_context_allocated || contexts_[n]->is_allocated();
     }
 
     if (paused_) {
@@ -228,11 +232,26 @@ void XmaDecoder::WorkerThreadMain() {
       resume_fence_.Wait();
     }
 
-    if (did_work) {
-      std::this_thread::yield();
-      continue;
+    if (!did_work) {
+      idle_loop_count++;
+    } else {
+      idle_loop_count = 0;
     }
-    xe::threading::Wait(work_event_.get(), false);
+
+    if (idle_loop_count > 500) {
+      if (!any_context_allocated) {
+        // Nothing is using the decoder - sleep until the next kick.
+        xe::threading::Wait(work_event_.get(), false);
+      } else {
+        // Allocated contexts produced nothing this pass, but they may be
+        // driven by direct context-memory updates without a kick register
+        // write. Re-check shortly instead of stalling decode progress.
+        xe::threading::Wait(work_event_.get(), false,
+                            std::chrono::milliseconds(2));
+      }
+    }
+
+    xe::threading::MaybeYield();
   }
 }
 

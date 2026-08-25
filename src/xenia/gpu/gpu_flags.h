@@ -72,6 +72,8 @@ DECLARE_int32(vulkan_debug_line_draw_filter);
 
 DECLARE_bool(vulkan_debug_disable_depth_bias);
 
+DECLARE_bool(vulkan_debug_depth_draw_log);
+
 DECLARE_int32(vulkan_debug_host_vertex_shader_draw_filter);
 
 DECLARE_int32(vulkan_debug_guest_primitive_draw_filter);

@@ -168,6 +168,17 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   const Framebuffer* last_update_framebuffer() const {
     return last_update_framebuffer_;
   }
+  // Debug access to the depth render target of the last successful update
+  // (vulkan_debug_depth_draw_log) - nullptr if none is bound. Returns the
+  // pointer to identify the image across creation logs, and the raw
+  // RenderTargetKey word.
+  const void* DebugGetLastUpdateDepthRenderTarget(
+      uint32_t& key_out) const {
+    const RenderTarget* depth_render_target =
+        last_update_accumulated_render_targets()[0];
+    key_out = depth_render_target ? depth_render_target->key().key : 0;
+    return depth_render_target;
+  }
 
   // Using R16G16[B16A16]_SNORM, which are -1...1, not the needed -32...32.
   // Persistent data doesn't depend on this, so can be overriden by per-game

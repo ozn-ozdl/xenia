@@ -3193,11 +3193,24 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(
     dfn.vkUpdateDescriptorSets(device, 1, &input_attachment_write, 0, nullptr);
   }
 
-  return new VulkanRenderTarget(key, *this, image, memory, view_depth_color,
-                                view_depth_stencil, view_stencil,
-                                view_color_transfer_separate,
-                                descriptor_set_index_transfer_source,
-                                descriptor_set_index_input_attachment);
+  VulkanRenderTarget* render_target =
+      new VulkanRenderTarget(key, *this, image, memory, view_depth_color,
+                             view_depth_stencil, view_stencil,
+                             view_color_transfer_separate,
+                             descriptor_set_index_transfer_source,
+                             descriptor_set_index_input_attachment);
+  if (cvars::vulkan_debug_depth_draw_log && key.is_depth) {
+    // A newly created host depth image starts with undefined contents - any
+    // draw binding it before it has been fully written (or restored via an
+    // ownership transfer) will depth-test against garbage.
+    XELOGI(
+        "DepthDrawLog: new host depth image {} base_tiles {} "
+        "pitch_tiles_at_32bpp {} {}xMSAA {}",
+        static_cast<const void*>(render_target), key.base_tiles,
+        key.pitch_tiles_at_32bpp, uint32_t(1) << uint32_t(key.msaa_samples),
+        key.GetFormatName());
+  }
+  return render_target;
 }
 
 bool VulkanRenderTargetCache::IsHostDepthEncodingDifferent(

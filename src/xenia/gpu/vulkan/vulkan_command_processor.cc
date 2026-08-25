@@ -3265,6 +3265,66 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
           ? pixel_shader_translation->shader().ucode_data_hash()
           : 0;
 
+  if (cvars::vulkan_debug_depth_draw_log) {
+    // Log each unique combination of the guest depth/stencil state, the
+    // render pass depth attachment, and the bound host depth render target,
+    // so a draw that should be depth-occluded but isn't can be correlated
+    // with the depth image it is actually testing against (and whether that
+    // image was just created with undefined contents).
+    struct DepthDrawLogState {
+      uint64_t pixel_shader_hash;
+      uint32_t z_enable;
+      uint32_t z_write_enable;
+      uint32_t zfunc;
+      uint32_t stencil_enable;
+      uint32_t pass_depth_and_color_used;
+      uint32_t pass_depth_format;
+      uint32_t pass_msaa_samples;
+      const void* depth_render_target;
+      uint32_t depth_rt_key;
+      bool operator==(const DepthDrawLogState& other) const {
+        return pixel_shader_hash == other.pixel_shader_hash &&
+               z_enable == other.z_enable &&
+               z_write_enable == other.z_write_enable &&
+               zfunc == other.zfunc && stencil_enable == other.stencil_enable &&
+               pass_depth_and_color_used == other.pass_depth_and_color_used &&
+               pass_depth_format == other.pass_depth_format &&
+               pass_msaa_samples == other.pass_msaa_samples &&
+               depth_render_target == other.depth_render_target &&
+               depth_rt_key == other.depth_rt_key;
+      }
+    } state;
+    state.pixel_shader_hash = draw_label_pixel_hash_;
+    state.z_enable = uint32_t(normalized_depth_control.z_enable);
+    state.z_write_enable = uint32_t(normalized_depth_control.z_write_enable);
+    // xenos::CompareFunction: 0 kNever, 1 kLess, 2 kEqual, 3 kLessEqual,
+    // 4 kGreater, 5 kNotEqual, 6 kGreaterEqual, 7 kAlways.
+    state.zfunc = uint32_t(normalized_depth_control.zfunc);
+    state.stencil_enable = uint32_t(normalized_depth_control.stencil_enable);
+    const auto& render_pass_key =
+        render_target_cache_->last_update_render_pass_key();
+    state.pass_depth_and_color_used = render_pass_key.depth_and_color_used;
+    state.pass_depth_format = uint32_t(render_pass_key.depth_format);
+    state.pass_msaa_samples = uint32_t(render_pass_key.msaa_samples);
+    uint32_t depth_rt_key = 0;
+    state.depth_render_target =
+        render_target_cache_->DebugGetLastUpdateDepthRenderTarget(depth_rt_key);
+    state.depth_rt_key = depth_rt_key;
+    static DepthDrawLogState previous_state;
+    static bool previous_state_valid = false;
+    if (!previous_state_valid || !(state == previous_state)) {
+      previous_state = state;
+      previous_state_valid = true;
+      XELOGI(
+          "DepthDrawLog: px {:016X} z_en {} z_wr {} zfunc {} st_en {} | pass "
+          "dc_used {:X} dfmt {} msaa {} | depth RT {} key {:X}",
+          state.pixel_shader_hash, state.z_enable, state.z_write_enable,
+          state.zfunc, state.stencil_enable, state.pass_depth_and_color_used,
+          state.pass_depth_format, state.pass_msaa_samples,
+          state.depth_render_target, state.depth_rt_key);
+    }
+  }
+
   VkPipeline current_pipeline =
       pipeline->pipeline.load(std::memory_order_acquire);
   if (current_pipeline == VK_NULL_HANDLE) {

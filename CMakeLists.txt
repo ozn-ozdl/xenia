@@ -48,7 +48,7 @@ endif()
 # Multi-config generators (VS, Ninja Multi-Config)
 get_property(_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(_is_multi_config)
-  set(CMAKE_CONFIGURATION_TYPES "Checked;Debug;Release" CACHE STRING "" FORCE)
+  set(CMAKE_CONFIGURATION_TYPES "Checked;Debug;Release;RelWithDebInfo" CACHE STRING "" FORCE)
 endif()
 
 # Custom Checked configuration (ASan + debug runtime)

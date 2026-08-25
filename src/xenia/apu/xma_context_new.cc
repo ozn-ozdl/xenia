@@ -369,7 +369,9 @@ void XmaContextNew::Decode(XMA_CONTEXT_DATA* data) {
   bool is_loop_end_frame = false;
   if (data->loop_count > 0) {
     const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
-    is_loop_end_frame = (data->input_buffer_read_offset == loop_end);
+    // At or past: games may move the loop points while decoding, so the read
+    // offset can land beyond loop_end and must still trigger the loop.
+    is_loop_end_frame = (data->input_buffer_read_offset >= loop_end);
   }
 
   UpdateLoopStatus(data);
@@ -660,7 +662,7 @@ void XmaContextNew::UpdateLoopStatus(XMA_CONTEXT_DATA* data) {
            id(), data->input_buffer_read_offset, data->loop_end,
            data->loop_start, data->loop_count);
 
-  if (data->input_buffer_read_offset != loop_end) {
+  if (data->input_buffer_read_offset < loop_end) {
     return;
   }
 

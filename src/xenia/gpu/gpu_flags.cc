@@ -299,6 +299,14 @@ DEFINE_bool(vulkan_debug_disable_depth_bias, false,
             "zero in the FBO render target path.",
             "GPU");
 
+DEFINE_bool(
+    vulkan_debug_depth_draw_log, false,
+    "For Vulkan FBO draw artifact debugging, log each unique combination of "
+    "guest depth/stencil state, render pass depth attachment presence, and "
+    "the bound host depth render target, plus creation of new host depth "
+    "render target images and depth render target ownership transfers.",
+    "GPU");
+
 DEFINE_int32(vulkan_debug_host_vertex_shader_draw_filter, 0,
              "Temporary Vulkan host vertex shader draw diagnostic filter.\n"
              "0 = do not discard by host vertex shader type.\n"

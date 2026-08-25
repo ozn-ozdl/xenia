@@ -1618,6 +1618,24 @@ void RenderTargetCache::ChangeOwnership(
                       transfer_host_depth_source_rt_it != render_targets_.end()
                           ? transfer_host_depth_source_rt_it->second
                           : nullptr);
+                  if (cvars::vulkan_debug_depth_draw_log &&
+                      (dest.is_depth ||
+                       transfer_source_rt_it->second->key().is_depth)) {
+                    XELOGI(
+                        "DepthDrawLog: ownership transfer tiles [{}, {}) to "
+                        "{} base {} {}, source {} base {} {}{}",
+                        it->first, transfer_end_tiles,
+                        dest.is_depth ? "depth" : "color", dest.base_tiles,
+                        dest.GetFormatName(),
+                        transfer_source_rt_it->second->key().is_depth
+                            ? "depth"
+                            : "color",
+                        transfer_source.base_tiles,
+                        transfer_source_rt_it->second->key().GetFormatName(),
+                        transfer_host_depth_source.IsEmpty()
+                            ? ""
+                            : " (with host depth source)");
+                  }
                 }
               }
             }
