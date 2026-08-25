@@ -89,8 +89,10 @@ uint32_t current_thread_system_id() {
 }
 
 void MaybeYield() {
-  sched_yield();
-  __sync_synchronize();
+  // Pure scheduling hint, matching the Windows implementation (no memory
+  // fence). thread_switch with a short priority depression yields to any
+  // ready thread more cheaply than sched_yield()+dmb.
+  thread_switch(THREAD_NULL, SWITCH_OPTION_DEPRESS, 1);
 }
 
 void SyncMemory() { __sync_synchronize(); }

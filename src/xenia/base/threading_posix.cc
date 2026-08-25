@@ -143,8 +143,9 @@ uint32_t current_thread_system_id() {
 }
 
 void MaybeYield() {
+  // Pure scheduling hint, matching the Windows implementation (no memory
+  // fence).
   sched_yield();
-  __sync_synchronize();
 }
 
 void SyncMemory() { __sync_synchronize(); }
