@@ -242,28 +242,16 @@ void XmaDecoder::WorkerThreadMain() {
       if (!any_context_allocated) {
         // Nothing is using the decoder - sleep until the next kick.
         xe::threading::Wait(work_event_.get(), false);
-        continue;
+      } else {
+        // Allocated contexts produced nothing this pass, but they may be
+        // driven by direct context-memory updates without a kick register
+        // write. Re-check shortly instead of stalling decode progress.
+        xe::threading::Wait(work_event_.get(), false,
+                            std::chrono::milliseconds(2));
       }
-      // Allocated contexts produced nothing this pass, but they may be
-      // driven by direct context-memory updates without a kick register
-      // write. Re-check shortly instead of stalling decode progress.
-      xe::threading::Wait(work_event_.get(), false,
-                          std::chrono::milliseconds(2));
-      continue;
     }
 
-    // Active (or recently active): don't hot-spin between passes, but keep
-    // the rescan latency low. While contexts are actively producing samples,
-    // a ~300 us micro-sleep keeps memory-driven contexts (Forza Horizon 1
-    // engine audio) near-continuous like the old spin loop at negligible CPU;
-    // otherwise cap the poll rate with a 1 ms timed wait on work_event_, which
-    // still wakes instantly on any kick so kick-driven streamers never lag.
-    if (did_work) {
-      xe::threading::Sleep(std::chrono::microseconds(300));
-    } else {
-      xe::threading::Wait(work_event_.get(), false,
-                          std::chrono::milliseconds(1));
-    }
+    xe::threading::MaybeYield();
   }
 }
 
