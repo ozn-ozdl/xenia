@@ -582,6 +582,17 @@ class PosixCondition<Thread> final : public PosixConditionBase {
   bool Initialize(Thread::CreationParameters params,
                   ThreadStartData* start_data) {
     start_data->create_suspended = params.create_suspended;
+    // Reserve the initial suspend count here, before the thread exists —
+    // matching Windows CREATE_SUSPENDED semantics. The child thread must not
+    // arm this count itself: if a caller creates a suspended thread and
+    // immediately Resume()s it (e.g. KernelState::LaunchModule), the resume
+    // could observe count==0 and silently do nothing before the child had a
+    // chance to run, leaving the thread parked forever.
+    if (params.create_suspended) {
+      std::unique_lock lock(state_mutex_);
+      suspend_count_ = 1;
+      state_ = State::kSuspended;
+    }
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return false;
     if (pthread_attr_setstacksize(&attr, params.stack_size) != 0) {
@@ -806,13 +817,17 @@ class PosixCondition<Thread> final : public PosixConditionBase {
       *out_previous_suspend_count = suspend_count_;
     }
     --suspend_count_;
-    // If suspend count reaches 0, transition to running and wake the thread
+    // If suspend count reaches 0, transition to running and wake the thread.
+    // A thread that has not reached its start gate yet waits on the CV (which
+    // is notified below) rather than on the semaphore, so only post when the
+    // target could genuinely be parked in WaitSuspended().
     if (suspend_count_ == 0 && state_ == State::kSuspended) {
       state_ = State::kRunning;
-      // Post to the semaphore to wake the thread from WaitSuspended.
-      // sem_post is async-signal-safe, so this is safe even if called
-      // from unusual contexts.
-      sem_post(&suspend_sem_);
+      if (started_) {
+        // sem_post is async-signal-safe, so this is safe even if called
+        // from unusual contexts.
+        sem_post(&suspend_sem_);
+      }
     }
     state_signal_.notify_all();
     return true;
@@ -935,6 +950,11 @@ class PosixCondition<Thread> final : public PosixConditionBase {
   int exit_code_;
   State state_;             // Protected by state_mutex_
   uint32_t suspend_count_;  // Protected by state_mutex_
+  // Set once the thread body has reached its start gate (past creation).
+  // While false, Resume() must not sem_post: the initial wait is CV-based and
+  // the predicate recheck makes any notify unnecessary (and a post would
+  // leave a stale token that silently swallows a later real suspension).
+  bool started_ = false;  // Protected by state_mutex_
   sem_t suspend_sem_;       // Async-signal-safe suspend/resume semaphore
   mutable std::mutex state_mutex_;
   mutable std::mutex callback_mutex_;
@@ -1248,12 +1268,14 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     std::unique_lock lock(thread->handle_.state_mutex_);
     thread->handle_.state_ =
         create_suspended ? State::kSuspended : State::kRunning;
+    thread->handle_.started_ = true;
     thread->handle_.state_signal_.notify_all();
   }
 
   if (create_suspended) {
+    // The count was already armed by Initialize() on the creating thread;
+    // never re-assign it here or a concurrent early Resume() would be lost.
     std::unique_lock lock(thread->handle_.state_mutex_);
-    thread->handle_.suspend_count_ = 1;
     thread->handle_.state_signal_.wait(
         lock, [thread] { return thread->handle_.suspend_count_ == 0; });
   }

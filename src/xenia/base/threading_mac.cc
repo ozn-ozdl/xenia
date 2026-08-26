@@ -531,6 +531,17 @@ class PosixCondition<Thread> final : public PosixConditionBase {
   bool Initialize(Thread::CreationParameters params,
                   ThreadStartData* start_data) {
     start_data->create_suspended = params.create_suspended;
+    // Reserve the initial suspend count here, before the thread exists —
+    // matching Windows CREATE_SUSPENDED semantics. The child thread must not
+    // arm this count itself: if a caller creates a suspended thread and
+    // immediately Resume()s it (e.g. KernelState::LaunchModule), the resume
+    // could run before the child got scheduled, decrement nothing, and leave
+    // the thread parked forever (intermittent early-boot stall).
+    if (params.create_suspended) {
+      std::unique_lock lock(state_mutex_);
+      suspend_count_ = 1;
+      state_ = State::kSuspended;
+    }
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return false;
     if (pthread_attr_setstacksize(&attr, params.stack_size) != 0) {
@@ -1075,8 +1086,10 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
   }
 
   if (create_suspended) {
+    // The count was already armed by Initialize() on the creating thread;
+    // never re-assign it here or a concurrent early Resume() would be lost
+    // (or corrupted by an unsigned wraparound decrement).
     std::unique_lock lock(thread->handle_.state_mutex_);
-    thread->handle_.suspend_count_ = 1;
     thread->handle_.state_signal_.wait(
         lock, [thread] { return thread->handle_.suspend_count_ == 0; });
   }
