@@ -37,6 +37,9 @@
 #include "xenia/cpu/backend/a64/a64_stack_layout.h"
 #include "xenia/cpu/breakpoint.h"
 #include "xenia/cpu/ppc/ppc_context.h"
+#include "xenia/memory.h"
+
+DECLARE_bool(record_mmio_access_exceptions);
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/stack_walker.h"
 #include "xenia/cpu/thread_state.h"
@@ -838,6 +841,19 @@ bool A64Backend::Initialize(Processor* processor) {
 
   // Register exception handler for MMIO access from JIT code.
   ExceptionHandler::Install(ExceptionCallbackThunk, this);
+
+  // Wire the first-touch MMIO recording callback (mirrors x64_backend): once
+  // an instruction has faulted on a device range, recompiles of that guest
+  // address emit a direct thunked store/load instead of relying on the signal
+  // handler every time.
+  if (cvars::record_mmio_access_exceptions) {
+    processor->memory()->SetMMIOExceptionRecordingCallback(
+        [](void* context, void* host_address) {
+          reinterpret_cast<A64Backend*>(context)
+              ->RecordMMIOExceptionForGuestInstruction(host_address);
+        },
+        this);
+  }
 
   return true;
 }

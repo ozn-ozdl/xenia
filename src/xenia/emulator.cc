@@ -1274,6 +1274,86 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     return false;
   }
 
+  // Degenerate access violations (zero fault address, unclassified operation)
+  // have been observed on macOS/arm64 as an artifact of executing heavy guest
+  // emulation callbacks inside the signal handler window; the reported PC sits
+  // on a harmless non-memory instruction such as a barrier. Rather than
+  // dead-ending the emulator through Pause(), log and resume at the current
+  // PC.
+  if (ex->code() == Exception::Code::kAccessViolation &&
+      ex->access_violation_operation() ==
+          Exception::AccessViolationOperation::kUnknown &&
+      ex->fault_address() == 0) {
+    auto resume_thread = kernel::XThread::GetCurrentThread();
+    uint32_t resume_guest_pc = 0;
+    if (auto* fn = code_cache->LookupFunction(ex->pc())) {
+      resume_guest_pc = fn->MapMachineCodeToGuestAddress(ex->pc());
+    }
+    XELOGW(
+        "Emulator: degenerate access violation on host pc {:016X} "
+        "(guest pc {:08X}); resuming",
+        ex->pc(), resume_guest_pc);
+    return true;
+  }
+
+  // [DIAG] Dump guest state and code bytes BEFORE pausing: Pause() can
+  // deadlock in AudioSystem::Pause(), which would hide this info entirely.
+  {
+    auto diag_thread = kernel::XThread::GetCurrentThread();
+    if (diag_thread) {
+      auto diag_ctx = diag_thread->thread_state()->context();
+      uint32_t guest_pc = 0;
+      auto* diag_fn = code_cache->LookupFunction(ex->pc());
+      if (diag_fn) {
+        guest_pc = diag_fn->MapMachineCodeToGuestAddress(ex->pc());
+      }
+      XELOGE(
+          "DIAG code={} av_op={} guest_pc={:08X} lr={:016X} ctr={:016X} "
+          "host_pc={:016X} fault={:016X}",
+          static_cast<int>(ex->code()),
+          static_cast<int>(ex->access_violation_operation()), guest_pc,
+          diag_ctx->lr, diag_ctx->ctr, ex->pc(),
+          static_cast<uint64_t>(ex->fault_address()));
+      if (guest_pc) {
+        uint32_t code_base_guest = guest_pc & ~0x3Fu;
+        auto bytes =
+            memory()->TranslateVirtual<const uint8_t*>(code_base_guest);
+        std::string hex;
+        for (uint32_t i = 0; i < 0x80; i++) {
+          fmt::format_to(std::back_inserter(hex), "{:02X}", bytes[i]);
+          if ((i & 3) == 3) {
+            hex.push_back(' ');
+          }
+        }
+        XELOGE("DIAG code @{:08X}: {}", code_base_guest, hex);
+      }
+      if (diag_fn && ex->fault_address() != 0) {
+        // For genuine faults keep a window of host code around the faulting
+        // PC so control flow into the fault site can be reconstructed.
+        uint64_t fn_start =
+            reinterpret_cast<uint64_t>(diag_fn->machine_code());
+        uint64_t fn_end = fn_start + diag_fn->machine_code_length();
+        const int kSpanWords = 12;
+        for (int off = -kSpanWords; off <= kSpanWords; off += 4) {
+          uint64_t wa = ex->pc() + static_cast<uint64_t>(off) * 4;
+          if (wa < fn_start || wa + 4 > fn_end) continue;
+          std::string row;
+          for (int w = 0; w < 4; ++w) {
+            uint64_t word_addr = wa + static_cast<uint64_t>(w) * 4;
+            if (word_addr < fn_start || word_addr + 4 > fn_end) break;
+            fmt::format_to(
+                std::back_inserter(row), "{:016x}:{:08x}{} ", word_addr,
+                *reinterpret_cast<volatile const uint32_t*>(word_addr),
+                word_addr == ex->pc() ? "<=PC" : "");
+          }
+          if (!row.empty()) {
+            XELOGE("DIAG WIN {}", row);
+          }
+        }
+      }
+    }
+  }
+
   // Within range. Pause the emulator and eat the exception.
   Pause();
 
