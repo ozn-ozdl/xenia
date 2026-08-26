@@ -12,7 +12,11 @@
 #include <mach/mach.h>
 #include <signal.h>
 #include <cstdint>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/host_thread_context.h"
@@ -32,8 +36,59 @@ constexpr size_t kMaxHandlerCount = 8;
 
 std::pair<ExceptionHandler::Handler, void*> handlers_[kMaxHandlerCount];
 
+// [DIAG] Minimal write-based stderr printing, async-signal-safe enough for
+// crash-time tracing (no heap, no locks beyond kernel).
+static void TracePrint(const char* format, ...) {
+  char buffer[512];
+  va_list args;
+  va_start(args, format);
+  int n = vsnprintf(buffer, sizeof(buffer), format, args);
+  va_end(args);
+  if (n > 0) {
+    ssize_t written = ::write(STDERR_FILENO, buffer,
+                              static_cast<size_t>(n));
+    (void)written;
+  }
+}
+
 static void ExceptionHandlerCallback(int signal_number, siginfo_t* signal_info,
                                      void* signal_context) {
+#if XE_ARCH_ARM64 && XE_PLATFORM_MAC
+  // [DIAG] Trace raw kernel-delivered signal state before any processing.
+  static const bool exc_trace_enabled =
+      std::getenv("XENIA_EXC_TRACE") != nullptr;
+  if (exc_trace_enabled) {
+    ucontext_t* trace_uc = reinterpret_cast<ucontext_t*>(signal_context);
+    // ARM64 unix_signal_context: __ss = thread state, __es = exception state
+    // (holds the true FAR and ESR regardless of si_addr fidelity).
+    TracePrint(
+        "[XEXC] sig=%d si_code=%x si_addr=%p far=%016llx esr=%08x pc=%016llx\n",
+        signal_number,
+        static_cast<uint32_t>(signal_info ? signal_info->si_code : -1),
+        signal_info ? signal_info->si_addr : nullptr,
+        (unsigned long long)trace_uc->uc_mcontext->__es.__far,
+        (unsigned int)trace_uc->uc_mcontext->__es.__esr,
+        (unsigned long long)trace_uc->uc_mcontext->__ss.__pc);
+    uint32_t esr = (uint32_t)trace_uc->uc_mcontext->__es.__esr;
+    if (esr != 0) {
+      uint32_t ec = (esr >> 26) & 0x3F;
+      uint32_t iss = esr & 0x1FFFFFF;
+      const char* kind = "other";
+      if (ec == 0x24) {
+        kind = (iss & (1 << 6)) ? "data-abort WRITE" : "data-abort READ";
+      } else if (ec == 0x20) {
+        kind = "instr-abort";
+      } else if (ec == 0x22 || ec == 0x21) {
+        kind = "illegal/svc";
+      } else if (ec == 0x3C) {
+        kind = "BRK";
+      }
+      bool far_unknown = ((iss >> 24) & 1) != 0;  // ISV/set for data aborts.
+      TracePrint("[XEXC]   decoded: EC=%02x class=%s far_valid=%s\n", ec, kind,
+                 far_unknown ? "no" : "yes");
+    }
+  }
+#endif
 #if XE_ARCH_AMD64
   ucontext_t* uc = reinterpret_cast<ucontext_t*>(signal_context);
   HostThreadContext thread_context;
