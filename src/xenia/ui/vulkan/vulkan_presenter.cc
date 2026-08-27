@@ -9,8 +9,11 @@
 
 #include "xenia/ui/vulkan/vulkan_presenter.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
@@ -2248,6 +2251,46 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
           std::chrono::nanoseconds>(
           std::chrono::steady_clock::now() - present_timing_begin)
           .count();
+    }
+  }
+  // [PRESENT-DUMP] XENIA_PRESENT_DUMP_EVERY=N (default off): every Nth
+  // presented frame, write the guest output (pre-native-Metal-layer) as a PPM
+  // plus its mean luma into a sidecar series file. Used to attribute global
+  // brightness pumping to the guest/present pipeline vs the exported Metal
+  // layer.
+  {
+    static const uint32_t dump_every = [] {
+      const char* v = std::getenv("XENIA_PRESENT_DUMP_EVERY");
+      return v ? uint32_t(atoi(v)) : 0;
+    }();
+    static std::atomic<uint32_t> presented_frames{0};
+    if (dump_every && ++presented_frames % dump_every == 0) {
+      ui::RawImage raw;
+      if (CaptureGuestOutput(raw)) {
+        static std::atomic<uint32_t> dump_index{0};
+        uint32_t n = dump_index.fetch_add(1);
+        char path[128];
+        snprintf(path, sizeof(path), "/tmp/present_dump/%05u.ppm", n);
+        if (FILE* f = fopen(path, "wb")) {
+          fprintf(f, "P6\n%u %u\n255\n", raw.width, raw.height);
+          for (uint32_t y = 0; y < raw.height; ++y) {
+            fwrite(raw.data.data() + size_t(y) * raw.stride, 1,
+                   size_t(raw.width) * 3, f);
+          }
+          fclose(f);
+        }
+        uint64_t sum = 0;
+        const size_t pixels = size_t(raw.width) * raw.height;
+        for (size_t p = 0; p + 2 < raw.data.size(); p += 4 * 997) {
+          sum += raw.data[p] + raw.data[p + 1] + raw.data[p + 2];
+        }
+        FILE* series = fopen("/tmp/present_dump/luma.txt", "a");
+        if (series) {
+          fprintf(series, "%u %.2f\n", n,
+                  double(sum) / double(pixels ? pixels : 1));
+          fclose(series);
+        }
+      }
     }
   }
   switch (present_result) {
