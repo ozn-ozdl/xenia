@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
@@ -2265,6 +2266,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
     }();
     static std::atomic<uint32_t> presented_frames{0};
     if (dump_every && ++presented_frames % dump_every == 0) {
+      static const bool dump_dir_ready = [] {
+        std::error_code ec;
+        std::filesystem::create_directories("/tmp/present_dump", ec);
+        return true;
+      }();
+      (void)dump_dir_ready;
       ui::RawImage raw;
       if (CaptureGuestOutput(raw)) {
         static std::atomic<uint32_t> dump_index{0};
