@@ -2507,8 +2507,13 @@ bool VulkanCommandProcessor::GetStaticTextureSignWords(
   if (!cvars::vulkan_static_texture_signs || !texture_cache_) {
     return false;
   }
-  const auto& texture_bindings =
-      pixel_shader.GetTextureBindingsAfterTranslation();
+  // Use the translation-INDEPENDENT bindings gathered once by
+  // AnalyzeUcode(). The SpirvShader::GetTextureBindingsAfterTranslation()
+  // view is rebuilt by every Translate() call for whichever modification ran
+  // last, so reading it here made the baked sign words depend on bootstrap
+  // ordering - different sessions locked different variants (observed as
+  // cross-run divergence + brightness/flicker ping-pong).
+  const auto& texture_bindings = pixel_shader.texture_bindings();
   if (texture_bindings.empty()) {
     return false;
   }
@@ -2529,7 +2534,7 @@ bool VulkanCommandProcessor::GetStaticTextureSignWords(
   // mixed bytes sample both views with per-component selection - in every
   // case RequestTextures binds exactly the views the baked words select,
   // since both are derived from the same fetch constants.
-  for (const SpirvShader::TextureBinding& binding : texture_bindings) {
+  for (const Shader::TextureBinding& binding : texture_bindings) {
     uint8_t swizzled_signs;
     TextureCache::ComputeSwizzledSigns(
         register_file_->GetTextureFetch(binding.fetch_constant),
