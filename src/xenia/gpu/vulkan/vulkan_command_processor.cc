@@ -2507,33 +2507,35 @@ bool VulkanCommandProcessor::GetStaticTextureSignWords(
   if (!cvars::vulkan_static_texture_signs || !texture_cache_) {
     return false;
   }
-  // Use the translation-INDEPENDENT bindings gathered once by
-  // AnalyzeUcode(). The SpirvShader::GetTextureBindingsAfterTranslation()
-  // view is rebuilt by every Translate() call for whichever modification ran
-  // last, so reading it here made the baked sign words depend on bootstrap
-  // ordering - different sessions locked different variants (observed as
-  // cross-run divergence + brightness/flicker ping-pong).
+  // Bindings must be self-consistent with the sampled views of the pipeline
+  // this draw selects, so prefer the CURRENT translation's binding set
+  // (rebuilt per modification; reflects exactly what that pipeline samples).
+  // On first use there is no translation yet, and the per-translation set
+  // from any unrelated older modification must NOT be used - that made the
+  // baked words depend on bootstrap ordering (cross-session wrongness).
+  // Fall back to the translation-independent ucode analysis bindings, which
+  // are deterministic for the same microcode, so the bootstrap key - and
+  // therefore the first pipeline, its binding set, and the steady-state key
+  // derived from it afterward - is identical across sessions.
+  const auto& texture_bindings_after_translation =
+      pixel_shader.GetTextureBindingsAfterTranslation();
+  if (!texture_bindings_after_translation.empty()) {
+    for (const SpirvShader::TextureBinding& binding :
+         texture_bindings_after_translation) {
+      uint8_t swizzled_signs;
+      TextureCache::ComputeSwizzledSigns(
+          register_file_->GetTextureFetch(binding.fetch_constant),
+          swizzled_signs);
+      sign_words[binding.fetch_constant >> 2] |=
+          uint32_t(swizzled_signs)
+          << (8 * (binding.fetch_constant & 3));
+    }
+    return true;
+  }
   const auto& texture_bindings = pixel_shader.texture_bindings();
   if (texture_bindings.empty()) {
     return false;
   }
-  // The signs must be taken from the current fetch constant values, not from
-  // the active bindings - this is called before this draw's RequestTextures,
-  // so the active bindings may still hold the signs of an earlier draw (or
-  // the reset default for fetch constants not requested yet), while the
-  // baked words must match both the system constant uploaded and the views
-  // bound by RequestTextures for this exact draw. ComputeSwizzledSigns is
-  // deterministic in the register values, so it returns exactly what
-  // RequestTextures will store for these fetch constants.
-  //
-  // Every sign combination is statically encodable: the baked words make all
-  // sign branches constant, so the existing per-component selection code
-  // folds to direct samples of the needed views. Pure all-signed bytes
-  // sample the signed view directly; all-unsigned (and biased/gamma, which
-  // are pure functions of the unsigned sample) sample the unsigned view;
-  // mixed bytes sample both views with per-component selection - in every
-  // case RequestTextures binds exactly the views the baked words select,
-  // since both are derived from the same fetch constants.
   for (const Shader::TextureBinding& binding : texture_bindings) {
     uint8_t swizzled_signs;
     TextureCache::ComputeSwizzledSigns(
