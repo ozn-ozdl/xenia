@@ -30,6 +30,7 @@
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/gpu_flags.h"
 #include "xenia/base/string_util.h"
+#include "xenia/base/xxhash.h"
 #include "xenia/gpu/packet_disassembler.h"
 #include "xenia/gpu/registers.h"
 #include "xenia/gpu/shader.h"
@@ -586,6 +587,14 @@ bool VulkanCommandProcessor::SetupContext() {
 
   // Gamma ramp, either device-local and host-visible at once, or separate
   // device-local texel buffer and host-visible upload buffer.
+  // CommandProcessor::Initialize has already populated the live arrays with
+  // the default linear ramps. Keep those as the first complete snapshots so
+  // a guest rewrite that spans the first swap can't expose a partial table.
+  std::memcpy(gamma_ramp_256_entry_table_stable_,
+              gamma_ramp_256_entry_table(),
+              sizeof(gamma_ramp_256_entry_table_stable_));
+  std::memcpy(gamma_ramp_pwl_rgb_stable_, gamma_ramp_pwl_rgb(),
+              sizeof(gamma_ramp_pwl_rgb_stable_));
   gamma_ramp_256_entry_table_current_frame_ = UINT32_MAX;
   gamma_ramp_pwl_current_frame_ = UINT32_MAX;
   // Try to create a device-local host-visible buffer first, to skip copying.
@@ -1362,7 +1371,46 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
     }
   }
 
+  // Sequential gamma writes advance DC_LUT_RW_INDEX as a side effect. Capture
+  // the index around the base write so the complete table can be published at
+  // the exact 255->0 / 127->0 wrap, even when the component that advances the
+  // index is masked out and therefore doesn't invoke the value-written hook.
+  uint32_t gamma_ramp_write_index_before = 0;
+  const bool writes_gamma_ramp_256_entry_table =
+      index == XE_GPU_REG_DC_LUT_SEQ_COLOR ||
+      index == XE_GPU_REG_DC_LUT_30_COLOR;
+  const bool writes_gamma_ramp_pwl = index == XE_GPU_REG_DC_LUT_PWL_DATA;
+  if (writes_gamma_ramp_256_entry_table || writes_gamma_ramp_pwl) {
+    gamma_ramp_write_index_before =
+        register_file_->Get<reg::DC_LUT_RW_INDEX>().rw_index;
+  }
+
   CommandProcessor::WriteRegister(index, value);
+
+  if (writes_gamma_ramp_256_entry_table) {
+    uint32_t gamma_ramp_write_index_after =
+        register_file_->Get<reg::DC_LUT_RW_INDEX>().rw_index;
+    if (gamma_ramp_256_entry_table_write_seen_ &&
+        gamma_ramp_write_index_before == 255 &&
+        gamma_ramp_write_index_after == 0) {
+      std::memcpy(gamma_ramp_256_entry_table_stable_,
+                  gamma_ramp_256_entry_table(),
+                  sizeof(gamma_ramp_256_entry_table_stable_));
+      gamma_ramp_256_entry_table_write_seen_ = false;
+      gamma_ramp_256_entry_table_current_frame_ = UINT32_MAX;
+    }
+  } else if (writes_gamma_ramp_pwl) {
+    uint32_t gamma_ramp_write_index_after =
+        register_file_->Get<reg::DC_LUT_RW_INDEX>().rw_index;
+    if (gamma_ramp_pwl_write_seen_ &&
+        (gamma_ramp_write_index_before & 0x7F) == 127 &&
+        (gamma_ramp_write_index_after & 0x7F) == 0) {
+      std::memcpy(gamma_ramp_pwl_rgb_stable_, gamma_ramp_pwl_rgb(),
+                  sizeof(gamma_ramp_pwl_rgb_stable_));
+      gamma_ramp_pwl_write_seen_ = false;
+      gamma_ramp_pwl_current_frame_ = UINT32_MAX;
+    }
+  }
 
   if (register_value_unchanged) {
     return;
@@ -1612,11 +1660,11 @@ void VulkanCommandProcessor::SparseBindBuffer(
 }
 
 void VulkanCommandProcessor::OnGammaRamp256EntryTableValueWritten() {
-  gamma_ramp_256_entry_table_current_frame_ = UINT32_MAX;
+  gamma_ramp_256_entry_table_write_seen_ = true;
 }
 
 void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
-  gamma_ramp_pwl_current_frame_ = UINT32_MAX;
+  gamma_ramp_pwl_write_seen_ = true;
 }
 
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
@@ -1806,6 +1854,30 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
         uint32_t& gamma_ramp_frame_index_ref =
             use_pwl_gamma_ramp ? gamma_ramp_pwl_current_frame_
                                : gamma_ramp_256_entry_table_current_frame_;
+        // [GAMMATRACE] XENIA_GAMMA_TRACE=1: hash of the ramp actually applied
+        // this swap (the stable copy), for content-alternation forensics.
+        {
+          static const bool gamma_trace =
+              std::getenv("XENIA_GAMMA_TRACE") != nullptr;
+          static std::atomic<uint32_t> gamma_trace_lines{0};
+          if (gamma_trace &&
+              gamma_trace_lines.fetch_add(1, std::memory_order_relaxed) <
+                  4000) {
+            uint64_t ramp_hash;
+            if (use_pwl_gamma_ramp) {
+              ramp_hash =
+                  XXH3_64bits(gamma_ramp_pwl_rgb_stable_,
+                              sizeof(gamma_ramp_pwl_rgb_stable_));
+            } else {
+              ramp_hash =
+                  XXH3_64bits(gamma_ramp_256_entry_table_stable_,
+                              sizeof(gamma_ramp_256_entry_table_stable_));
+            }
+            XELOGW("[GAMMA] swap={} pwl={} ref={} hash={:016x}",
+                   swap_frame_index, uint32_t(use_pwl_gamma_ramp),
+                   gamma_ramp_frame_index_ref, ramp_hash);
+          }
+        }
         if (gamma_ramp_frame_index_ref == UINT32_MAX) {
           constexpr uint32_t kGammaRampSize256EntryTable =
               sizeof(uint32_t) * 256;
@@ -1831,7 +1903,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             auto gamma_ramp_pwl_upload =
                 reinterpret_cast<reg::DC_LUT_PWL_DATA*>(
                     gamma_ramp_frame_upload);
-            const reg::DC_LUT_PWL_DATA* gamma_ramp_pwl = gamma_ramp_pwl_rgb();
+            const reg::DC_LUT_PWL_DATA* gamma_ramp_pwl =
+                &gamma_ramp_pwl_rgb_stable_[0][0];
             for (size_t i = 0; i < 128 * 3; ++i) {
               reg::DC_LUT_PWL_DATA& gamma_ramp_pwl_upload_entry =
                   gamma_ramp_pwl_upload[i];
@@ -1843,8 +1916,9 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
             std::memcpy(
                 gamma_ramp_frame_upload,
                 use_pwl_gamma_ramp
-                    ? static_cast<const void*>(gamma_ramp_pwl_rgb())
-                    : static_cast<const void*>(gamma_ramp_256_entry_table()),
+                    ? static_cast<const void*>(gamma_ramp_pwl_rgb_stable_)
+                    : static_cast<const void*>(
+                          gamma_ramp_256_entry_table_stable_),
                 gamma_ramp_size);
           }
           bool gamma_ramp_has_upload_buffer =

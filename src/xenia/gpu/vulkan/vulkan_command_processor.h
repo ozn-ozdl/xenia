@@ -413,6 +413,13 @@ class VulkanCommandProcessor final : public CommandProcessor {
 
   void OnGammaRamp256EntryTableValueWritten() override;
   void OnGammaRampPWLValueWritten() override;
+  // Last known-complete gamma ramp content. Games may stream a DC_LUT rewrite
+  // over many swaps, so presentation must not consume the live arrays until
+  // the sequential write index wraps at the end of the table.
+  reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_stable_[256] = {};
+  reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_stable_[128][3] = {};
+  bool gamma_ramp_256_entry_table_write_seen_ = false;
+  bool gamma_ramp_pwl_write_seen_ = false;
 
   void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                  uint32_t frontbuffer_height) override;
